@@ -1,0 +1,622 @@
+//! fdmodoki — WinFD 風キーボード操作ファイラ
+#![windows_subsystem = "windows"]
+
+mod app;
+mod config;
+mod fsutil;
+mod grid;
+mod lineedit;
+mod ops;
+mod viewer;
+
+use std::cell::RefCell;
+use std::path::Path;
+use std::ptr::{null, null_mut};
+
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::System::DataExchange::*;
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+use windows_sys::Win32::UI::HiDpi::*;
+use windows_sys::Win32::UI::Input::Ime::*;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+use windows_sys::Win32::UI::Shell::ShellExecuteW;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+use app::{App, Outcome};
+use fsutil::wz;
+use grid::{Grid, PALETTE};
+
+const TIMER_JOB: usize = 1;
+
+struct Renderer {
+    font: HFONT,
+    logfont: LOGFONTW,
+    cell_w: i32,
+    cell_h: i32,
+    ascent: i32,
+    dpi: u32,
+    /// 計測用 DC
+    mdc: HDC,
+}
+
+struct State {
+    app: App,
+    grid: Grid,
+    r: Renderer,
+    ime_on: bool,
+    title: String,
+}
+
+thread_local! {
+    static STATE: RefCell<Option<State>> = RefCell::new(None);
+}
+
+fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
+    STATE.with(|s| s.try_borrow_mut().ok().and_then(|mut s| s.as_mut().map(f)))
+}
+
+fn rgb(c: u32) -> COLORREF {
+    ((c >> 16) & 0xFF) | (c & 0xFF00) | ((c & 0xFF) << 16)
+}
+
+// ---------------------------------------------------------------- helpers
+
+pub fn clipboard_text() -> Option<String> {
+    unsafe {
+        if OpenClipboard(null_mut()) == 0 {
+            return None;
+        }
+        let mut out = None;
+        let h = GetClipboardData(13 /* CF_UNICODETEXT */);
+        if !h.is_null() {
+            let p = GlobalLock(h as _) as *const u16;
+            if !p.is_null() {
+                let mut len = 0;
+                while *p.add(len) != 0 {
+                    len += 1;
+                }
+                out = Some(String::from_utf16_lossy(std::slice::from_raw_parts(p, len)));
+                GlobalUnlock(h as _);
+            }
+        }
+        CloseClipboard();
+        out
+    }
+}
+
+pub fn shell_execute(hwnd: isize, verb: Option<&str>, file: &str, params: Option<&str>, dir: &Path) -> Result<(), String> {
+    let v = verb.map(wz);
+    let f = wz(file);
+    let p = params.map(wz);
+    let d = wz(&fsutil::disp_path(dir));
+    let r = unsafe {
+        ShellExecuteW(
+            hwnd as HWND,
+            v.as_ref().map(|x| x.as_ptr()).unwrap_or(null()),
+            f.as_ptr(),
+            p.as_ref().map(|x| x.as_ptr()).unwrap_or(null()),
+            d.as_ptr(),
+            SW_SHOWNORMAL,
+        )
+    } as isize;
+    if r > 32 {
+        Ok(())
+    } else {
+        Err(match r {
+            2 | 3 => "ファイルが見つかりません".into(),
+            5 => "アクセスが拒否されました".into(),
+            31 => "関連付けられたアプリケーションがありません".into(),
+            _ => format!("実行できません (code {})", r),
+        })
+    }
+}
+
+pub fn start_timer(hwnd: isize) {
+    unsafe { SetTimer(hwnd as HWND, TIMER_JOB, 100, None) };
+}
+
+// ---------------------------------------------------------------- renderer
+
+impl Renderer {
+    fn new(face: &str, size_px: i32, dpi: u32) -> Renderer {
+        let mdc = unsafe { CreateCompatibleDC(null_mut()) };
+        let mut r = Renderer { font: null_mut(), logfont: unsafe { std::mem::zeroed() }, cell_w: 8, cell_h: 16, ascent: 12, dpi, mdc };
+        r.set_font(face, size_px);
+        r
+    }
+
+    fn set_font(&mut self, face: &str, size_px: i32) {
+        unsafe {
+            let h = -(size_px * self.dpi as i32 / 96).max(6);
+            let mut chosen = None;
+            let norm = |s: &str| -> String {
+                use unicode_normalization::UnicodeNormalization;
+                s.nfkc().filter(|c| !c.is_whitespace()).collect::<String>().to_lowercase()
+            };
+            for name in [face, "BIZ UDゴシック", "BIZ UDGothic", "ＭＳ ゴシック", "MS Gothic", "Consolas"] {
+                let mut lf: LOGFONTW = std::mem::zeroed();
+                lf.lfHeight = h;
+                lf.lfWeight = 400;
+                lf.lfCharSet = 1; // DEFAULT_CHARSET
+                lf.lfQuality = 5; // CLEARTYPE_QUALITY
+                lf.lfPitchAndFamily = 1 | (3 << 4); // FIXED_PITCH | FF_MODERN
+                let w: Vec<u16> = name.encode_utf16().take(31).collect();
+                lf.lfFaceName[..w.len()].copy_from_slice(&w);
+                let f = CreateFontIndirectW(&lf);
+                let old = SelectObject(self.mdc, f);
+                let mut buf = [0u16; 64];
+                let n = GetTextFaceW(self.mdc, 64, buf.as_mut_ptr());
+                SelectObject(self.mdc, old);
+                let got = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
+                let alias = |a: &str, b: &str| {
+                    let (a, b) = (norm(a), norm(b));
+                    a == b
+                        || (a.contains("bizud") && b.contains("bizud") && a.contains("p") == b.contains("p"))
+                        || (a.starts_with("ms") && b.starts_with("ms") && (a.contains("gothic") || a.contains("ゴシック")) && (b.contains("gothic") || b.contains("ゴシック")) && a.contains("msp") == b.contains("msp"))
+                };
+                if alias(&got, name) {
+                    chosen = Some((f, lf));
+                    break;
+                }
+                DeleteObject(f);
+            }
+            let (f, lf) = chosen.unwrap_or_else(|| {
+                let mut lf: LOGFONTW = std::mem::zeroed();
+                lf.lfHeight = h;
+                lf.lfPitchAndFamily = 1;
+                (CreateFontIndirectW(&lf), lf)
+            });
+            if !self.font.is_null() {
+                DeleteObject(self.font);
+            }
+            self.font = f;
+            self.logfont = lf;
+            SelectObject(self.mdc, f);
+            let mut tm: TEXTMETRICW = std::mem::zeroed();
+            GetTextMetricsW(self.mdc, &mut tm);
+            let mut sz: SIZE = std::mem::zeroed();
+            let m: Vec<u16> = "M".encode_utf16().collect();
+            GetTextExtentPoint32W(self.mdc, m.as_ptr(), 1, &mut sz);
+            self.cell_w = sz.cx.max(1);
+            self.cell_h = tm.tmHeight.max(1);
+            self.ascent = tm.tmAscent;
+            // 曖昧幅文字の判定に実フォントの字形幅を使う
+            let mdc = self.mdc as usize;
+            let cw = self.cell_w;
+            grid::set_measurer(Box::new(move |ch: char| {
+                let mut b = [0u16; 2];
+                let s = ch.encode_utf16(&mut b);
+                let mut sz: SIZE = std::mem::zeroed();
+                GetTextExtentPoint32W(mdc as HDC, s.as_ptr(), s.len() as i32, &mut sz);
+                if sz.cx * 2 > cw * 3 { 2 } else { 1 }
+            }));
+        }
+    }
+
+    fn paint(&self, hdc: HDC, g: &Grid, client: &RECT) {
+        unsafe {
+            let w = client.right - client.left;
+            let h = client.bottom - client.top;
+            let mem = CreateCompatibleDC(hdc);
+            let bmp = CreateCompatibleBitmap(hdc, w.max(1), h.max(1));
+            let oldb = SelectObject(mem, bmp);
+            let oldf = SelectObject(mem, self.font);
+            // 背景
+            let bg = CreateSolidBrush(rgb(PALETTE[0].1));
+            FillRect(mem, client, bg);
+            DeleteObject(bg);
+            SetBkMode(mem, OPAQUE as _);
+
+            let mut text: Vec<u16> = Vec::with_capacity(g.cols * 2);
+            let mut dx: Vec<i32> = Vec::with_capacity(g.cols * 2);
+            let mut boxes: Vec<(usize, usize, char, u8)> = Vec::new();
+            for y in 0..g.rows {
+                let mut x = 0;
+                while x < g.cols {
+                    let a = g.cells[y * g.cols + x].attr;
+                    let start = x;
+                    text.clear();
+                    dx.clear();
+                    let mut single: Vec<(usize, char, usize)> = Vec::new();
+                    while x < g.cols && g.cells[y * g.cols + x].attr == a {
+                        let c = g.cells[y * g.cols + x];
+                        if c.cont {
+                            x += 1;
+                            continue;
+                        }
+                        let wcells = if x + 1 < g.cols && g.cells[y * g.cols + x + 1].cont { 2 } else { 1 };
+                        if grid::is_box_char(c.ch) {
+                            boxes.push((x, y, c.ch, a));
+                            text.push(b' ' as u16);
+                            dx.push(self.cell_w);
+                        } else if (c.ch as u32) > 0xFFFF {
+                            // サロゲートペアは個別描画
+                            single.push((x, c.ch, wcells));
+                            for _ in 0..wcells {
+                                text.push(b' ' as u16);
+                                dx.push(self.cell_w);
+                            }
+                        } else {
+                            text.push(c.ch as u16);
+                            dx.push(self.cell_w * wcells as i32);
+                        }
+                        x += wcells;
+                    }
+                    let (fg, bgc) = PALETTE[a as usize];
+                    SetTextColor(mem, rgb(fg));
+                    SetBkColor(mem, rgb(bgc));
+                    let rc = RECT {
+                        left: start as i32 * self.cell_w,
+                        top: y as i32 * self.cell_h,
+                        right: x as i32 * self.cell_w,
+                        bottom: (y as i32 + 1) * self.cell_h,
+                    };
+                    ExtTextOutW(mem, rc.left, rc.top, ETO_OPAQUE | ETO_CLIPPED, &rc, text.as_ptr(), text.len() as u32, dx.as_ptr());
+                    for (sx, ch, wc) in single {
+                        let mut b = [0u16; 2];
+                        let s = ch.encode_utf16(&mut b);
+                        let rc = RECT {
+                            left: sx as i32 * self.cell_w,
+                            top: y as i32 * self.cell_h,
+                            right: (sx + wc) as i32 * self.cell_w,
+                            bottom: (y as i32 + 1) * self.cell_h,
+                        };
+                        SetBkMode(mem, TRANSPARENT as _);
+                        ExtTextOutW(mem, rc.left, rc.top, ETO_CLIPPED, &rc, s.as_ptr(), s.len() as u32, null());
+                        SetBkMode(mem, OPAQUE as _);
+                    }
+                }
+            }
+            // 罫線は線で描く（フォントの全角/半角に左右されない）
+            for (x, y, ch, a) in boxes {
+                self.draw_box(mem, x, y, ch, rgb(PALETTE[a as usize].0));
+            }
+            // キャレット
+            if let Some((cx, cy)) = g.caret {
+                let r = RECT {
+                    left: cx as i32 * self.cell_w,
+                    top: cy as i32 * self.cell_h + self.cell_h - (self.cell_h / 6).max(2),
+                    right: cx as i32 * self.cell_w + self.cell_w,
+                    bottom: (cy as i32 + 1) * self.cell_h,
+                };
+                let br = CreateSolidBrush(rgb(0x0000C0));
+                FillRect(mem, &r, br);
+                DeleteObject(br);
+            }
+            BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
+            SelectObject(mem, oldf);
+            SelectObject(mem, oldb);
+            DeleteObject(bmp);
+            DeleteDC(mem);
+        }
+    }
+
+    unsafe fn draw_box(&self, dc: HDC, x: usize, y: usize, ch: char, color: COLORREF) {
+        let l = x as i32 * self.cell_w;
+        let t = y as i32 * self.cell_h;
+        let r = l + self.cell_w;
+        let b = t + self.cell_h;
+        let cx = l + self.cell_w / 2;
+        let cy = t + self.cell_h / 2;
+        let th = (self.cell_h / 16).max(1);
+        let br = CreateSolidBrush(color);
+        let (left, right, up, down) = match ch {
+            '─' => (true, true, false, false),
+            '│' => (false, false, true, true),
+            '┌' => (false, true, false, true),
+            '┐' => (true, false, false, true),
+            '└' => (false, true, true, false),
+            '┘' => (true, false, true, false),
+            '├' => (false, true, true, true),
+            '┤' => (true, false, true, true),
+            '┬' => (true, true, false, true),
+            '┴' => (true, true, true, false),
+            _ => (true, true, true, true),
+        };
+        let fill = |rc: RECT| {
+            FillRect(dc, &rc, br);
+        };
+        if left {
+            fill(RECT { left: l, top: cy, right: cx + th, bottom: cy + th });
+        }
+        if right {
+            fill(RECT { left: cx, top: cy, right: r, bottom: cy + th });
+        }
+        if up {
+            fill(RECT { left: cx, top: t, right: cx + th, bottom: cy + th });
+        }
+        if down {
+            fill(RECT { left: cx, top: cy, right: cx + th, bottom: b });
+        }
+        DeleteObject(br);
+    }
+}
+
+// ---------------------------------------------------------------- window
+
+fn grid_size(hwnd: HWND, r: &Renderer) -> (usize, usize) {
+    let mut rc: RECT = unsafe { std::mem::zeroed() };
+    unsafe { GetClientRect(hwnd, &mut rc) };
+    (((rc.right - rc.left) / r.cell_w).max(1) as usize, ((rc.bottom - rc.top) / r.cell_h).max(1) as usize)
+}
+
+fn invalidate(hwnd: HWND) {
+    unsafe { InvalidateRect(hwnd, null(), 0) };
+}
+
+fn update_ime(hwnd: HWND, st: &mut State) {
+    let want = st.app.wants_ime();
+    unsafe {
+        if want != st.ime_on {
+            // 通常操作中は IME を無効にし、英字キーをコマンドとして受け取る
+            if want {
+                ImmAssociateContextEx(hwnd, null_mut(), IACE_DEFAULT);
+            } else {
+                ImmAssociateContextEx(hwnd, null_mut(), 0);
+            }
+            st.ime_on = want;
+        }
+        if want {
+            if let Some((cx, cy)) = st.grid.caret {
+                let himc = ImmGetContext(hwnd);
+                if !himc.is_null() {
+                    let cf = COMPOSITIONFORM {
+                        dwStyle: CFS_POINT,
+                        ptCurrentPos: POINT { x: cx as i32 * st.r.cell_w, y: cy as i32 * st.r.cell_h },
+                        rcArea: std::mem::zeroed(),
+                    };
+                    ImmSetCompositionWindow(himc, &cf);
+                    ImmSetCompositionFontW(himc, &st.r.logfont);
+                    ImmReleaseContext(hwnd, himc);
+                }
+            }
+        }
+    }
+}
+
+fn after_input(hwnd: HWND, out: Outcome) {
+    if let Outcome::Quit = out {
+        unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
+    }
+    invalidate(hwnd);
+}
+
+fn change_font_size(hwnd: HWND, delta: i32) {
+    with_state(|st| {
+        let size = (st.app.cfg.font_size + delta).clamp(8, 72);
+        st.app.cfg.font_size = size;
+        let face = st.app.cfg.font.clone();
+        st.r.set_font(&face, size);
+        let (c, r) = grid_size(hwnd, &st.r);
+        st.grid.resize(c, r);
+    });
+    invalidate(hwnd);
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_PAINT => {
+            let mut ps: PAINTSTRUCT = std::mem::zeroed();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            with_state(|st| {
+                let (c, r) = grid_size(hwnd, &st.r);
+                if c != st.grid.cols || r != st.grid.rows {
+                    st.grid.resize(c, r);
+                }
+                st.app.draw(&mut st.grid);
+                let mut rc: RECT = std::mem::zeroed();
+                GetClientRect(hwnd, &mut rc);
+                st.r.paint(hdc, &st.grid, &rc);
+                update_ime(hwnd, st);
+                let t = st.app.title();
+                if t != st.title {
+                    let w = wz(&t);
+                    SetWindowTextW(hwnd, w.as_ptr());
+                    st.title = t;
+                }
+            });
+            EndPaint(hwnd, &ps);
+            0
+        }
+        WM_ERASEBKGND => 1,
+        WM_SIZE => {
+            invalidate(hwnd);
+            0
+        }
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
+            let vk = wp as u16;
+            let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
+            let shift = GetKeyState(VK_SHIFT as i32) < 0;
+            if msg == WM_SYSKEYDOWN && vk != VK_F10 {
+                return DefWindowProcW(hwnd, msg, wp, lp);
+            }
+            if ctrl && (vk == VK_OEM_PLUS || vk == VK_ADD) {
+                change_font_size(hwnd, 1);
+                return 0;
+            }
+            if ctrl && (vk == VK_OEM_MINUS || vk == VK_SUBTRACT) {
+                change_font_size(hwnd, -1);
+                return 0;
+            }
+            let out = with_state(|st| st.app.on_vk(vk, ctrl, shift)).unwrap_or(Outcome::None);
+            after_input(hwnd, out);
+            0
+        }
+        WM_CHAR => {
+            let code = wp as u32;
+            // サロゲートペアは上位を保持して結合
+            thread_local!(static HIGH: std::cell::Cell<u16> = const { std::cell::Cell::new(0) });
+            let ch = if (0xD800..0xDC00).contains(&code) {
+                HIGH.with(|h| h.set(code as u16));
+                return 0;
+            } else if (0xDC00..0xE000).contains(&code) {
+                let hi = HIGH.with(|h| h.replace(0));
+                char::decode_utf16([hi, code as u16]).next().and_then(|r| r.ok())
+            } else {
+                char::from_u32(code)
+            };
+            if let Some(ch) = ch {
+                let out = with_state(|st| st.app.on_char(ch)).unwrap_or(Outcome::None);
+                after_input(hwnd, out);
+            }
+            0
+        }
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN => {
+            let x = (lp & 0xFFFF) as i16 as i32;
+            let y = ((lp >> 16) & 0xFFFF) as i16 as i32;
+            with_state(|st| {
+                let c = (x / st.r.cell_w).max(0) as usize;
+                let r = (y / st.r.cell_h).max(0) as usize;
+                st.app.on_click(c, r, msg == WM_LBUTTONDBLCLK, msg == WM_RBUTTONDOWN);
+            });
+            invalidate(hwnd);
+            0
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wp >> 16) & 0xFFFF) as i16 as i32;
+            let ctrl = (wp & 0x0008) != 0; // MK_CONTROL
+            if ctrl {
+                change_font_size(hwnd, if delta > 0 { 1 } else { -1 });
+            } else {
+                let lines = -(delta / 40).clamp(-10, 10);
+                let lines = if lines == 0 { -delta.signum() } else { lines };
+                with_state(|st| st.app.on_wheel(lines as isize));
+                invalidate(hwnd);
+            }
+            0
+        }
+        WM_TIMER => {
+            if wp == TIMER_JOB {
+                let (redraw, active) = with_state(|st| (st.app.tick(), st.app.job_active())).unwrap_or((false, false));
+                if !active {
+                    KillTimer(hwnd, TIMER_JOB);
+                }
+                if redraw {
+                    invalidate(hwnd);
+                }
+            }
+            0
+        }
+        WM_ACTIVATE => {
+            // 他アプリで変更されたかもしれないので、戻ってきたら再読込はしない（明示 F5）
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
+        WM_DPICHANGED => {
+            let dpi = (wp & 0xFFFF) as u32;
+            let rc = &*(lp as *const RECT);
+            with_state(|st| {
+                st.r.dpi = dpi;
+                let face = st.app.cfg.font.clone();
+                let size = st.app.cfg.font_size;
+                st.r.set_font(&face, size);
+            });
+            SetWindowPos(hwnd, null_mut(), rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, SWP_NOZORDER | SWP_NOACTIVATE);
+            invalidate(hwnd);
+            0
+        }
+        WM_CLOSE => {
+            let busy = with_state(|st| st.app.job_active()).unwrap_or(false);
+            if busy {
+                let t = wz("ファイル操作の実行中です。中断して終了しますか？");
+                let c = wz("fdmodoki");
+                if MessageBoxW(hwnd, t.as_ptr(), c.as_ptr(), MB_YESNO | MB_ICONWARNING) != IDYES {
+                    return 0;
+                }
+            }
+            let mut wr: RECT = std::mem::zeroed();
+            GetWindowRect(hwnd, &mut wr);
+            with_state(|st| {
+                if IsZoomed(hwnd) == 0 && IsIconic(hwnd) == 0 {
+                    st.app.cfg.win_w = (wr.right - wr.left) * 96 / st.r.dpi as i32;
+                    st.app.cfg.win_h = (wr.bottom - wr.top) * 96 / st.r.dpi as i32;
+                }
+                st.app.save_config();
+            });
+            DestroyWindow(hwnd);
+            0
+        }
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+fn main() {
+    unsafe {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let hinst = GetModuleHandleW(null());
+        let class = wz("fdmodoki_main");
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_DBLCLKS,
+            lpfnWndProc: Some(wndproc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinst,
+            hIcon: LoadIconW(null_mut(), IDI_APPLICATION),
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            hbrBackground: null_mut(),
+            lpszMenuName: null(),
+            lpszClassName: class.as_ptr(),
+            hIconSm: null_mut(),
+        };
+        RegisterClassExW(&wc);
+
+        let cfg = config::Config::load();
+        let dpi = {
+            let dc = GetDC(null_mut());
+            let d = GetDeviceCaps(dc, LOGPIXELSY as _) as u32;
+            ReleaseDC(null_mut(), dc);
+            d.max(96)
+        };
+        let r = Renderer::new(&cfg.font, cfg.font_size, dpi);
+        let (ww, wh) = if cfg.win_w > 200 && cfg.win_h > 150 {
+            (cfg.win_w * dpi as i32 / 96, cfg.win_h * dpi as i32 / 96)
+        } else {
+            (r.cell_w * 120 + 40, r.cell_h * 40 + 60)
+        };
+        let title = wz("fdmodoki");
+        let hwnd = CreateWindowExW(
+            0,
+            class.as_ptr(),
+            title.as_ptr(),
+            WS_OVERLAPPEDWINDOW,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            ww,
+            wh,
+            null_mut(),
+            null_mut(),
+            hinst,
+            null(),
+        );
+        if hwnd.is_null() {
+            return;
+        }
+        // 実際のモニタ DPI でフォントを作り直す
+        let wdpi = GetDpiForWindow(hwnd);
+        let mut r = r;
+        if wdpi != 0 && wdpi != r.dpi {
+            r.dpi = wdpi;
+            r.set_font(&cfg.font, cfg.font_size);
+        }
+        let mut app = App::new(cfg);
+        app.hwnd = hwnd as isize;
+        let (c, rows) = grid_size(hwnd, &r);
+        STATE.with(|s| {
+            *s.borrow_mut() = Some(State { app, grid: Grid::new(c, rows), r, ime_on: true, title: String::new() });
+        });
+        ShowWindow(hwnd, SW_SHOWDEFAULT);
+        UpdateWindow(hwnd);
+
+        let mut msg: MSG = std::mem::zeroed();
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}

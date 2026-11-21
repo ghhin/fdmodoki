@@ -1,0 +1,264 @@
+//! 文字グリッド（仮想テキスト画面）。
+//! 全角文字は 2 セルを占有し、2 セル目は `cont = true` の継続セルになる。
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use unicode_normalization::UnicodeNormalization;
+use unicode_width::UnicodeWidthChar;
+
+/// 色属性（パレットのインデックス）
+pub type Attr = u8;
+
+pub mod attr {
+    use super::Attr;
+    pub const NORMAL: Attr = 0;
+    pub const DIR: Attr = 1;
+    pub const HIDDEN: Attr = 2;
+    pub const MARKED: Attr = 3;
+    pub const CURSOR: Attr = 4;
+    pub const CURSOR_MARKED: Attr = 5;
+    pub const HEADER: Attr = 6;
+    pub const HELP: Attr = 7;
+    pub const DIALOG: Attr = 8;
+    pub const DIALOG_HI: Attr = 9;
+    pub const INPUT: Attr = 10;
+    pub const EXEC: Attr = 11;
+    pub const FRAME: Attr = 12;
+    pub const ERROR: Attr = 13;
+    pub const BAR: Attr = 14;
+    pub const INFO: Attr = 15;
+    pub const LINK: Attr = 16;
+    pub const DIM: Attr = 17;
+}
+
+/// (前景色, 背景色) を 0xRRGGBB で
+pub const PALETTE: [(u32, u32); 18] = [
+    (0xC0C0C0, 0x000000), // NORMAL
+    (0x40E0FF, 0x000000), // DIR
+    (0x707070, 0x000000), // HIDDEN
+    (0xFFFF40, 0x000000), // MARKED
+    (0x000000, 0x40B0C0), // CURSOR
+    (0x000000, 0xE0E040), // CURSOR_MARKED
+    (0xFFFFFF, 0x000080), // HEADER
+    (0x000000, 0xA0A0A0), // HELP
+    (0xFFFFFF, 0x0030A0), // DIALOG
+    (0xFFFF60, 0x0030A0), // DIALOG_HI
+    (0x000000, 0xE0E0E0), // INPUT
+    (0x70FF70, 0x000000), // EXEC
+    (0x60A0C0, 0x000000), // FRAME
+    (0xFFFFFF, 0xA00000), // ERROR
+    (0x000000, 0x40C040), // BAR
+    (0xE0E0E0, 0x202020), // INFO
+    (0xFF80FF, 0x000000), // LINK
+    (0x808080, 0x0030A0), // DIM (dialog)
+];
+
+#[derive(Clone, Copy, PartialEq)]
+pub struct Cell {
+    pub ch: char,
+    pub attr: Attr,
+    /// 全角文字の右半分
+    pub cont: bool,
+}
+
+impl Default for Cell {
+    fn default() -> Self {
+        Cell { ch: ' ', attr: attr::NORMAL, cont: false }
+    }
+}
+
+pub struct Grid {
+    pub cols: usize,
+    pub rows: usize,
+    pub cells: Vec<Cell>,
+    /// IME 変換ウィンドウ / キャレット位置 (col,row)
+    pub caret: Option<(usize, usize)>,
+}
+
+impl Grid {
+    pub fn new(cols: usize, rows: usize) -> Self {
+        Grid { cols, rows, cells: vec![Cell::default(); cols * rows], caret: None }
+    }
+
+    pub fn resize(&mut self, cols: usize, rows: usize) {
+        self.cols = cols.max(1);
+        self.rows = rows.max(1);
+        self.cells = vec![Cell::default(); self.cols * self.rows];
+    }
+
+    pub fn clear(&mut self, a: Attr) {
+        for c in self.cells.iter_mut() {
+            *c = Cell { ch: ' ', attr: a, cont: false };
+        }
+        self.caret = None;
+    }
+
+    pub fn fill(&mut self, x: usize, y: usize, w: usize, ch: char, a: Attr) {
+        if y >= self.rows {
+            return;
+        }
+        for i in x..(x + w).min(self.cols) {
+            self.cells[y * self.cols + i] = Cell { ch, attr: a, cont: false };
+        }
+    }
+
+    pub fn fill_rect(&mut self, x: usize, y: usize, w: usize, h: usize, a: Attr) {
+        for yy in y..(y + h).min(self.rows) {
+            self.fill(x, yy, w, ' ', a);
+        }
+    }
+
+    /// 文字列を書き込む。書き込んだセル幅を返す。`maxw` を超える分は切り捨て。
+    pub fn put(&mut self, x: usize, y: usize, s: &str, a: Attr, maxw: usize) -> usize {
+        if y >= self.rows {
+            return 0;
+        }
+        let limit = (x + maxw).min(self.cols);
+        let mut cx = x;
+        for ch in display_chars(s) {
+            let w = char_width(ch);
+            if w == 0 {
+                continue;
+            }
+            if cx + w > limit {
+                break;
+            }
+            let idx = y * self.cols + cx;
+            self.cells[idx] = Cell { ch, attr: a, cont: false };
+            if w == 2 {
+                self.cells[idx + 1] = Cell { ch: ' ', attr: a, cont: true };
+            }
+            cx += w;
+        }
+        cx - x
+    }
+
+    /// 罫線付きの箱を描く
+    pub fn frame(&mut self, x: usize, y: usize, w: usize, h: usize, a: Attr, title: &str) {
+        if w < 2 || h < 2 {
+            return;
+        }
+        self.fill_rect(x, y, w, h, a);
+        self.fill(x + 1, y, w - 2, '─', a);
+        self.fill(x + 1, y + h - 1, w - 2, '─', a);
+        for yy in y + 1..y + h - 1 {
+            self.fill(x, yy, 1, '│', a);
+            self.fill(x + w - 1, yy, 1, '│', a);
+        }
+        self.fill(x, y, 1, '┌', a);
+        self.fill(x + w - 1, y, 1, '┐', a);
+        self.fill(x, y + h - 1, 1, '└', a);
+        self.fill(x + w - 1, y + h - 1, 1, '┘', a);
+        if !title.is_empty() {
+            let t = format!(" {} ", title);
+            let tw = str_width(&t).min(w.saturating_sub(4));
+            self.put(x + (w - tw) / 2, y, &t, a, tw);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 文字幅
+
+thread_local! {
+    static MEASURER: RefCell<Option<Box<dyn Fn(char) -> usize>>> = RefCell::new(None);
+    static WIDTH_CACHE: RefCell<HashMap<char, u8>> = RefCell::new(HashMap::new());
+}
+
+/// 実フォントで曖昧幅文字の幅を測る関数を設定する（フォント変更時に呼ぶ）
+pub fn set_measurer(f: Box<dyn Fn(char) -> usize>) {
+    MEASURER.with(|m| *m.borrow_mut() = Some(f));
+    WIDTH_CACHE.with(|c| c.borrow_mut().clear());
+}
+
+pub fn is_box_char(ch: char) -> bool {
+    matches!(ch, '─' | '│' | '┌' | '┐' | '└' | '┘' | '├' | '┤' | '┬' | '┴' | '┼')
+}
+
+/// 表示セル幅（0,1,2）
+pub fn char_width(ch: char) -> usize {
+    if is_box_char(ch) {
+        return 1;
+    }
+    if (ch as u32) < 0x20 || ch == '\u{7f}' {
+        return 1; // 制御文字は置換して表示
+    }
+    let narrow = ch.width().unwrap_or(1);
+    let cjk = ch.width_cjk().unwrap_or(1);
+    if narrow == cjk {
+        return narrow;
+    }
+    // 曖昧幅 (East Asian Ambiguous): 実フォントの字形幅で決める
+    if let Some(w) = WIDTH_CACHE.with(|c| c.borrow().get(&ch).copied()) {
+        return w as usize;
+    }
+    let w = MEASURER.with(|m| m.borrow().as_ref().map(|f| f(ch))).unwrap_or(narrow);
+    let w = w.clamp(1, 2);
+    WIDTH_CACHE.with(|c| c.borrow_mut().insert(ch, w as u8));
+    w
+}
+
+/// 表示用の文字列（NFC 正規化 + 制御文字置換）
+/// macOS 由来の濁点分離 (NFD) ファイル名もまとまって表示される。
+pub fn display_chars(s: &str) -> impl Iterator<Item = char> + '_ {
+    s.nfc().map(|c| if (c as u32) < 0x20 || c == '\u{7f}' { '?' } else { c })
+}
+
+pub fn str_width(s: &str) -> usize {
+    display_chars(s).map(char_width).sum()
+}
+
+/// 幅 `w` に収まるよう末尾を切る
+pub fn truncate(s: &str, w: usize) -> String {
+    let mut out = String::new();
+    let mut cw = 0;
+    for ch in display_chars(s) {
+        let c = char_width(ch);
+        if cw + c > w {
+            break;
+        }
+        cw += c;
+        out.push(ch);
+    }
+    out
+}
+
+/// 先頭を切って末尾 `w` 幅を残す（パス表示用）
+pub fn truncate_left(s: &str, w: usize) -> String {
+    if str_width(s) <= w {
+        return s.to_string();
+    }
+    let chars: Vec<char> = display_chars(s).collect();
+    let mut cw = char_width('…'); // 先頭の '…'（曖昧幅なのでフォント依存）
+    let mut start = chars.len();
+    while start > 0 {
+        let c = char_width(chars[start - 1]);
+        if cw + c > w {
+            break;
+        }
+        cw += c;
+        start -= 1;
+    }
+    let mut out = String::from("…");
+    out.extend(&chars[start..]);
+    out
+}
+
+/// ファイル名を幅に収める。拡張子は残して途中を `~` で省略（FD 風）
+pub fn fit_name(name: &str, w: usize) -> String {
+    if str_width(name) <= w {
+        return name.to_string();
+    }
+    if w < 3 {
+        return truncate(name, w);
+    }
+    if let Some(dot) = name.rfind('.') {
+        let ext = &name[dot..];
+        let ew = str_width(ext);
+        if dot > 0 && ew <= 8 && ew + 2 < w {
+            let base = truncate(&name[..dot], w - ew - 1);
+            return format!("{}~{}", base, ext);
+        }
+    }
+    format!("{}~", truncate(name, w - 1))
+}

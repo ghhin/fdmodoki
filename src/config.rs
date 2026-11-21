@@ -1,0 +1,118 @@
+//! 設定ファイル (%APPDATA%\fdmodoki\fdmodoki.ini)
+//! `key=value` 形式の単純なテキスト。UTF-8 で読み書きする。
+
+use std::path::PathBuf;
+
+#[derive(Clone)]
+pub struct Config {
+    pub font: String,
+    pub font_size: i32,
+    pub editor: String,
+    pub columns: usize,
+    pub sort: String,
+    pub sort_reverse: bool,
+    pub show_hidden: bool,
+    pub last_dir: String,
+    pub confirm_quit: bool,
+    pub win_w: i32,
+    pub win_h: i32,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            font: "BIZ UDゴシック".into(),
+            font_size: 16,
+            editor: "notepad.exe".into(),
+            columns: 2,
+            sort: "name".into(),
+            sort_reverse: false,
+            show_hidden: true,
+            last_dir: String::new(),
+            confirm_quit: true,
+            win_w: 0,
+            win_h: 0,
+        }
+    }
+}
+
+pub fn config_path() -> PathBuf {
+    let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+    base.join("fdmodoki").join("fdmodoki.ini")
+}
+
+fn parse_bool(v: &str) -> bool {
+    matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
+}
+
+impl Config {
+    pub fn load() -> Config {
+        let mut c = Config::default();
+        let text = match std::fs::read(config_path()) {
+            Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+            Err(_) => return c,
+        };
+        for line in text.lines() {
+            let line = line.trim().trim_start_matches('\u{feff}');
+            if line.is_empty() || line.starts_with(';') || line.starts_with('#') || line.starts_with('[') {
+                continue;
+            }
+            let Some((k, v)) = line.split_once('=') else { continue };
+            let (k, v) = (k.trim().to_ascii_lowercase(), v.trim().to_string());
+            match k.as_str() {
+                "font" => c.font = v,
+                "font_size" => c.font_size = v.parse().unwrap_or(c.font_size).clamp(8, 72),
+                "editor" => c.editor = v,
+                "columns" => c.columns = v.parse().unwrap_or(c.columns).clamp(1, 6),
+                "sort" => c.sort = v,
+                "sort_reverse" => c.sort_reverse = parse_bool(&v),
+                "show_hidden" => c.show_hidden = parse_bool(&v),
+                "last_dir" => c.last_dir = v,
+                "confirm_quit" => c.confirm_quit = parse_bool(&v),
+                "win_w" => c.win_w = v.parse().unwrap_or(0),
+                "win_h" => c.win_h = v.parse().unwrap_or(0),
+                _ => {}
+            }
+        }
+        c
+    }
+
+    pub fn save(&self) {
+        let p = config_path();
+        if let Some(d) = p.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        let s = format!(
+            "; fdmodoki 設定ファイル\r\n\
+             [fdmodoki]\r\n\
+             font={}\r\n\
+             font_size={}\r\n\
+             editor={}\r\n\
+             columns={}\r\n\
+             ; name / ext / size / date / none\r\n\
+             sort={}\r\n\
+             sort_reverse={}\r\n\
+             show_hidden={}\r\n\
+             confirm_quit={}\r\n\
+             last_dir={}\r\n\
+             win_w={}\r\n\
+             win_h={}\r\n",
+            self.font,
+            self.font_size,
+            self.editor,
+            self.columns,
+            self.sort,
+            self.sort_reverse,
+            self.show_hidden,
+            self.confirm_quit,
+            self.last_dir,
+            self.win_w,
+            self.win_h
+        );
+        // 一時ファイルに書いてから置き換え（書き込み途中で壊れないように）
+        let tmp = p.with_extension("ini.tmp");
+        if std::fs::write(&tmp, s.as_bytes()).is_ok() {
+            let _ = std::fs::rename(&tmp, &p);
+        }
+    }
+}

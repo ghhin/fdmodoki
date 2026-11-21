@@ -1,0 +1,509 @@
+//! ファイルシステム関連のユーティリティ
+
+use std::cmp::Ordering;
+use std::ffi::{OsStr, OsString};
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::{FileTypeExt, MetadataExt};
+use std::path::{Component, Path, PathBuf, Prefix};
+use std::time::SystemTime;
+
+use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
+use windows_sys::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetLogicalDrives};
+use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+use windows_sys::Win32::UI::Shell::StrCmpLogicalW;
+
+pub const ATTR_READONLY: u32 = 0x1;
+pub const ATTR_HIDDEN: u32 = 0x2;
+pub const ATTR_SYSTEM: u32 = 0x4;
+pub const ATTR_DIRECTORY: u32 = 0x10;
+pub const ATTR_ARCHIVE: u32 = 0x20;
+
+#[derive(Clone)]
+pub struct Entry {
+    pub name: OsString,
+    /// 表示用（不正なサロゲートは置換）
+    pub disp: String,
+    /// ソート用 UTF-16 (NUL 終端)
+    pub wide: Vec<u16>,
+    pub is_dir: bool,
+    pub is_link: bool,
+    pub is_parent: bool,
+    pub size: u64,
+    pub modified: Option<SystemTime>,
+    pub attrs: u32,
+}
+
+impl Entry {
+    pub fn parent() -> Entry {
+        Entry {
+            name: OsString::from(".."),
+            disp: "..".into(),
+            wide: wstr(OsStr::new("..")),
+            is_dir: true,
+            is_link: false,
+            is_parent: true,
+            size: 0,
+            modified: None,
+            attrs: ATTR_DIRECTORY,
+        }
+    }
+
+    pub fn ext(&self) -> String {
+        if self.is_dir {
+            return String::new();
+        }
+        match self.disp.rfind('.') {
+            Some(i) if i > 0 => self.disp[i + 1..].to_lowercase(),
+            _ => String::new(),
+        }
+    }
+
+    pub fn is_exec(&self) -> bool {
+        matches!(self.ext().as_str(), "exe" | "com" | "bat" | "cmd" | "ps1" | "msi")
+    }
+}
+
+pub fn wstr(s: &OsStr) -> Vec<u16> {
+    s.encode_wide().chain(std::iter::once(0)).collect()
+}
+
+pub fn wz(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Win32 API に渡すための長いパス (\\?\) 形式の UTF-16
+pub fn long_path_w(p: &Path) -> Vec<u16> {
+    let s: Vec<u16> = p.as_os_str().encode_wide().collect();
+    let bs = b'\\' as u16;
+    let starts = |pre: &str| {
+        let pw: Vec<u16> = pre.encode_utf16().collect();
+        s.len() >= pw.len() && s[..pw.len()] == pw[..]
+    };
+    let mut out: Vec<u16> = Vec::with_capacity(s.len() + 8);
+    if starts(r"\\?\") || starts(r"\\.\") {
+        out.extend(&s);
+    } else if s.len() >= 2 && s[0] == bs && s[1] == bs {
+        out.extend(r"\\?\UNC\".encode_utf16());
+        out.extend(&s[2..]);
+    } else if s.len() >= 3 && s[1] == b':' as u16 {
+        out.extend(r"\\?\".encode_utf16());
+        out.extend(&s);
+    } else {
+        out.extend(&s);
+    }
+    out.push(0);
+    out
+}
+
+/// 表示用のパス文字列（\\?\ を取り除く）
+pub fn disp_path(p: &Path) -> String {
+    let s = p.to_string_lossy().to_string();
+    if let Some(r) = s.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{}", r)
+    } else if let Some(r) = s.strip_prefix(r"\\?\") {
+        r.to_string()
+    } else {
+        s
+    }
+}
+
+/// 字句的に正規化（`.`/`..` を解決、区切りを `\` に統一）
+pub fn normalize(p: &Path) -> PathBuf {
+    let mut prefix: Option<OsString> = None;
+    let mut parts: Vec<OsString> = Vec::new();
+    for c in p.components() {
+        match c {
+            Component::Prefix(pre) => {
+                let s = match pre.kind() {
+                    Prefix::Disk(d) | Prefix::VerbatimDisk(d) => {
+                        OsString::from(format!("{}:", (d as char).to_ascii_uppercase()))
+                    }
+                    Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
+                        let mut s = OsString::from(r"\\");
+                        s.push(server);
+                        s.push(r"\");
+                        s.push(share);
+                        s
+                    }
+                    _ => pre.as_os_str().to_os_string(),
+                };
+                prefix = Some(s);
+            }
+            Component::RootDir => {}
+            Component::CurDir => {}
+            Component::ParentDir => {
+                parts.pop();
+            }
+            Component::Normal(n) => parts.push(n.to_os_string()),
+        }
+    }
+    let mut s = prefix.unwrap_or_default();
+    s.push(r"\");
+    for (i, part) in parts.iter().enumerate() {
+        if i > 0 {
+            s.push(r"\");
+        }
+        s.push(part);
+    }
+    PathBuf::from(s)
+}
+
+/// `input` を `base` 基準で解決
+pub fn resolve(base: &Path, input: &str) -> PathBuf {
+    let input = input.trim().trim_matches('"');
+    let expanded = expand_env(input);
+    let p = Path::new(&expanded);
+    // "D:" のようなドライブ指定のみ
+    if expanded.len() == 2 && expanded.as_bytes()[1] == b':' {
+        return PathBuf::from(format!("{}\\", expanded.to_ascii_uppercase()));
+    }
+    if p.is_absolute() {
+        normalize(p)
+    } else if expanded.starts_with('\\') {
+        // ルート相対
+        let root: PathBuf = base.components().take(2).collect();
+        normalize(&root.join(&expanded[1..]))
+    } else {
+        normalize(&base.join(p))
+    }
+}
+
+/// %VAR% を展開
+pub fn expand_env(s: &str) -> String {
+    let mut out = String::new();
+    let mut rest = s;
+    while let Some(i) = rest.find('%') {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + 1..];
+        if let Some(j) = after.find('%') {
+            let name = &after[..j];
+            match std::env::var(name) {
+                Ok(v) if !name.is_empty() => out.push_str(&v),
+                _ => {
+                    out.push('%');
+                    out.push_str(name);
+                    out.push('%');
+                }
+            }
+            rest = &after[j + 1..];
+        } else {
+            out.push('%');
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+pub fn parent_of(p: &Path) -> Option<PathBuf> {
+    let n = normalize(p);
+    n.parent().map(|x| x.to_path_buf())
+}
+
+pub fn read_dir(dir: &Path, show_hidden: bool) -> std::io::Result<Vec<Entry>> {
+    let mut v = Vec::new();
+    for de in std::fs::read_dir(dir)? {
+        let de = match de {
+            Ok(d) => d,
+            Err(_) => continue,
+        };
+        let name = de.file_name();
+        let ft = de.file_type().ok();
+        let md = de.metadata().ok();
+        let attrs = md.as_ref().map(|m| m.file_attributes()).unwrap_or(0);
+        if !show_hidden && attrs & (ATTR_HIDDEN | ATTR_SYSTEM) != 0 {
+            continue;
+        }
+        let is_link = ft.map(|t| t.is_symlink()).unwrap_or(false);
+        let is_dir = attrs & ATTR_DIRECTORY != 0
+            || ft.map(|t| t.is_dir() || t.is_symlink_dir()).unwrap_or(false);
+        let size = if is_dir { 0 } else { md.as_ref().map(|m| m.file_size()).unwrap_or(0) };
+        let modified = md.as_ref().and_then(|m| m.modified().ok());
+        v.push(Entry {
+            disp: name.to_string_lossy().to_string(),
+            wide: wstr(&name),
+            name,
+            is_dir,
+            is_link,
+            is_parent: false,
+            size,
+            modified,
+            attrs,
+        });
+    }
+    Ok(v)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SortKey {
+    Name,
+    Ext,
+    Size,
+    Date,
+    None,
+}
+
+impl SortKey {
+    pub fn label(self) -> &'static str {
+        match self {
+            SortKey::Name => "名前",
+            SortKey::Ext => "拡張子",
+            SortKey::Size => "サイズ",
+            SortKey::Date => "日付",
+            SortKey::None => "なし",
+        }
+    }
+    pub fn from_str(s: &str) -> SortKey {
+        match s {
+            "ext" => SortKey::Ext,
+            "size" => SortKey::Size,
+            "date" => SortKey::Date,
+            "none" => SortKey::None,
+            _ => SortKey::Name,
+        }
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SortKey::Name => "name",
+            SortKey::Ext => "ext",
+            SortKey::Size => "size",
+            SortKey::Date => "date",
+            SortKey::None => "none",
+        }
+    }
+}
+
+fn cmp_name(a: &Entry, b: &Entry) -> Ordering {
+    let r = unsafe { StrCmpLogicalW(a.wide.as_ptr(), b.wide.as_ptr()) };
+    r.cmp(&0)
+}
+
+pub fn sort_entries(v: &mut [Entry], key: SortKey, reverse: bool) {
+    if key == SortKey::None {
+        return;
+    }
+    v.sort_by(|a, b| {
+        // ".." は先頭、ディレクトリはファイルより前
+        match (a.is_parent, b.is_parent) {
+            (true, false) => return Ordering::Less,
+            (false, true) => return Ordering::Greater,
+            _ => {}
+        }
+        match (a.is_dir, b.is_dir) {
+            (true, false) => return Ordering::Less,
+            (false, true) => return Ordering::Greater,
+            _ => {}
+        }
+        let o = match key {
+            SortKey::Name => cmp_name(a, b),
+            SortKey::Ext => a.ext().cmp(&b.ext()).then_with(|| cmp_name(a, b)),
+            SortKey::Size => a.size.cmp(&b.size).then_with(|| cmp_name(a, b)),
+            SortKey::Date => a.modified.cmp(&b.modified).then_with(|| cmp_name(a, b)),
+            SortKey::None => Ordering::Equal,
+        };
+        if reverse { o.reverse() } else { o }
+    });
+}
+
+/// ワイルドカード（`*`, `?`）。`;` または空白区切りで複数指定可。大文字小文字無視。
+pub fn mask_match(mask: &str, name: &str) -> bool {
+    let pats: Vec<&str> = mask.split(|c| c == ';' || c == ' ').filter(|s| !s.is_empty()).collect();
+    if pats.is_empty() {
+        return true;
+    }
+    let n: Vec<char> = name.to_lowercase().chars().collect();
+    pats.iter().any(|p| {
+        let p: Vec<char> = p.to_lowercase().chars().collect();
+        wild(&p, &n)
+    })
+}
+
+fn wild(p: &[char], s: &[char]) -> bool {
+    let (mut pi, mut si) = (0, 0);
+    let (mut star, mut mark) = (usize::MAX, 0);
+    while si < s.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == s[si]) {
+            pi += 1;
+            si += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = pi;
+            mark = si;
+            pi += 1;
+        } else if star != usize::MAX {
+            pi = star + 1;
+            mark += 1;
+            si = mark;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// 3 桁区切り
+pub fn commas(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// 単位付きサイズ (例: 1.5G)
+pub fn human(n: u64) -> String {
+    const U: [&str; 6] = ["K", "M", "G", "T", "P", "E"];
+    if n < 1000 {
+        return n.to_string();
+    }
+    let mut v = n as f64;
+    let mut i = 0;
+    loop {
+        v /= 1024.0;
+        if v < 1000.0 || i == U.len() - 1 {
+            break;
+        }
+        i += 1;
+    }
+    if v < 10.0 {
+        format!("{:.1}{}", v, U[i])
+    } else {
+        format!("{:.0}{}", v, U[i])
+    }
+}
+
+/// 幅に応じたサイズ表記
+pub fn size_fit(n: u64, w: usize) -> String {
+    let c = commas(n);
+    if c.len() <= w {
+        c
+    } else {
+        human(n)
+    }
+}
+
+pub struct LocalTime {
+    pub year: u16,
+    pub month: u16,
+    pub day: u16,
+    pub hour: u16,
+    pub min: u16,
+    pub sec: u16,
+}
+
+pub fn local_time(t: SystemTime) -> Option<LocalTime> {
+    // 1601-01-01 からの 100ns 単位
+    const EPOCH_DIFF: i128 = 11_644_473_600 * 10_000_000;
+    let ticks: i128 = match t.duration_since(SystemTime::UNIX_EPOCH) {
+        Ok(d) => d.as_nanos() as i128 / 100 + EPOCH_DIFF,
+        Err(e) => EPOCH_DIFF - e.duration().as_nanos() as i128 / 100,
+    };
+    if ticks < 0 {
+        return None;
+    }
+    let ft = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
+    unsafe {
+        let mut st: SYSTEMTIME = std::mem::zeroed();
+        let mut lt: SYSTEMTIME = std::mem::zeroed();
+        if FileTimeToSystemTime(&ft, &mut st) == 0 {
+            return None;
+        }
+        if SystemTimeToTzSpecificLocalTime(std::ptr::null(), &st, &mut lt) == 0 {
+            return None;
+        }
+        Some(LocalTime {
+            year: lt.wYear,
+            month: lt.wMonth,
+            day: lt.wDay,
+            hour: lt.wHour,
+            min: lt.wMinute,
+            sec: lt.wSecond,
+        })
+    }
+}
+
+pub fn fmt_time_long(t: Option<SystemTime>) -> String {
+    match t.and_then(local_time) {
+        Some(l) => format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", l.year, l.month, l.day, l.hour, l.min, l.sec),
+        None => "                   ".into(),
+    }
+}
+
+pub fn fmt_time_mid(t: Option<SystemTime>) -> String {
+    match t.and_then(local_time) {
+        Some(l) => format!("{:04}-{:02}-{:02} {:02}:{:02}", l.year, l.month, l.day, l.hour, l.min),
+        None => "                ".into(),
+    }
+}
+
+pub fn fmt_time_short(t: Option<SystemTime>) -> String {
+    match t.and_then(local_time) {
+        Some(l) => format!("{:02}-{:02}-{:02} {:02}:{:02}", l.year % 100, l.month, l.day, l.hour, l.min),
+        None => "              ".into(),
+    }
+}
+
+pub fn fmt_attrs(a: u32) -> String {
+    let f = |bit: u32, c: char| if a & bit != 0 { c } else { '-' };
+    [f(ATTR_READONLY, 'R'), f(ATTR_HIDDEN, 'H'), f(ATTR_SYSTEM, 'S'), f(ATTR_ARCHIVE, 'A')]
+        .iter()
+        .collect()
+}
+
+/// (利用可能, 合計)
+pub fn disk_space(p: &Path) -> Option<(u64, u64)> {
+    let w = long_path_w(p);
+    let (mut avail, mut total, mut free) = (0u64, 0u64, 0u64);
+    let ok = unsafe { GetDiskFreeSpaceExW(w.as_ptr(), &mut avail, &mut total, &mut free) };
+    if ok != 0 { Some((avail, total)) } else { None }
+}
+
+pub fn drives() -> Vec<char> {
+    let mask = unsafe { GetLogicalDrives() };
+    (0..26).filter(|i| mask & (1 << i) != 0).map(|i| (b'A' + i as u8) as char).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wildcard() {
+        assert!(mask_match("*.txt", "a.TXT"));
+        assert!(mask_match("*.rs;*.toml", "Cargo.toml"));
+        assert!(!mask_match("*.rs", "a.rsx"));
+        assert!(mask_match("a?c*", "abcdef"));
+        assert!(mask_match("", "x"));
+    }
+
+    #[test]
+    fn norm() {
+        assert_eq!(normalize(Path::new(r"c:\a\b\..\c\.")), PathBuf::from(r"C:\a\c"));
+        assert_eq!(normalize(Path::new(r"C:\")), PathBuf::from(r"C:\"));
+        assert_eq!(normalize(Path::new(r"\\srv\share\x\..")), PathBuf::from(r"\\srv\share\"));
+        assert_eq!(resolve(Path::new(r"C:\a"), "d:"), PathBuf::from(r"D:\"));
+        assert_eq!(resolve(Path::new(r"C:\a\b"), ".."), PathBuf::from(r"C:\a"));
+        assert_eq!(resolve(Path::new(r"C:\a\b"), r"\x"), PathBuf::from(r"C:\x"));
+    }
+
+    #[test]
+    fn longpath() {
+        let w = long_path_w(Path::new(r"C:\a"));
+        assert_eq!(String::from_utf16_lossy(&w[..w.len() - 1]), r"\\?\C:\a");
+        let w = long_path_w(Path::new(r"\\srv\s\a"));
+        assert_eq!(String::from_utf16_lossy(&w[..w.len() - 1]), r"\\?\UNC\srv\s\a");
+    }
+
+    #[test]
+    fn number() {
+        assert_eq!(commas(1234567), "1,234,567");
+        assert_eq!(commas(12), "12");
+        assert_eq!(human(1536), "1.5K");
+    }
+}
