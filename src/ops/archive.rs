@@ -85,29 +85,76 @@ pub(super) fn lha_name(h: &delharc::LhaHeader) -> String {
         dir.push(b'/');
     }
     dir.extend_from_slice(&file);
-    decode_name(&dir)
+    decode_lha_name(&dir)
 }
 
-/// 書庫の大きさから末尾の 0x1A の詰め物を除いた長さ
+/// LHA の名前は Shift_JIS が基本。Shift_JIS として正しい並びなら、UTF-8 としても読めても Shift_JIS とする
+/// （半角カナの並びなどは UTF-8 としても成立してしまう）。Shift_JIS として読めないときだけ UTF-8 を試す。
+fn decode_lha_name(raw: &[u8]) -> String {
+    let (s, had_errors) = encoding_rs::SHIFT_JIS.decode_without_bom_handling(raw);
+    if !had_errors {
+        return s.into_owned();
+    }
+    match std::str::from_utf8(raw) {
+        Ok(u) => u.to_string(),
+        Err(_) => s.into_owned(),
+    }
+}
+
+/// 書庫として読む長さ。見出しと圧縮後の大きさに従って項目をたどり、最後の項目より後ろが
+/// 0x1A（Ctrl+Z）だけなら、そこまでを書庫とする（詰め物は中身の外側だけ。中身の末尾の 0x1A は削らない）。
+/// 見出しが読めないなど判断できないときは全体を返し、エラーは解凍時に報告する。
 fn lha_data_len(f: &File) -> io::Result<u64> {
-    use std::os::windows::fs::FileExt;
-    let mut len = f.metadata()?.len();
-    let mut buf = vec![0u8; 4096];
-    while len > 0 {
-        let n = (len as usize).min(buf.len());
-        let got = f.seek_read(&mut buf[..n], len - n as u64)?;
-        if got != n {
-            break;
-        }
-        let pad = buf[..n].iter().rev().take_while(|&&b| b == 0x1A).count();
-        len -= pad as u64;
-        if pad < n {
-            break;
+    use io::{Seek, SeekFrom};
+    struct Count<R> {
+        r: R,
+        n: u64,
+    }
+    impl<R: Read> Read for Count<R> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let k = self.r.read(buf)?;
+            self.n += k as u64;
+            Ok(k)
         }
     }
-    // Windows の seek_read は読み取り位置を動かすので先頭へ戻す
-    io::Seek::seek(&mut &*f, io::SeekFrom::Start(0))?;
-    Ok(len)
+    let len = f.metadata()?.len();
+    let mut rd = BufReader::new(f);
+    let mut pos = 0u64;
+    let end = loop {
+        if pos >= len {
+            break len;
+        }
+        rd.seek(SeekFrom::Start(pos))?;
+        let mut first = [0u8; 1];
+        rd.read_exact(&mut first)?;
+        if first[0] == 0x1A {
+            // 残りがすべて 0x1A なら詰め物（0x1A で始まる正しい見出しもあり得るので全部確かめる）
+            let mut left = len - pos - 1;
+            let mut buf = [0u8; 8192];
+            let mut pad = true;
+            while left > 0 && pad {
+                let n = rd.read(&mut buf[..(left as usize).min(8192)])?;
+                if n == 0 {
+                    break;
+                }
+                pad = buf[..n].iter().all(|&b| b == 0x1A);
+                left -= n as u64;
+            }
+            if pad {
+                break pos;
+            }
+        }
+        rd.seek(SeekFrom::Start(pos))?;
+        let mut c = Count { r: &mut rd, n: 0 };
+        match delharc::LhaHeader::read(&mut c) {
+            Ok(Some(h)) => pos = pos.saturating_add(c.n).saturating_add(h.compressed_size),
+            // 終端の 0 か、読めない見出し
+            _ => break len,
+        }
+    };
+    drop(rd);
+    io::Seek::seek(&mut &*f, SeekFrom::Start(0))?;
+    Ok(end)
 }
 
 type LhaReader = delharc::LhaDecodeReader<io::Take<BufReader<File>>>;

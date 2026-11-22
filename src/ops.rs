@@ -2636,11 +2636,17 @@ mod tests {
     fn lha_unpack_tolerates_ctrl_z_padding() {
         let d = TempDir::new("lzhpad");
         write(&d.path("a.txt"), &"ABC ".repeat(500));
+        // 最後の項目は無圧縮（lh0）で、中身自体が 0x1A で終わる（詰め物と取り違えてはいけない）
+        let tail = [noise(3000, 5), vec![0x1A; 7]].concat();
+        write_bytes(&d.path("tail.bin"), &tail);
         let zp = d.path("base.lzh");
         let mut a = lha::LhaArchive::new(File::create(&zp).unwrap());
-        let mut f = File::open(d.path("a.txt")).unwrap();
-        assert!(a.add_file(&[b"a.txt".to_vec()], lha::dos_time(None), &mut f, &mut |_| true).is_ok());
+        for n in ["a.txt", "tail.bin"] {
+            let mut f = File::open(d.path(n)).unwrap();
+            assert!(a.add_file(&[n.as_bytes().to_vec()], lha::dos_time(None), &mut f, &mut |_| true).is_ok());
+        }
         a.finish().unwrap();
+        assert_eq!(lha_entries(&zp)[1].1, "-lh0-");
         let base = std::fs::read(&zp).unwrap();
         let body = &base[..base.len() - 1]; // 終端の 0 を除いたもの
         let variants: Vec<(&str, Vec<u8>)> = vec![
@@ -2654,9 +2660,28 @@ mod tests {
             std::fs::write(&p, bytes).unwrap();
             let out = d.path(&format!("out-{}", name));
             let r = run_job(JobKind::Unpack, vec![p], Some(out.clone()), overwrite);
-            assert_eq!((r.ok_files, r.failed), (1, 0), "{}: {:?}", name, r.errors);
+            assert_eq!((r.ok_files, r.failed), (2, 0), "{}: {:?}", name, r.errors);
             assert!(r.errors.is_empty(), "{}: {:?}", name, r.errors);
             assert_eq!(read(&out.join("a.txt")), "ABC ".repeat(500));
+            assert_eq!(std::fs::read(out.join("tail.bin")).unwrap(), tail, "{}", name);
         }
+    }
+
+    #[test]
+    fn lha_names_are_shift_jis_even_if_valid_utf8() {
+        // 「ﾂｩ」の Shift_JIS（C2 A9）は UTF-8 の「©」としても読めてしまう
+        let d = TempDir::new("lzhsj");
+        let src = d.path("ﾂｩ.txt");
+        write(&src, "kana");
+        let zp = d.path("k.lzh");
+        let p = run_job(JobKind::Pack, vec![src.clone()], Some(zp.clone()), overwrite);
+        assert_eq!(p.ok_files, 1, "{:?}", p.errors);
+        assert_eq!(lha_entries(&zp)[0].0, vec![0xC2, 0xA9, b'.', b't', b'x', b't']);
+        let l = list_archive(&zp).unwrap();
+        assert_eq!(l.items[0].parts, ["ﾂｩ.txt"]);
+        let out = d.path("out");
+        let p = run_job(JobKind::Unpack, vec![zp], Some(out.clone()), overwrite);
+        assert_eq!(p.ok_files, 1, "{:?}", p.errors);
+        assert_eq!(read(&out.join("ﾂｩ.txt")), "kana");
     }
 }
