@@ -2892,7 +2892,7 @@ mod tests {
         // 危険な名前の項目は表示しない旨
         assert!(app.status.as_ref().unwrap().0.contains("1 個"), "{:?}", app.status);
         let sc = screen(&mut app);
-        assert!(sc.contains("[書庫]") && sc.contains("arc.zip"), "{}", sc);
+        assert!(sc.contains("[書庫・読むだけ]") && sc.contains("arc.zip"), "{}", sc);
         assert!(app.title().contains("arc.zip"));
 
         // 書庫の中では変更する操作は使えない（同じ名前の実在のファイルに触れない）
