@@ -28,7 +28,7 @@ use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use windows_sys::Win32::Storage::FileSystem::{
-    CopyFileExW, FileBasicInfo, FileDispositionInfo, FileDispositionInfoEx, FileIdInfo, FileRenameInfo,
+    CopyFileExW, GetFinalPathNameByHandleW, FileBasicInfo, FileDispositionInfo, FileDispositionInfoEx, FileIdInfo, FileRenameInfo,
     GetFileInformationByHandle, GetFileInformationByHandleEx, MoveFileExW, SetFileAttributesW, SetFileInformationByHandle,
     BY_HANDLE_FILE_INFORMATION, COPY_FILE_COPY_SYMLINK, COPY_FILE_FAIL_IF_EXISTS, FILE_ID_INFO, FILE_RENAME_INFO,
 };
@@ -291,10 +291,30 @@ fn set_attrs_handle(f: &File, attrs: u32) -> io::Result<()> {
     set_info(f, FileBasicInfo, &BasicInfo { creation: 0, access: 0, write: 0, change: 0, attrs })
 }
 
-/// 同じディレクトリ内での名前変更（`name` はファイル名のみ）。既存があれば失敗する。
-fn rename_handle(f: &File, name: &std::ffi::OsStr) -> io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    let w: Vec<u16> = name.encode_wide().collect();
+/// ハンドルが指している実体の完全パス（`\\?\C:\...` / `\\?\UNC\...` 形式。リンク・短い名前は解決済み）
+fn final_path(f: &File) -> io::Result<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    let mut buf = vec![0u16; 512];
+    loop {
+        // FILE_NAME_NORMALIZED | VOLUME_NAME_DOS
+        let n = unsafe { GetFinalPathNameByHandleW(raw(f), buf.as_mut_ptr(), buf.len() as u32, 0) } as usize;
+        if n == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if n < buf.len() {
+            return Ok(PathBuf::from(OsString::from_wide(&buf[..n])));
+        }
+        buf.resize(n + 1, 0);
+    }
+}
+
+/// ハンドルの対象を `new_path`（完全パス）へ名前変更する。既存があれば失敗する。
+/// ファイル名だけを渡すとカレントディレクトリ基準になるため、必ず完全パスを渡すこと。
+fn rename_handle(f: &File, new_path: &Path) -> io::Result<()> {
+    if !new_path.is_absolute() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "rename_handle: 完全パスが必要です"));
+    }
+    let w: Vec<u16> = long_path_w(new_path).into_iter().take_while(|&c| c != 0).collect();
     let off_name = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
     let off_len = std::mem::offset_of!(FILE_RENAME_INFO, FileNameLength);
     let size = (off_name + (w.len() + 1) * 2).max(std::mem::size_of::<FILE_RENAME_INFO>());
@@ -795,10 +815,19 @@ impl Worker {
         let Some(orig_name) = target.file_name() else {
             return Commit::Failed(io::Error::from_raw_os_error(123));
         };
+        // 退避・復元先は、保持している実体が今ある場所から決める（完全パス）
+        let dir = match final_path(&held) {
+            Ok(p) => match p.parent() {
+                Some(d) => d.to_path_buf(),
+                None => return Commit::Failed(io::Error::from_raw_os_error(123)),
+            },
+            Err(e) => return Commit::Failed(e),
+        };
+        let orig_path = dir.join(orig_name);
         let mut bak = None;
         for _ in 0..16 {
             let n = temp_name("bak");
-            match rename_handle(&held, n.as_ref()) {
+            match rename_handle(&held, &dir.join(&n)) {
                 Ok(()) => {
                     bak = Some(n);
                     break;
@@ -810,7 +839,7 @@ impl Worker {
         let Some(bak) = bak else {
             return Commit::Failed(io::Error::from_raw_os_error(ERROR_FILE_EXISTS));
         };
-        let bak_path = target.with_file_name(&bak);
+        let bak_path = dir.join(&bak);
         match move_file_ex(from, target, MOVEFILE_WRITE_THROUGH) {
             Ok(()) => {
                 if let Err(e) = delete_handle(&held) {
@@ -825,7 +854,7 @@ impl Worker {
             }
             Err(e) => {
                 // 元に戻す（戻せなければ退避名のまま残す。データは失われない）
-                if let Err(e2) = rename_handle(&held, orig_name) {
+                if let Err(e2) = rename_handle(&held, &orig_path) {
                     self.note_error(format!(
                         "{}: 元のファイルを {} へ退避したまま戻せませんでした: {}",
                         disp_path(target),
@@ -1214,8 +1243,11 @@ mod tests {
     struct TempDir(PathBuf);
     impl TempDir {
         fn new(tag: &str) -> TempDir {
+            Self::new_in(&std::env::temp_dir(), tag)
+        }
+        fn new_in(base: &Path, tag: &str) -> TempDir {
             let n = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let p = std::env::temp_dir().join(format!("fdmodoki-test-{}-{}-{}", tag, std::process::id(), n));
+            let p = base.join(format!("fdmodoki-test-{}-{}-{}", tag, std::process::id(), n));
             std::fs::create_dir_all(&p).unwrap();
             TempDir(p)
         }
@@ -1541,7 +1573,10 @@ mod tests {
             .arg(d.path("src"))
             .output()
             .unwrap();
-        assert!(st.status.success());
+        if !st.status.success() {
+            eprintln!("ジャンクションを作成できないため省略: {}", String::from_utf8_lossy(&st.stderr));
+            return;
+        }
         let p = run_job(JobKind::Copy, vec![d.path("src")], Some(d.path("J")), overwrite);
         assert_eq!(p.failed, 1, "{:?}", p.errors);
         assert!(!d.path("src").join("src").exists());
@@ -1575,6 +1610,198 @@ mod tests {
         assert_eq!((p.ok_files, p.failed), (0, 1), "{:?}", p.errors);
         assert_eq!(read(&d.path("b.txt")), "B");
         assert!(!d.path("dst").join("b.txt").exists());
+        assert!(d.leftovers().is_empty(), "{:?}", d.leftovers());
+    }
+
+    // ------------------------------------------------------------ 名前変更の基準ディレクトリ
+
+    #[test]
+    fn rename_handle_uses_full_path() {
+        let d = TempDir::new("ren");
+        let a = d.path("a.txt");
+        write(&a, "A");
+        let f = open_held(&a).unwrap();
+        // 相対名は受け付けない（カレントディレクトリ基準になるため）
+        assert!(rename_handle(&f, Path::new("b.txt")).is_err());
+        let dir = final_path(&f).unwrap().parent().unwrap().to_path_buf();
+        rename_handle(&f, &dir.join("b.txt")).unwrap();
+        drop(f);
+        assert_eq!(read(&d.path("b.txt")), "A");
+        assert!(!Path::new("b.txt").exists());
+    }
+
+    /// 上書きの確定がカレントディレクトリに依存しないこと。
+    /// このテスト自身を、書き込めない別のディレクトリ（%WINDIR%）をカレントにして実行する。
+    #[test]
+    fn replace_independent_of_current_dir() {
+        if std::env::var_os("FDMODOKI_CHILD").is_some() {
+            return;
+        }
+        let windir = std::env::var_os("WINDIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        for t in ["ops::tests::replace_ok_readonly_target", "ops::tests::replace_fails_safely_when_target_in_use"] {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([t, "--exact", "--test-threads=1"])
+                .current_dir(&windir)
+                .env("FDMODOKI_CHILD", "1")
+                .output()
+                .unwrap();
+            let so = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && so.contains("1 passed"), "{}\n{}", so, String::from_utf8_lossy(&out.stderr));
+        }
+    }
+
+    // ------------------------------------------------------------ 試験用ボリューム
+    // FDMODOKI_TEST_SMALL=T:（小さい NTFS）, FDMODOKI_TEST_FAT=U:（FAT32）を指定したときだけ実行
+
+    fn test_volume(var: &str) -> Option<PathBuf> {
+        let v = std::env::var(var).ok()?;
+        let root = PathBuf::from(format!("{}\\", v.trim_end_matches('\\')));
+        if std::fs::metadata(&root).is_err() {
+            eprintln!("{} ({}) が見つからないため省略", var, v);
+            return None;
+        }
+        Some(root)
+    }
+
+    fn make_file(p: &Path, mb: usize) {
+        let mut f = std::io::BufWriter::new(File::create(p).unwrap());
+        let chunk = vec![0xA5u8; 1 << 20];
+        for _ in 0..mb {
+            f.write_all(&chunk).unwrap();
+        }
+    }
+
+    #[test]
+    fn disk_full_keeps_original_and_leaves_nothing() {
+        let Some(vol) = test_volume("FDMODOKI_TEST_SMALL") else { return };
+        let total = {
+            let mut free = 0u64;
+            let mut tot = 0u64;
+            let w = long_path_w(&vol);
+            unsafe {
+                windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(w.as_ptr(), &mut free, &mut tot, std::ptr::null_mut());
+            }
+            tot
+        };
+        assert!(total > 0 && total < 1 << 30, "試験用ボリュームが大きすぎます");
+        let src = TempDir::new("full-src");
+        let dst = TempDir::new_in(&vol, "full");
+        let big = src.path("big.bin");
+        make_file(&big, (total >> 20) as usize + 8); // 容量より大きい
+        // (1) 上書き：既存ファイルは元のまま
+        write(&dst.path("big.bin"), "ORIGINAL");
+        let p = run_job(JobKind::Copy, vec![big.clone()], Some(dst.0.clone()), overwrite);
+        assert_eq!((p.ok_files, p.failed), (0, 1), "{:?}", p.errors);
+        assert!(p.errors[0].contains("容量"), "{:?}", p.errors);
+        assert_eq!(read(&dst.path("big.bin")), "ORIGINAL");
+        assert!(dst.leftovers().is_empty(), "{:?}", dst.leftovers());
+        // (2) 新規：途中までのファイルを残さない
+        std::fs::remove_file(dst.path("big.bin")).unwrap();
+        let p = run_job(JobKind::Copy, vec![big.clone()], Some(dst.0.clone()), overwrite);
+        assert_eq!((p.ok_files, p.failed), (0, 1), "{:?}", p.errors);
+        assert!(!dst.path("big.bin").exists());
+        assert!(dst.leftovers().is_empty(), "{:?}", dst.leftovers());
+        // (3) 移動：容量不足なら移動元は消さない
+        let p = run_job(JobKind::Move, vec![big.clone()], Some(dst.0.clone()), overwrite);
+        assert_eq!((p.ok_files, p.failed), (0, 1), "{:?}", p.errors);
+        assert!(big.exists());
+        assert!(dst.leftovers().is_empty(), "{:?}", dst.leftovers());
+    }
+
+    #[test]
+    fn fat32_readonly_replace_move_and_cleanup() {
+        let Some(vol) = test_volume("FDMODOKI_TEST_FAT") else { return };
+        let d = TempDir::new_in(&vol, "fat");
+        let local = TempDir::new("fat-local");
+        let (w, _tx) = worker();
+        // 読み取り専用の上書き先を置き換える
+        let (tmp, tgt) = (d.path("~fdmodoki.x.tmp"), d.path("a.txt"));
+        write(&tmp, "NEW");
+        write(&tgt, "OLD");
+        set_readonly(&tgt, true).unwrap();
+        let snap = snapshot(&tgt).unwrap();
+        assert!(matches!(w.commit(&tmp, &tgt, Some(&snap)), Commit::Done));
+        assert_eq!(read(&tgt), "NEW");
+        // 読み取り専用の一時ファイルを削除
+        let t = d.path("~fdmodoki.y.tmp");
+        write(&t, "x");
+        set_readonly(&t, true).unwrap();
+        w.discard_temp(&t);
+        assert!(!t.exists());
+        assert!(w.p().errors.is_empty(), "{:?}", w.p().errors);
+        assert!(d.leftovers().is_empty(), "{:?}", d.leftovers());
+        // 別ボリューム移動：FAT32 上の読み取り専用ファイルを C: へ（移動元の削除が FAT32 上で行われる）
+        let s = d.path("ro.txt");
+        write(&s, "RO");
+        set_readonly(&s, true).unwrap();
+        let p = run_job(JobKind::Move, vec![s.clone()], Some(local.0.clone()), overwrite);
+        assert_eq!((p.ok_files, p.failed), (1, 0), "{:?}", p.errors);
+        assert!(!s.exists());
+        assert_eq!(read(&local.path("ro.txt")), "RO");
+        // C: から FAT32 へ、既存の読み取り専用ファイルを上書きして移動
+        write(&d.path("ro.txt"), "OLD");
+        set_readonly(&d.path("ro.txt"), true).unwrap();
+        let p = run_job(JobKind::Move, vec![local.path("ro.txt")], Some(d.0.clone()), overwrite);
+        assert_eq!((p.ok_files, p.failed), (1, 0), "{:?}", p.errors);
+        assert_eq!(read(&d.path("ro.txt")), "RO");
+        assert!(!local.path("ro.txt").exists());
+        assert!(d.leftovers().is_empty() && local.leftovers().is_empty());
+    }
+
+    // ------------------------------------------------------------ シンボリックリンク
+    // 作成権限（開発者モード等）が無ければ省略
+
+    fn can_symlink(d: &TempDir) -> bool {
+        let t = d.path("__probe");
+        write(&t, "");
+        let ok = std::os::windows::fs::symlink_file(&t, d.path("__probe.lnk")).is_ok();
+        let _ = std::fs::remove_file(d.path("__probe.lnk"));
+        let _ = std::fs::remove_file(&t);
+        if !ok {
+            eprintln!("シンボリックリンクを作成できないため省略");
+        }
+        ok
+    }
+
+    #[test]
+    fn symlinks_are_not_followed() {
+        let d = TempDir::new("sym");
+        if !can_symlink(&d) {
+            return;
+        }
+        let real = d.path("real.txt");
+        write(&real, "REAL");
+        std::fs::create_dir(d.path("dst")).unwrap();
+        std::fs::create_dir(d.path("outside")).unwrap();
+        // (1) ファイルへのリンクをコピーすると、リンク自体が複製される
+        std::os::windows::fs::symlink_file(&real, d.path("link.txt")).unwrap();
+        let p = run_job(JobKind::Copy, vec![d.path("link.txt")], Some(d.path("dst")), overwrite);
+        assert_eq!((p.ok_files, p.failed), (1, 0), "{:?}", p.errors);
+        assert!(std::fs::symlink_metadata(d.path("dst").join("link.txt")).unwrap().file_type().is_symlink());
+        // (2) 上書き先がリンクでも、リンク先のファイルには書き込まない
+        write(&d.path("victim.txt"), "VICTIM");
+        std::os::windows::fs::symlink_file(d.path("victim.txt"), d.path("dst").join("a.txt")).unwrap();
+        write(&d.path("a.txt"), "NEW");
+        let p = run_job(JobKind::Copy, vec![d.path("a.txt")], Some(d.path("dst")), overwrite);
+        assert_eq!((p.ok_files, p.failed), (1, 0), "{:?}", p.errors);
+        assert_eq!(read(&d.path("victim.txt")), "VICTIM");
+        assert!(!std::fs::symlink_metadata(d.path("dst").join("a.txt")).unwrap().file_type().is_symlink());
+        assert_eq!(read(&d.path("dst").join("a.txt")), "NEW");
+        // (3) コピー先の同名フォルダがディレクトリへのリンクなら、中へ書き込まない
+        std::fs::create_dir(d.path("tree")).unwrap();
+        write(&d.path("tree").join("f.txt"), "F");
+        std::os::windows::fs::symlink_dir(d.path("outside"), d.path("dst").join("tree")).unwrap();
+        let p = run_job(JobKind::Copy, vec![d.path("tree")], Some(d.path("dst")), overwrite);
+        assert_eq!(p.failed, 1, "{:?}", p.errors);
+        assert!(std::fs::read_dir(d.path("outside")).unwrap().next().is_none());
+        // (4) ディレクトリへのリンクのコピーは未対応として失敗
+        let p = run_job(JobKind::Copy, vec![d.path("dst").join("tree")], Some(d.0.join("outside")), overwrite);
+        assert_eq!(p.failed, 1, "{:?}", p.errors);
+        // (5) ディレクトリへのリンクを削除してもリンク先の中身は残る
+        write(&d.path("outside").join("keep.txt"), "KEEP");
+        let p = run_job(JobKind::Delete, vec![d.path("dst").join("tree")], None, overwrite);
+        assert_eq!((p.ok_files, p.failed), (1, 0), "{:?}", p.errors);
+        assert_eq!(read(&d.path("outside").join("keep.txt")), "KEEP");
         assert!(d.leftovers().is_empty(), "{:?}", d.leftovers());
     }
 }
