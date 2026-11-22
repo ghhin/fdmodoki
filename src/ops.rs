@@ -1316,7 +1316,7 @@ impl Worker {
 
 mod archive;
 mod lha;
-pub use archive::{archive_format, ArchiveFormat};
+pub use archive::{archive_format, list_archive, read_archive_entry, ArcItem, ArchiveFormat};
 
 // ---------------------------------------------------------------------------
 // テスト（実ファイルで確認する。%TEMP% 配下に作業フォルダを作って片付ける）
@@ -2441,6 +2441,18 @@ mod tests {
         assert!(p.errors.iter().any(|e| e.contains("CRC")), "{:?}", p.errors);
         assert_eq!(read(&out.join("ok.txt")), "OLD");
         assert!(d.leftovers().is_empty(), "{:?}", d.leftovers());
+
+        // 一覧（閲覧用）: 危険な名前は含めない。読み出しは最後まで読めば CRC を確かめる
+        let l = list_archive(&zp).unwrap();
+        assert_eq!(l.skipped, 2);
+        assert_eq!(l.items.len(), 1);
+        assert_eq!((l.items[0].parts.clone(), l.items[0].size, l.items[0].index), (vec!["ok.txt".to_string()], 8, 2));
+        assert_eq!(read_archive_entry(&zp, 2, 1 << 20).unwrap(), (b"NEWDATA!".to_vec(), 8));
+        assert_eq!(read_archive_entry(&zp, 2, 3).unwrap(), (b"NEW".to_vec(), 8));
+        let e = read_archive_entry(&d.path("broken.lzh"), 2, 1 << 20).unwrap_err();
+        assert!(e.contains("CRC"), "{}", e);
+        assert!(read_archive_entry(&zp, 5, 100).is_err());
+        assert!(list_archive(&d.path("data.txt")).is_err());
     }
 
     #[test]

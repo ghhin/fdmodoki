@@ -12,7 +12,7 @@ use crate::config::Config;
 use crate::fsutil::{self, disp_path, Entry, SortKey};
 use crate::grid::{attr, fit_name, str_width, truncate, truncate_left, Grid};
 use crate::lineedit::{EditResult, LineEdit};
-use crate::ops::{archive_format, Answer, ArchiveFormat, Job, JobKind, Question, Resolution};
+use crate::ops::{archive_format, Answer, ArcItem, ArchiveFormat, Job, JobKind, Question, Resolution};
 use crate::viewer::Viewer;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -76,6 +76,17 @@ pub enum Outcome {
     Quit,
 }
 
+/// 書庫（zip / lzh）の中を一覧しているときの状態（読むだけ）
+struct ArcView {
+    /// 書庫のパス（cwd の中のファイル）
+    path: PathBuf,
+    items: Vec<ArcItem>,
+    /// 書庫の中の今のフォルダ
+    dir: Vec<String>,
+    /// 表示中のファイル名 → items の位置
+    files: HashMap<OsString, usize>,
+}
+
 pub struct App {
     pub cfg: Config,
     pub hwnd: isize,
@@ -109,6 +120,8 @@ pub struct App {
     reorder: Vec<Entry>,
     /// マークしたファイルの連続名前変更の残り
     rename_queue: Vec<OsString>,
+    /// 書庫の中を一覧中
+    arc: Option<ArcView>,
     // レイアウト（マウス用に保持）
     list_y: usize,
     list_h: usize,
@@ -158,6 +171,7 @@ impl App {
             nav_hist: false,
             reorder: Vec::new(),
             rename_queue: Vec::new(),
+            arc: None,
             list_y: LIST_Y,
             list_h: 1,
             col_w: 1,
@@ -169,7 +183,22 @@ impl App {
     }
 
     pub fn title(&self) -> String {
-        format!("{} - fdmodoki", disp_path(&self.cwd))
+        format!("{} - fdmodoki", self.place())
+    }
+
+    /// 見出しに出す場所（書庫の中なら 書庫\中のフォルダ）
+    fn place(&self) -> String {
+        match &self.arc {
+            Some(a) => {
+                let mut s = disp_path(&a.path);
+                for c in &a.dir {
+                    s.push('\\');
+                    s.push_str(c);
+                }
+                s
+            }
+            None => disp_path(&self.cwd),
+        }
     }
 
     /// IME を有効にすべき状態か（入力欄が開いているとき）
@@ -196,6 +225,12 @@ impl App {
     fn chdir(&mut self, dir: &Path, select: Option<&OsString>) -> std::io::Result<()> {
         let dir = fsutil::normalize(dir);
         let mut list = fsutil::read_dir(&dir, self.show_hidden, self.show_system)?;
+        // 書庫の中から出る
+        if self.arc.take().is_some() {
+            self.marks.clear();
+            self.top = 0;
+            self.entries.clear();
+        }
         let changed = dir != self.cwd;
         if changed {
             self.marks.clear();
@@ -243,6 +278,9 @@ impl App {
     }
 
     fn reload(&mut self) {
+        if self.arc.is_some() && self.arc_reload() {
+            return;
+        }
         let cwd = self.cwd.clone();
         if let Err(e) = self.chdir(&cwd, None) {
             // カレントが消えた場合は存在する親へ
@@ -265,6 +303,20 @@ impl App {
     }
 
     fn go_parent(&mut self) {
+        if let Some(a) = self.arc.as_mut() {
+            if let Some(name) = a.dir.pop() {
+                self.marks.clear();
+                self.top = 0;
+                self.reorder.clear();
+                self.arc_show(Some(OsString::from(name)), false);
+            } else {
+                // 書庫から出て、書庫にカーソルを合わせる
+                let name = a.path.file_name().map(|n| n.to_os_string());
+                let cwd = self.cwd.clone();
+                self.go(cwd, name);
+            }
+            return;
+        }
         if let Some(p) = fsutil::parent_of(&self.cwd) {
             let name = self.cwd.file_name().map(|n| n.to_os_string());
             self.go(p, name);
@@ -277,6 +329,147 @@ impl App {
 
     fn set_info(&mut self, s: String) {
         self.status = Some((s, false));
+    }
+
+    // ------------------------------------------------------------ archive view
+
+    /// Enter で書庫（zip / lzh）の中の一覧へ入る
+    fn enter_archive(&mut self, name: &OsString) {
+        let path = self.cwd.join(name);
+        let listing = match crate::ops::list_archive(&path) {
+            Ok(l) => l,
+            Err(e) => return self.set_error(e),
+        };
+        self.arc = Some(ArcView { path, items: listing.items, dir: Vec::new(), files: HashMap::new() });
+        self.marks.clear();
+        self.reorder.clear();
+        self.top = 0;
+        self.cursor = 0;
+        self.arc_show(None, false);
+        self.arc_note(listing.skipped, listing.error);
+    }
+
+    fn arc_note(&mut self, skipped: usize, error: Option<String>) {
+        if let Some(e) = error {
+            self.set_error(e);
+        } else if skipped > 0 {
+            self.set_error(format!("展開できない名前やリンクの項目 {} 個は表示していません", skipped));
+        } else {
+            self.set_info("書庫の中です（読むだけ。V / Enter で表示、BS で戻る）".into());
+        }
+    }
+
+    /// 書庫の中の今のフォルダの一覧を作る
+    fn arc_show(&mut self, select: Option<OsString>, keep: bool) {
+        let Some(a) = self.arc.as_mut() else { return };
+        let depth = a.dir.len();
+        let mut dirs: HashMap<String, Option<std::time::SystemTime>> = HashMap::new();
+        let mut files: HashMap<OsString, usize> = HashMap::new();
+        for (i, it) in a.items.iter().enumerate() {
+            if it.parts.len() <= depth || it.parts[..depth] != a.dir[..] {
+                continue;
+            }
+            let child = &it.parts[depth];
+            if it.parts.len() == depth + 1 && !it.is_dir {
+                // 同じ名前が何度もあれば後のもの（展開したときに残るもの）
+                files.insert(OsString::from(child), i);
+            } else {
+                let t = dirs.entry(child.clone()).or_insert(None);
+                if it.is_dir && it.parts.len() == depth + 1 {
+                    *t = it.modified;
+                }
+            }
+        }
+        let mk = |name: &str, is_dir: bool, size: u64, modified: Option<std::time::SystemTime>| {
+            let os = OsString::from(name);
+            Entry {
+                wide: fsutil::wstr(&os),
+                name: os,
+                disp: name.to_string(),
+                is_dir,
+                is_link: false,
+                is_parent: false,
+                size,
+                modified,
+                created: None,
+                accessed: None,
+                attrs: if is_dir { fsutil::ATTR_DIRECTORY } else { fsutil::ATTR_ARCHIVE },
+            }
+        };
+        let mut list: Vec<Entry> = dirs.iter().map(|(n, t)| mk(n, true, 0, *t)).collect();
+        for (n, &i) in &files {
+            let it = &a.items[i];
+            list.push(mk(&n.to_string_lossy(), false, it.size, it.modified));
+        }
+        a.files = files;
+        if !self.mask.is_empty() {
+            let m = self.mask.clone();
+            list.retain(|e| e.is_dir || fsutil::mask_match(&m, &e.disp));
+        }
+        list.push(Entry::parent());
+        fsutil::sort_entries(&mut list, self.sort, self.reverse);
+        if self.sort == SortKey::None {
+            if let Some(i) = list.iter().position(|e| e.is_parent) {
+                let p = list.remove(i);
+                list.insert(0, p);
+            }
+        }
+        let prev = if keep { self.entries.get(self.cursor).map(|e| e.name.clone()) } else { None };
+        self.entries = list;
+        let names: HashSet<&OsString> = self.entries.iter().map(|e| &e.name).collect();
+        self.marks.retain(|m| names.contains(m));
+        let want = select.or(prev);
+        self.cursor = want.and_then(|n| self.entries.iter().position(|e| e.name == n)).unwrap_or(0);
+    }
+
+    /// 書庫を読み直す（中のフォルダが無くなっていれば上へ）。書庫が読めなければ false
+    fn arc_reload(&mut self) -> bool {
+        let Some(path) = self.arc.as_ref().map(|a| a.path.clone()) else { return false };
+        match crate::ops::list_archive(&path) {
+            Ok(l) => {
+                let a = self.arc.as_mut().unwrap();
+                a.items = l.items;
+                while !a.dir.is_empty() && !a.items.iter().any(|it| it.parts.len() > a.dir.len() && it.parts[..a.dir.len()] == a.dir[..]) {
+                    a.dir.pop();
+                }
+                self.reorder.clear();
+                self.arc_show(None, true);
+                if l.error.is_some() {
+                    self.arc_note(l.skipped, l.error);
+                }
+                true
+            }
+            Err(e) => {
+                // 書庫から出る（呼び出し元が cwd を読み直す）
+                self.arc = None;
+                self.marks.clear();
+                self.entries.clear();
+                self.set_error(e);
+                false
+            }
+        }
+    }
+
+    /// 書庫の中のファイルをビューアで表示する
+    fn arc_view(&mut self, e: &Entry) {
+        let Some(a) = self.arc.as_ref() else { return };
+        let Some(&i) = a.files.get(&e.name) else { return };
+        let it = &a.items[i];
+        let shown = it.parts.iter().fold(a.path.clone(), |p, c| p.join(c));
+        match crate::ops::read_archive_entry(&a.path, it.index, crate::viewer::MAX_READ) {
+            Ok((data, total)) => self.viewer = Some(Viewer::from_bytes(shown, data, total)),
+            Err(err) => self.set_error(format!("{}: {}", e.disp, err)),
+        }
+    }
+
+    /// 書庫の中では使えない操作なら true（メッセージを出す）
+    fn arc_blocked(&mut self) -> bool {
+        if self.arc.is_some() {
+            self.set_error("書庫の中では使えません（読むだけです。U で解凍してください）".into());
+            true
+        } else {
+            false
+        }
     }
 
     /// 表示する日付（. で更新日・作成日・アクセス日を切替）
@@ -292,8 +485,11 @@ impl App {
         self.entries.get(self.cursor)
     }
 
-    /// マークされたもの、なければカーソル位置
+    /// マークされたもの、なければカーソル位置（書庫の中では実在のパスが無いので空）
     fn targets(&self) -> Vec<PathBuf> {
+        if self.arc.is_some() {
+            return vec![];
+        }
         let marked: Vec<PathBuf> =
             self.entries.iter().filter(|e| self.marks.contains(&e.name)).map(|e| self.cwd.join(&e.name)).collect();
         if !marked.is_empty() {
@@ -614,7 +810,7 @@ impl App {
                 VK_RETURN => {
                     // Shift+Enter: エディタ（画像・音声・圧縮ファイルは Enter と同じ）
                     match self.cur().cloned() {
-                        Some(e) if !e.is_dir && open_kind(&e.disp) == OpenKind::Text => self.cmd_editor(),
+                        Some(e) if self.arc.is_none() && !e.is_dir && open_kind(&e.disp) == OpenKind::Text => self.cmd_editor(),
                         _ => return (true, self.normal_char('\r')),
                     }
                     Outcome::None
@@ -725,6 +921,11 @@ impl App {
 
     /// 文字キー（WinFD の割り当て。英字は大文字小文字を区別しない）
     fn normal_char(&mut self, c: char) -> Outcome {
+        // 書庫の中では、移動・マーク・表示・ソート・絞り込み・ドライブ変更・終了だけ
+        if self.arc.is_some() && c.is_ascii_alphabetic() && !"fjlqsv".contains(c.to_ascii_lowercase()) {
+            self.arc_blocked();
+            return Outcome::None;
+        }
         match c {
             ' ' => self.cmd_mark_next(),
             '\t' => self.cmd_mark_here(),
@@ -886,13 +1087,25 @@ impl App {
         }
     }
 
-    /// Enter: ディレクトリなら入る。ファイルは閲覧（画像・動画・音声・圧縮ファイルは関連付けで開く）
+    /// Enter: ディレクトリなら入る。zip / lzh は中の一覧へ。ファイルは閲覧（画像・動画・音声・その他の書庫は関連付けで開く）
     fn cmd_enter(&mut self) {
         let Some(e) = self.cur().cloned() else { return };
         if e.is_parent {
             self.go_parent();
+        } else if let Some(a) = self.arc.as_mut() {
+            if e.is_dir {
+                a.dir.push(e.disp.clone());
+                self.marks.clear();
+                self.reorder.clear();
+                self.top = 0;
+                self.arc_show(None, false);
+            } else {
+                self.arc_view(&e);
+            }
         } else if e.is_dir {
             self.go(self.cwd.join(&e.name), None);
+        } else if matches!(archive_format(&e.disp), Some(ArchiveFormat::Zip | ArchiveFormat::Lha)) {
+            self.enter_archive(&e.name);
         } else if open_kind(&e.disp) == OpenKind::Text {
             self.cmd_view();
         } else {
@@ -905,6 +1118,9 @@ impl App {
         if e.is_dir {
             return;
         }
+        if self.arc.is_some() {
+            return self.arc_view(&e);
+        }
         match Viewer::open(&self.cwd.join(&e.name)) {
             Ok(v) => self.viewer = Some(v),
             Err(err) => self.set_error(format!("{}: {}", e.disp, err)),
@@ -912,6 +1128,9 @@ impl App {
     }
 
     fn cmd_editor(&mut self) {
+        if self.arc_blocked() {
+            return;
+        }
         let Some(e) = self.cur().cloned() else { return };
         if e.is_dir {
             return;
@@ -926,6 +1145,9 @@ impl App {
 
     /// Z / Shift+X: 関連付けで開く
     fn cmd_assoc(&mut self) {
+        if self.arc_blocked() {
+            return;
+        }
         let Some(e) = self.cur().cloned() else { return };
         if e.is_parent {
             return;
@@ -935,6 +1157,9 @@ impl App {
     }
 
     fn cmd_properties(&mut self) {
+        if self.arc_blocked() {
+            return;
+        }
         let p = match self.cur() {
             Some(e) if !e.is_parent => self.cwd.join(&e.name),
             _ => self.cwd.clone(),
@@ -951,6 +1176,9 @@ impl App {
 
     /// Ctrl+F: Windows 標準のファイル検索（現在のディレクトリを対象）
     fn cmd_windows_search(&mut self) {
+        if self.arc_blocked() {
+            return;
+        }
         let mut enc = String::new();
         for b in disp_path(&self.cwd).bytes() {
             if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
@@ -1020,6 +1248,9 @@ impl App {
 
     /// D / F4: ファイル削除。ディレクトリはマークしたときだけ（カーソル位置のディレクトリは Shift+D）
     fn cmd_delete(&mut self) {
+        if self.arc_blocked() {
+            return;
+        }
         if self.marks.is_empty() {
             match self.cur() {
                 Some(e) if e.is_parent => return,
@@ -1035,7 +1266,10 @@ impl App {
 
     /// Shift+D / Shift+F4: ディレクトリ削除
     fn cmd_rmdir(&mut self) {
-        let t = if self.marks.is_empty() {
+        if self.arc_blocked() {
+            return;
+        }
+        let t =if self.marks.is_empty() {
             match self.cur() {
                 Some(e) if e.is_dir && !e.is_parent => vec![self.cwd.join(&e.name)],
                 Some(e) if !e.is_parent => {
@@ -1184,6 +1418,9 @@ impl App {
 
     /// Shift+Ctrl+C: ファイル名に関する文字列をクリップボードへ
     fn cmd_clip_menu(&mut self) {
+        if self.arc_blocked() {
+            return;
+        }
         let items = vec![
             MenuItem { key: 'N', label: "ファイル名".into() },
             MenuItem { key: 'F', label: "フルパス".into() },
@@ -1788,6 +2025,9 @@ impl App {
         let cols = g.cols;
         g.fill(0, 0, cols, ' ', attr::HEADER);
         let mut right = String::new();
+        if self.arc.is_some() {
+            right.push_str("[書庫・読むだけ] ");
+        }
         if !self.mask.is_empty() {
             right.push_str(&format!("[{}] ", self.mask));
         }
@@ -1799,7 +2039,7 @@ impl App {
         }
         right.push_str(&format!("{}{} ", self.sort.label(), if self.reverse { "↓" } else { "↑" }));
         let rw = str_width(&right).min(cols / 2);
-        let path = format!(" {}", disp_path(&self.cwd));
+        let path = format!(" {}", self.place());
         let pw = cols.saturating_sub(rw + 1);
         g.put(0, 0, &truncate_left(&path, pw), attr::HEADER, pw);
         g.put(cols - rw, 0, &right, attr::HEADER, rw);
@@ -2180,7 +2420,8 @@ R  F5         名前変更（マークしてあれば連続して変更）
 K  Shift+F5   ディレクトリ作成       N  新しい空のファイル
 P  Shift+F10  圧縮（.zip / .lzh）     U  F10  解凍（zip lzh 7z rar tar cab iso など）
 E  Shift+F8   エディタで編集         Shift+Enter  同じ
-V  Shift+F9   テキスト表示           Enter  閲覧（画像・音声・圧縮は関連付け）
+V  Shift+F9   テキスト表示           Enter  閲覧（画像・音声などは関連付け）
+Enter（zip / lzh の上で）  書庫の中を一覧（読むだけ。V / Enter で表示、BS で戻る）
 Z  Shift+X    関連付けで開く         Alt+Enter  プロパティ
 X  F2         引数付きコマンドライン実行
 H  Shift+F6   コマンドライン実行（空 Enter でコマンドプロンプト）
@@ -2615,5 +2856,127 @@ mod tests {
         wait_job(&mut app);
         assert_eq!(std::fs::read_to_string(t.0.join("out").join("a.txt")).unwrap(), "hello\nworld\n");
         assert!(t.0.join("out").join("sub").is_dir());
+    }
+
+    fn names(app: &App) -> Vec<String> {
+        app.entries.iter().map(|e| e.disp.clone()).collect()
+    }
+
+    #[test]
+    fn browse_zip_and_view_entries() {
+        use std::io::Write;
+        let (t, mut app) = setup("arczip");
+        {
+            let f = std::fs::File::create(t.0.join("arc.zip")).unwrap();
+            let mut z = zip::ZipWriter::new(f);
+            let o = zip::write::SimpleFileOptions::default();
+            z.add_directory("docs/", o).unwrap();
+            z.start_file("docs/日本語.txt", o).unwrap();
+            z.write_all("中の文書です\n2 行目\n".as_bytes()).unwrap();
+            // フォルダの項目が無くても途中のフォルダを作る
+            z.start_file("docs/deep/x.txt", o).unwrap();
+            z.write_all(b"X").unwrap();
+            z.start_file("a.txt", o).unwrap();
+            z.write_all(b"inner a").unwrap();
+            z.start_file("../evil.txt", o).unwrap();
+            z.write_all(b"E").unwrap();
+            z.finish().unwrap();
+        }
+        app.reload();
+        goto(&mut app, "arc.zip");
+        key(&mut app, '\r');
+        assert!(app.arc.is_some());
+        let mut n = names(&app);
+        n.sort();
+        assert_eq!(n, ["..", "a.txt", "docs"]);
+        // 危険な名前の項目は表示しない旨
+        assert!(app.status.as_ref().unwrap().0.contains("1 個"), "{:?}", app.status);
+        let sc = screen(&mut app);
+        assert!(sc.contains("[書庫]") && sc.contains("arc.zip"), "{}", sc);
+        assert!(app.title().contains("arc.zip"));
+
+        // 書庫の中では変更する操作は使えない（同じ名前の実在のファイルに触れない）
+        goto(&mut app, "a.txt");
+        key(&mut app, 'd');
+        assert!(app.modal.is_none());
+        assert!(app.status.as_ref().unwrap().0.contains("書庫の中では使えません"));
+        press(&mut app, VK_F4, false, false, None);
+        press(&mut app, VK_F4, false, true, None);
+        key(&mut app, 'r');
+        key(&mut app, 'c');
+        key(&mut app, 'k');
+        assert!(app.modal.is_none() && app.job.is_none());
+        assert_eq!(std::fs::read_to_string(t.0.join("a.txt")).unwrap(), "hello\nworld\n");
+
+        // V で書庫の中のファイルを表示
+        key(&mut app, 'v');
+        assert!(app.viewer.is_some());
+        assert!(screen(&mut app).contains("inner a"));
+        press(&mut app, VK_ESCAPE, false, false, Some('\x1b'));
+        assert!(app.viewer.is_none());
+
+        // フォルダへ入り、Enter で表示
+        goto(&mut app, "docs");
+        key(&mut app, '\r');
+        let mut n = names(&app);
+        n.sort();
+        assert_eq!(n, ["..", "deep", "日本語.txt"]);
+        assert!(app.title().contains(r"arc.zip\docs"));
+        goto(&mut app, "日本語.txt");
+        key(&mut app, '\r');
+        let sc = screen(&mut app);
+        assert!(sc.contains("中の文書です") && sc.contains(r"arc.zip\docs\日本語.txt"), "{}", sc);
+        press(&mut app, VK_ESCAPE, false, false, Some('\x1b'));
+        goto(&mut app, "deep");
+        key(&mut app, '\r');
+        assert_eq!(names(&app), ["..", "x.txt"]);
+        // BS で上へ（出てきたフォルダにカーソル）、書庫の一番上からは書庫を出る
+        key(&mut app, '\x08');
+        assert_eq!(app.cur().unwrap().disp, "deep");
+        key(&mut app, '\x08');
+        assert_eq!(app.cur().unwrap().disp, "docs");
+        goto(&mut app, "..");
+        key(&mut app, '\r');
+        assert!(app.arc.is_none());
+        assert_eq!(app.cur().unwrap().disp, "arc.zip");
+        assert!(names(&app).contains(&"pic.png".to_string()));
+        // 書庫でないファイルは Enter で書庫に入らない
+        goto(&mut app, "a.txt");
+        key(&mut app, '\r');
+        assert!(app.arc.is_none() && app.viewer.is_some());
+    }
+
+    #[test]
+    fn browse_lzh_made_by_pack() {
+        let (t, mut app) = setup("arclzh");
+        std::fs::write(t.0.join("sub").join("中身.txt"), "サブの中身").unwrap();
+        goto(&mut app, "sub");
+        press(&mut app, VK_SPACE, false, false, Some(' '));
+        goto(&mut app, "a.txt");
+        press(&mut app, VK_SPACE, false, false, Some(' '));
+        key(&mut app, 'p');
+        typed(&mut app, "\x15arc.lzh\r");
+        wait_job(&mut app);
+        goto(&mut app, "arc.lzh");
+        key(&mut app, '\r');
+        assert!(app.arc.is_some(), "{:?}", app.status);
+        let mut n = names(&app);
+        n.sort();
+        assert_eq!(n, ["..", "a.txt", "sub"]);
+        assert_eq!(app.entries.iter().find(|e| e.disp == "a.txt").unwrap().size, 12);
+        goto(&mut app, "sub");
+        key(&mut app, '\r');
+        goto(&mut app, "中身.txt");
+        key(&mut app, 'v');
+        assert!(screen(&mut app).contains("サブの中身"));
+        press(&mut app, VK_ESCAPE, false, false, Some('\x1b'));
+        // F7 / Shift+R で読み直しても書庫の中のまま
+        key(&mut app, 'R');
+        assert!(app.arc.is_some());
+        assert_eq!(app.cur().unwrap().disp, "中身.txt");
+        // ルートへ移るなど、別の場所へ移れば書庫から出る
+        key(&mut app, '\\');
+        assert!(app.arc.is_none());
+        assert!(!names(&app).contains(&"中身.txt".to_string()));
     }
 }

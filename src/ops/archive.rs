@@ -110,6 +110,131 @@ fn lha_data_len(f: &File) -> io::Result<u64> {
     Ok(len)
 }
 
+type LhaReader = delharc::LhaDecodeReader<io::Take<BufReader<File>>>;
+
+/// LHA 書庫を開く。末尾の Ctrl+Z（0x1A）の詰め物（パソコン通信での転送などで付く）は書庫の外として扱う。
+/// 終端の 0 バイトが無くても、詰め物の手前で終わっていればエラーにしない。
+fn open_lha(archive: &Path) -> Result<LhaReader, String> {
+    let f = File::open(archive).map_err(|e| format!("{}: {}", disp_path(archive), err_text(&e)))?;
+    let len = lha_data_len(&f).map_err(|e| format!("{}: {}", disp_path(archive), err_text(&e)))?;
+    delharc::LhaDecodeReader::new(BufReader::new(f).take(len)).map_err(|e| format!("{}: LHA として読めません: {}", disp_path(archive), e))
+}
+
+/// 書庫の中の 1 項目（閲覧用）
+#[derive(Clone, Debug)]
+pub struct ArcItem {
+    /// パスの要素（展開してはいけない名前は一覧に含めない）
+    pub parts: Vec<String>,
+    pub is_dir: bool,
+    pub size: u64,
+    pub modified: Option<SystemTime>,
+    /// 書庫の中での順番（読み出しに使う）
+    pub index: usize,
+}
+
+#[derive(Debug, Default)]
+pub struct ArcListing {
+    pub items: Vec<ArcItem>,
+    /// 一覧に含めなかった項目（危険な名前・リンク）の数
+    pub skipped: usize,
+    /// 途中で読めなくなったときの説明（それまでの項目は items にある）
+    pub error: Option<String>,
+}
+
+/// zip / lzh の中の一覧（中身は読まない）
+pub fn list_archive(archive: &Path) -> Result<ArcListing, String> {
+    let name = archive.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let mut out = ArcListing::default();
+    let push = |out: &mut ArcListing, name: &str, is_dir: bool, is_link: bool, size: u64, modified: Option<SystemTime>, index: usize| {
+        match safe_parts(name) {
+            Ok(p) if p.is_empty() => {}
+            Ok(_) if is_link => out.skipped += 1,
+            Ok(parts) => out.items.push(ArcItem { parts, is_dir, size, modified, index }),
+            Err(_) => out.skipped += 1,
+        }
+    };
+    match archive_format(&name) {
+        Some(ArchiveFormat::Zip) => {
+            let f = File::open(archive).map_err(|e| format!("{}: {}", disp_path(archive), err_text(&e)))?;
+            let mut za = ZipArchive::new(BufReader::new(f)).map_err(|e| format!("{}: ZIP として読めません: {}", disp_path(archive), e))?;
+            for i in 0..za.len() {
+                match za.by_index_raw(i) {
+                    Ok(e) => {
+                        let n = decode_name(e.name_raw());
+                        let is_dir = n.ends_with(['/', '\\']);
+                        push(&mut out, &n, is_dir, e.is_symlink(), e.size(), entry_mtime(&e), i);
+                    }
+                    Err(e) => {
+                        out.error = Some(format!("{} 番目の項目を読めません: {}", i + 1, e));
+                        break;
+                    }
+                }
+            }
+        }
+        Some(ArchiveFormat::Lha) => {
+            let mut rd = open_lha(archive)?;
+            let mut i = 0;
+            loop {
+                let h = rd.header();
+                let n = lha_name(h);
+                let is_dir = h.is_directory();
+                // LHa for UNIX はシンボリックリンクを「名前|リンク先」のディレクトリ項目で表す
+                push(&mut out, &n, is_dir, is_dir && n.contains('|'), h.original_size, lha_mtime(h), i);
+                i += 1;
+                match rd.next_file() {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(e) => {
+                        out.error = Some(format!("以降の項目を読めません（書庫が壊れています）: {}", e));
+                        break;
+                    }
+                }
+            }
+        }
+        _ => return Err(format!("{}: 中を見られるのは zip と lzh だけです", disp_path(archive))),
+    }
+    Ok(out)
+}
+
+/// 書庫の `index` 番目の項目を先頭 `limit` バイトまで読む。戻り値は（中身, 元の大きさ）。
+/// 最後まで読んだときは CRC も確かめる。
+pub fn read_archive_entry(archive: &Path, index: usize, limit: u64) -> Result<(Vec<u8>, u64), String> {
+    let name = archive.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let mut data = Vec::new();
+    match archive_format(&name) {
+        Some(ArchiveFormat::Zip) => {
+            let f = File::open(archive).map_err(|e| err_text(&e))?;
+            let mut za = ZipArchive::new(BufReader::new(f)).map_err(|e| format!("ZIP として読めません: {}", e))?;
+            if za.by_index_raw(index).map_err(|e| e.to_string())?.encrypted() {
+                return Err("パスワード付きの項目には対応していません".into());
+            }
+            let e = za.by_index(index).map_err(|e| e.to_string())?;
+            let total = e.size();
+            // 最後まで読むと zip の側で CRC を確かめる
+            e.take(limit).read_to_end(&mut data).map_err(|e| err_text(&e))?;
+            Ok((data, total))
+        }
+        Some(ArchiveFormat::Lha) => {
+            let mut rd = open_lha(archive)?;
+            for _ in 0..index {
+                if !rd.next_file().map_err(|e| format!("書庫が壊れています: {}", e))? {
+                    return Err("項目が見つかりません（書庫が変わりました）".into());
+                }
+            }
+            if !rd.is_decoder_supported() {
+                return Err(format!("対応していない圧縮方式です（{}）", String::from_utf8_lossy(&rd.header().compression)));
+            }
+            let total = rd.header().original_size;
+            (&mut rd).take(limit).read_to_end(&mut data).map_err(|e| err_text(&e))?;
+            if (data.len() as u64) >= total {
+                rd.crc_check().map_err(|_| "CRC が一致しません（書庫が壊れています）".to_string())?;
+            }
+            Ok((data, total))
+        }
+        _ => Err("中を見られるのは zip と lzh だけです".into()),
+    }
+}
+
 fn lha_mtime(h: &delharc::LhaHeader) -> Option<SystemTime> {
     use delharc::header::TimestampResult;
     match h.parse_last_modified() {
@@ -778,14 +903,7 @@ impl Worker {
     }
 
     fn unpack_lha(&mut self, archive: &Path, dest: &Path) {
-        // 末尾の Ctrl+Z（0x1A）の詰め物（パソコン通信での転送などで付く）は書庫の外として扱う。
-        // 終端の 0 バイトが無くても、詰め物の手前で終わっていればエラーにしない。
-        let open = || -> Result<delharc::LhaDecodeReader<io::Take<BufReader<File>>>, String> {
-            let f = File::open(archive).map_err(|e| format!("{}: {}", disp_path(archive), err_text(&e)))?;
-            let len = lha_data_len(&f).map_err(|e| format!("{}: {}", disp_path(archive), err_text(&e)))?;
-            delharc::LhaDecodeReader::new(BufReader::new(f).take(len))
-                .map_err(|e| format!("{}: LHA として読めません: {}", disp_path(archive), e))
-        };
+        let open = || open_lha(archive);
         // 集計（見出しだけを読み飛ばす）
         let (mut files, mut bytes) = (0u64, 0u64);
         if let Ok(mut rd) = open() {

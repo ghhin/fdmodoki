@@ -3,7 +3,7 @@
 use crate::grid::{attr, char_width, display_chars, Grid};
 use std::path::{Path, PathBuf};
 
-const MAX_READ: u64 = 64 * 1024 * 1024;
+pub const MAX_READ: u64 = 64 * 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Enc {
@@ -120,9 +120,14 @@ impl Viewer {
         let total = f.metadata()?.len();
         let mut data = Vec::new();
         f.take(MAX_READ).read_to_end(&mut data)?;
+        Ok(Viewer::from_bytes(path.to_path_buf(), data, total))
+    }
+
+    /// 読み込み済みの中身を表示する（書庫の中のファイルなど）。`path` は見出しに出す名前。
+    pub fn from_bytes(path: PathBuf, data: Vec<u8>, total: u64) -> Viewer {
         let (enc, bom) = detect(&data);
         let mut v = Viewer {
-            path: path.to_path_buf(),
+            path,
             truncated: total > data.len() as u64,
             total,
             data,
@@ -139,7 +144,7 @@ impl Viewer {
             mark_line: None,
         };
         v.decode();
-        Ok(v)
+        v
     }
 
     fn decode(&mut self) {
