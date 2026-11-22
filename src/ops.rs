@@ -5,7 +5,10 @@
 //!   書き込み、成功してから名前変更で置き換える。中断・失敗しても既存ファイルは元のまま。
 //! - 存在確認は `NotFound` のときだけ「無い」と判断し、それ以外のエラーは失敗として報告する。
 //! - 新規作成は「既存があれば失敗」で行い、確認後に作られたファイルを上書きしない。
-//!   上書き承認後も、置き換え直前に対象が承認時と同じか（ID・サイズ・更新日時）を確かめる。
+//!   上書きは対象をハンドルで保持（他者の書き込み・名前変更・削除を禁止）してから承認時と同じか
+//!   （ID・サイズ・更新日時）を確かめ、同じハンドルで退避名へ移し、新しいファイルを置いてから削除する。
+//! - 別ボリュームへの移動は、コピー前に移動元をハンドルで保持し、コピー確定後に同じハンドルで
+//!   変わっていないことを確かめてから削除する。
 //! - 同一ファイル・自己配下の判定はファイル ID（ボリューム + ファイル番号）で行う。
 //! - シンボリックリンク／ジャンクションは辿らない。ファイルへのリンクはリンク自体を複製し、
 //!   ディレクトリへのリンクのコピーは未対応として明示的に失敗させる。
@@ -25,15 +28,18 @@ use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use windows_sys::Win32::Storage::FileSystem::{
-    CopyFileExW, FileIdInfo, GetFileInformationByHandle, GetFileInformationByHandleEx, MoveFileExW, SetFileAttributesW,
-    BY_HANDLE_FILE_INFORMATION, COPY_FILE_COPY_SYMLINK, COPY_FILE_FAIL_IF_EXISTS, FILE_ID_INFO,
+    CopyFileExW, FileBasicInfo, FileDispositionInfo, FileDispositionInfoEx, FileIdInfo, FileRenameInfo,
+    GetFileInformationByHandle, GetFileInformationByHandleEx, MoveFileExW, SetFileAttributesW, SetFileInformationByHandle,
+    BY_HANDLE_FILE_INFORMATION, COPY_FILE_COPY_SYMLINK, COPY_FILE_FAIL_IF_EXISTS, FILE_ID_INFO, FILE_RENAME_INFO,
 };
 
 use crate::fsutil::{disp_path, long_path_w, ATTR_DIRECTORY, ATTR_READONLY};
 
-const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
 const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
 const FILE_READ_ATTRIBUTES: u32 = 0x80;
+const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+const DELETE: u32 = 0x1_0000;
+const FILE_SHARE_READ: u32 = 0x1;
 const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
@@ -231,10 +237,109 @@ struct Snapshot {
 }
 
 fn snapshot(p: &Path) -> io::Result<Snapshot> {
-    let f = open_meta(p)?;
-    let id = id_of(&f)?;
+    snapshot_of(&open_meta(p)?)
+}
+
+fn snapshot_of(f: &File) -> io::Result<Snapshot> {
+    let id = id_of(f)?;
     let md = f.metadata()?;
     Ok(Snapshot { id, size: md.len(), modified: md.modified().ok() })
+}
+
+// ---------------------------------------------------------------------------
+// ハンドルで保持した対象への操作
+//
+// 確認から名前変更・削除までを同じハンドルで行い、その間に対象がパスごと
+// 差し替えられても、確認したファイル以外には手を出さないようにする。
+
+/// 削除・名前変更・属性変更の権限で、リンクを辿らずに開く。
+/// 共有は読み取りのみ許可するので、保持している間は他のプロセスが
+/// 書き込み・名前変更・削除できない（既に書き込み中なら開けない）。
+fn open_held(p: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .access_mode(DELETE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(p)
+}
+
+fn raw(f: &File) -> windows_sys::Win32::Foundation::HANDLE {
+    f.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE
+}
+
+fn set_info<T>(f: &File, class: i32, v: &T) -> io::Result<()> {
+    if unsafe { SetFileInformationByHandle(raw(f), class, v as *const T as *const _, std::mem::size_of::<T>() as u32) } == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[repr(C)]
+struct BasicInfo {
+    creation: i64,
+    access: i64,
+    write: i64,
+    change: i64,
+    attrs: u32,
+}
+
+/// ハンドルで属性を変える（時刻は 0 = 変更しない）
+fn set_attrs_handle(f: &File, attrs: u32) -> io::Result<()> {
+    // 属性 0 は「変更しない」の意味になるので NORMAL(0x80) を使う
+    let attrs = if attrs == 0 { 0x80 } else { attrs };
+    set_info(f, FileBasicInfo, &BasicInfo { creation: 0, access: 0, write: 0, change: 0, attrs })
+}
+
+/// 同じディレクトリ内での名前変更（`name` はファイル名のみ）。既存があれば失敗する。
+fn rename_handle(f: &File, name: &std::ffi::OsStr) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    let w: Vec<u16> = name.encode_wide().collect();
+    let off_name = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
+    let off_len = std::mem::offset_of!(FILE_RENAME_INFO, FileNameLength);
+    let size = (off_name + (w.len() + 1) * 2).max(std::mem::size_of::<FILE_RENAME_INFO>());
+    let mut buf = vec![0u64; size.div_ceil(8)]; // 0 埋め = ReplaceIfExists:FALSE, RootDirectory:NULL
+    unsafe {
+        let base = buf.as_mut_ptr() as *mut u8;
+        *(base.add(off_len) as *mut u32) = (w.len() * 2) as u32;
+        std::ptr::copy_nonoverlapping(w.as_ptr(), base.add(off_name) as *mut u16, w.len());
+        if SetFileInformationByHandle(raw(f), FileRenameInfo, base as *const _, size as u32) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// 開いているハンドルの対象を削除する（読み取り専用でも削除。ハンドルを閉じた時点で消える）
+fn delete_handle(f: &File) -> io::Result<()> {
+    // FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE
+    if set_info(f, FileDispositionInfoEx, &0x11u32).is_ok() {
+        return Ok(());
+    }
+    // 未対応のファイルシステム（ネットワーク共有など）：属性を外してから削除し、失敗したら戻す
+    let attrs = f.metadata()?.file_attributes();
+    let ro = attrs & ATTR_READONLY != 0;
+    if ro {
+        set_attrs_handle(f, attrs & !ATTR_READONLY)?;
+    }
+    match set_info(f, FileDispositionInfo, &1u8) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            if ro {
+                let _ = set_attrs_handle(f, attrs);
+            }
+            Err(e)
+        }
+    }
+}
+
+/// 一時ファイルなど自分で作ったものを削除する（読み取り専用・リンクでも可）。無ければ成功。
+fn remove_own(p: &Path) -> io::Result<()> {
+    match open_held(p) {
+        Ok(f) => delete_handle(&f),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 fn path_eq(a: &Path, b: &Path) -> bool {
@@ -342,9 +447,13 @@ fn restore_attrs(p: &Path, saved: Option<u32>) -> Option<String> {
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-fn temp_path(dir: &Path) -> PathBuf {
+fn temp_name(ext: &str) -> String {
     let n = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    dir.join(format!("~fdmodoki.{}.{}.tmp", std::process::id(), n))
+    format!("~fdmodoki.{}.{}.{}", std::process::id(), n, ext)
+}
+
+fn temp_path(dir: &Path) -> PathBuf {
+    dir.join(temp_name("tmp"))
 }
 
 struct CopyCtx {
@@ -670,26 +779,84 @@ impl Worker {
                 Err(e) => Commit::Failed(e),
             };
         };
-        // 承認後に対象が変わっていないか
-        match snapshot(target) {
+        // 上書き：対象をハンドルで保持してから承認時と同じか確かめ、
+        // 同じハンドルで退避名へ移す → 新しいファイルを「既存があれば失敗」で置く → 退避した旧ファイルを削除。
+        // 確認から削除まで同じハンドルなので、途中で差し替えられた別のファイルを上書き・削除することはない。
+        let held = match open_held(target) {
+            Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return self.commit(from, target, None),
+            Err(e) => return Commit::Failed(e),
+        };
+        match snapshot_of(&held) {
             Err(e) => return Commit::Failed(e),
             Ok(now) if now != *snap => return Commit::Conflict,
             Ok(_) => {}
         }
-        let saved = match clear_readonly(target) {
-            Ok(s) => s,
-            Err(e) => return Commit::Failed(e),
+        let Some(orig_name) = target.file_name() else {
+            return Commit::Failed(io::Error::from_raw_os_error(123));
         };
-        match move_file_ex(from, target, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) {
-            Ok(()) => Commit::Done,
-            Err(e) => {
-                if let Some(m) = restore_attrs(target, saved) {
-                    self.note_error(m);
+        let mut bak = None;
+        for _ in 0..16 {
+            let n = temp_name("bak");
+            match rename_handle(&held, n.as_ref()) {
+                Ok(()) => {
+                    bak = Some(n);
+                    break;
                 }
-                Commit::Failed(e)
+                Err(e) if is_exists_err(&e) => continue,
+                Err(e) => return Commit::Failed(e),
             }
         }
+        let Some(bak) = bak else {
+            return Commit::Failed(io::Error::from_raw_os_error(ERROR_FILE_EXISTS));
+        };
+        let bak_path = target.with_file_name(&bak);
+        match move_file_ex(from, target, MOVEFILE_WRITE_THROUGH) {
+            Ok(()) => {
+                if let Err(e) = delete_handle(&held) {
+                    self.note_error(format!(
+                        "{}: 上書きは完了しましたが、元のファイルを削除できず {} として残しました: {}",
+                        disp_path(target),
+                        bak,
+                        err_text(&e)
+                    ));
+                }
+                Commit::Done
+            }
+            Err(e) => {
+                // 元に戻す（戻せなければ退避名のまま残す。データは失われない）
+                if let Err(e2) = rename_handle(&held, orig_name) {
+                    self.note_error(format!(
+                        "{}: 元のファイルを {} へ退避したまま戻せませんでした: {}",
+                        disp_path(target),
+                        disp_path(&bak_path),
+                        err_text(&e2)
+                    ));
+                }
+                if is_exists_err(&e) { Commit::Conflict } else { Commit::Failed(e) }
+            }
+        }
+    }
+
+    /// 自分で作った一時ファイルを片付ける。消せなければ報告する。
+    fn discard_temp(&self, t: &Path) {
+        if let Err(e) = remove_own(t) {
+            self.note_error(format!("{}: 一時ファイルを削除できません: {}", disp_path(t), err_text(&e)));
+        }
+    }
+
+    /// 移動元をハンドルで保持したまま、コピー前の状態から変わっていないことを確かめて削除する
+    fn delete_source_verified(&self, src: &Path, held: Option<File>, snap: &Snapshot) -> Result<(), String> {
+        let held = match held {
+            Some(f) => f,
+            None => open_held(src).map_err(|e| err_text(&e))?,
+        };
+        match snapshot_of(&held) {
+            Ok(now) if now == *snap => {}
+            Ok(_) => return Err("コピー中に移動元が変更されたため、移動元は削除していません".into()),
+            Err(e) => return Err(err_text(&e)),
+        }
+        delete_handle(&held).map_err(|e| err_text(&e))
     }
 
     /// コピー先と同じディレクトリの一時ファイルへコピーする
@@ -711,7 +878,7 @@ impl Worker {
             if is_exists_err(&e) {
                 continue; // 一時ファイル名の衝突（自分のものではないので消さない）
             }
-            let _ = std::fs::remove_file(&tmp);
+            self.discard_temp(&tmp);
             if self.cancelled() {
                 return Err(CopyErr::Cancelled);
             }
@@ -740,6 +907,8 @@ impl Worker {
         let mut use_copy = !is_move;
         let mut dst = dst.to_path_buf();
         let mut tmp: Option<PathBuf> = None;
+        // 別ボリュームへの移動中、移動元を保持するハンドル（書き込み・削除・名前変更をさせない）
+        let mut src_held: Option<File> = None;
         let outcome = loop {
             if self.cancelled() {
                 break Outcome::Aborted;
@@ -762,10 +931,21 @@ impl Worker {
                     Commit::Failed(e) => break Outcome::Failed(format!("{}: {}", disp_path(src), err_text(&e))),
                 }
             }
+            if is_move && src_held.is_none() {
+                // コピー前に移動元を確保し、問い合わせ時点から変わっていないことを確かめる
+                match open_held(src) {
+                    Ok(f) => match snapshot_of(&f) {
+                        Ok(now) if Some(&now) == src_snap.as_ref() => src_held = Some(f),
+                        Ok(_) => break Outcome::Failed(format!("{}: 移動元が変更されたため移動を中止しました", disp_path(src))),
+                        Err(e) => break Outcome::Failed(format!("{}: {}", disp_path(src), err_text(&e))),
+                    },
+                    Err(e) => break Outcome::Failed(format!("{}: 移動元を確保できません: {}", disp_path(src), err_text(&e))),
+                }
+            }
             // 一時ファイルへコピー（名前変更で別ディレクトリにはならないので再利用できる）
             if tmp.as_ref().map(|t| t.parent() != target.parent()).unwrap_or(true) {
                 if let Some(t) = tmp.take() {
-                    let _ = std::fs::remove_file(t);
+                    self.discard_temp(&t);
                 }
                 match self.copy_to_temp(src, &target, is_link, base) {
                     Ok(t) => tmp = Some(t),
@@ -779,28 +959,16 @@ impl Worker {
                     if !is_move {
                         break Outcome::Ok;
                     }
-                    // 別ボリュームへの移動：コピー確定後に元を削除
-                    let saved = match clear_readonly(src) {
-                        Ok(s) => s,
-                        Err(e) => {
-                            break Outcome::Failed(format!(
-                                "{}: コピー先は作成しましたが移動元の読み取り専用を解除できません: {}",
-                                disp_path(src),
-                                err_text(&e)
-                            ))
-                        }
-                    };
-                    match std::fs::remove_file(src) {
+                    // 別ボリュームへの移動：コピー確定後、保持していた移動元を確認してから削除
+                    let snap = src_snap.as_ref().expect("src_snap");
+                    match self.delete_source_verified(src, src_held.take(), snap) {
                         Ok(()) => break Outcome::Ok,
-                        Err(e) => {
-                            if let Some(m) = restore_attrs(src, saved) {
-                                self.note_error(m);
-                            }
+                        Err(m) => {
                             break Outcome::Failed(format!(
                                 "{}: コピー先は作成しましたが移動元を削除できません: {}",
                                 disp_path(src),
-                                err_text(&e)
-                            ));
+                                m
+                            ))
                         }
                     }
                 }
@@ -811,12 +979,9 @@ impl Worker {
                 Commit::Failed(e) => break Outcome::Failed(format!("{}: {}", disp_path(&target), err_text(&e))),
             }
         };
+        drop(src_held);
         if let Some(t) = tmp {
-            if let Err(e) = std::fs::remove_file(&t) {
-                if e.kind() != io::ErrorKind::NotFound {
-                    self.note_error(format!("{}: 一時ファイルを削除できません: {}", disp_path(&t), err_text(&e)));
-                }
-            }
+            self.discard_temp(&t);
         }
         {
             let mut p = self.p();
@@ -1034,5 +1199,382 @@ impl Worker {
             }
         }
         Flow::Continue
+    }
+}
+
+// ---------------------------------------------------------------------------
+// テスト（実ファイルで確認する。%TEMP% 配下に作業フォルダを作って片付ける）
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::time::{Duration, Instant};
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(tag: &str) -> TempDir {
+            let n = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let p = std::env::temp_dir().join(format!("fdmodoki-test-{}-{}-{}", tag, std::process::id(), n));
+            std::fs::create_dir_all(&p).unwrap();
+            TempDir(p)
+        }
+        fn path(&self, name: &str) -> PathBuf {
+            self.0.join(name)
+        }
+        /// 一時ファイル・退避ファイルが残っていないか
+        fn leftovers(&self) -> Vec<String> {
+            let mut v = Vec::new();
+            for e in walk(&self.0) {
+                let n = e.file_name().unwrap().to_string_lossy().to_string();
+                if n.starts_with("~fdmodoki.") {
+                    v.push(n);
+                }
+            }
+            v
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            for e in walk(&self.0) {
+                let _ = set_readonly(&e, false);
+            }
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn walk(p: &Path) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(p) {
+            for e in rd.flatten() {
+                let ep = e.path();
+                if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                    out.extend(walk(&ep));
+                }
+                out.push(ep);
+            }
+        }
+        out
+    }
+
+    fn write(p: &Path, s: &str) {
+        std::fs::write(p, s).unwrap();
+    }
+
+    fn read(p: &Path) -> String {
+        std::fs::read_to_string(p).unwrap()
+    }
+
+    fn set_readonly(p: &Path, ro: bool) -> io::Result<()> {
+        let mut perm = std::fs::metadata(p)?.permissions();
+        perm.set_readonly(ro);
+        std::fs::set_permissions(p, perm)
+    }
+
+    fn worker() -> (Worker, Sender<Answer>) {
+        let (tx, rx) = channel();
+        let w = Worker {
+            kind: JobKind::Copy,
+            progress: Arc::new(Mutex::new(Progress::default())),
+            cancel: Arc::new(AtomicBool::new(false)),
+            answers: rx,
+            policy: None,
+        };
+        (w, tx)
+    }
+
+    /// 他プロセスが共有なしで開いている状態を模す
+    fn lock_exclusive(p: &Path) -> File {
+        OpenOptions::new().read(true).share_mode(0).open(p).unwrap()
+    }
+
+    /// ジョブを最後まで動かす。問い合わせには `answer` で答える。
+    fn run_job(kind: JobKind, src: Vec<PathBuf>, dest: Option<PathBuf>, answer: impl Fn(&Question) -> Answer) -> Progress {
+        let job = Job::start(kind, src, dest);
+        let t0 = Instant::now();
+        loop {
+            let q = {
+                let p = job.progress.lock().unwrap();
+                if p.finished {
+                    break;
+                }
+                p.question.clone()
+            };
+            if let Some(q) = q {
+                job.progress.lock().unwrap().question = None;
+                job.answer_tx.send(answer(&q)).unwrap();
+            }
+            assert!(t0.elapsed() < Duration::from_secs(120), "ジョブが終わらない");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let p = std::mem::take(&mut *job.progress.lock().unwrap());
+        p
+    }
+
+    fn overwrite(_: &Question) -> Answer {
+        Answer::Resolve { res: Resolution::Overwrite, all: false }
+    }
+
+    // ------------------------------------------------------------ 上書きの確定
+
+    #[test]
+    fn replace_ok_readonly_target() {
+        let d = TempDir::new("rep");
+        let (tmp, tgt) = (d.path("~fdmodoki.x.tmp"), d.path("a.txt"));
+        write(&tmp, "NEW");
+        write(&tgt, "OLD");
+        set_readonly(&tgt, true).unwrap();
+        let snap = snapshot(&tgt).unwrap();
+        let (w, _tx) = worker();
+        assert!(matches!(w.commit(&tmp, &tgt, Some(&snap)), Commit::Done));
+        assert_eq!(read(&tgt), "NEW");
+        assert!(!tmp.exists());
+        assert!(d.leftovers().is_empty(), "{:?}", d.leftovers());
+        assert!(w.p().errors.is_empty(), "{:?}", w.p().errors);
+    }
+
+    #[test]
+    fn replace_refused_when_target_modified() {
+        let d = TempDir::new("mod");
+        let (tmp, tgt) = (d.path("~fdmodoki.x.tmp"), d.path("a.txt"));
+        write(&tmp, "NEW");
+        write(&tgt, "OLD");
+        let snap = snapshot(&tgt).unwrap();
+        write(&tgt, "CHANGED BY OTHER APP");
+        let (w, _tx) = worker();
+        assert!(matches!(w.commit(&tmp, &tgt, Some(&snap)), Commit::Conflict));
+        assert_eq!(read(&tgt), "CHANGED BY OTHER APP");
+        assert!(tmp.exists());
+    }
+
+    #[test]
+    fn replace_refused_when_target_swapped() {
+        // 承認後に同じ名前・同じ内容・同じ更新日時の別ファイルへ差し替えられた
+        let d = TempDir::new("swap");
+        let (tmp, tgt) = (d.path("~fdmodoki.x.tmp"), d.path("a.txt"));
+        write(&tmp, "NEW");
+        write(&tgt, "OLD");
+        let snap = snapshot(&tgt).unwrap();
+        let mtime = std::fs::metadata(&tgt).unwrap().modified().unwrap();
+        std::fs::remove_file(&tgt).unwrap();
+        write(&tgt, "OLD");
+        File::options().write(true).open(&tgt).unwrap().set_modified(mtime).unwrap();
+        let (w, _tx) = worker();
+        assert!(matches!(w.commit(&tmp, &tgt, Some(&snap)), Commit::Conflict));
+        assert_eq!(read(&tgt), "OLD");
+    }
+
+    #[test]
+    fn replace_fails_safely_when_target_in_use() {
+        let d = TempDir::new("lock");
+        let (tmp, tgt) = (d.path("~fdmodoki.x.tmp"), d.path("a.txt"));
+        write(&tmp, "NEW");
+        write(&tgt, "OLD");
+        let snap = snapshot(&tgt).unwrap();
+        let lock = lock_exclusive(&tgt);
+        let (w, _tx) = worker();
+        assert!(matches!(w.commit(&tmp, &tgt, Some(&snap)), Commit::Failed(_)));
+        drop(lock);
+        assert_eq!(read(&tgt), "OLD");
+        assert_eq!(d.leftovers(), vec!["~fdmodoki.x.tmp".to_string()]); // 退避ファイルは無い
+    }
+
+    #[test]
+    fn held_target_cannot_be_written_by_others() {
+        let d = TempDir::new("held");
+        let tgt = d.path("a.txt");
+        write(&tgt, "OLD");
+        let held = open_held(&tgt).unwrap();
+        assert!(OpenOptions::new().write(true).open(&tgt).is_err());
+        assert!(std::fs::rename(&tgt, d.path("b.txt")).is_err());
+        drop(held);
+        // 書き込み中のファイルは確保できない
+        let mut wr = OpenOptions::new().write(true).open(&tgt).unwrap();
+        wr.write_all(b"x").unwrap();
+        assert!(open_held(&tgt).is_err());
+    }
+
+    #[test]
+    fn new_file_does_not_overwrite_appeared_file() {
+        let d = TempDir::new("new");
+        let (tmp, tgt) = (d.path("~fdmodoki.x.tmp"), d.path("a.txt"));
+        write(&tmp, "NEW");
+        write(&tgt, "APPEARED");
+        let (w, _tx) = worker();
+        assert!(matches!(w.commit(&tmp, &tgt, None), Commit::Conflict));
+        assert_eq!(read(&tgt), "APPEARED");
+    }
+
+    // ------------------------------------------------------------ 移動元の削除
+
+    #[test]
+    fn move_source_not_deleted_if_changed() {
+        let d = TempDir::new("msrc");
+        let src = d.path("s.txt");
+        write(&src, "V1");
+        let snap = snapshot(&src).unwrap();
+        write(&src, "V2 - updated after copy");
+        let (w, _tx) = worker();
+        assert!(w.delete_source_verified(&src, None, &snap).is_err());
+        assert_eq!(read(&src), "V2 - updated after copy");
+    }
+
+    #[test]
+    fn move_source_deleted_if_unchanged_even_readonly() {
+        let d = TempDir::new("msrc2");
+        let src = d.path("s.txt");
+        write(&src, "V1");
+        set_readonly(&src, true).unwrap();
+        let snap = snapshot(&src).unwrap();
+        let (w, _tx) = worker();
+        let held = open_held(&src).unwrap();
+        w.delete_source_verified(&src, Some(held), &snap).unwrap();
+        assert!(!src.exists());
+    }
+
+    // ------------------------------------------------------------ 一時ファイルの後始末
+
+    #[test]
+    fn readonly_temp_is_removed() {
+        let d = TempDir::new("rotmp");
+        let t = d.path("~fdmodoki.y.tmp");
+        write(&t, "x");
+        set_readonly(&t, true).unwrap();
+        let (w, _tx) = worker();
+        w.discard_temp(&t);
+        assert!(!t.exists());
+        assert!(w.p().errors.is_empty());
+        w.discard_temp(&t); // 既に無くてもエラーにしない
+        assert!(w.p().errors.is_empty());
+    }
+
+    #[test]
+    fn readonly_source_copy_conflict_skip_leaves_no_temp() {
+        // 読み取り専用のファイルをコピーした一時ファイルが、スキップ後に残らないこと
+        let d = TempDir::new("roskip");
+        std::fs::create_dir(d.path("dst")).unwrap();
+        let src = d.path("a.txt");
+        write(&src, "NEW");
+        set_readonly(&src, true).unwrap();
+        let (w, _tx) = worker();
+        // 上書き承認 → 一時ファイルへコピー → 確定前に対象が変わって競合 → スキップ、の流れを再現
+        let tgt = d.path("dst").join("a.txt");
+        write(&tgt, "OLD");
+        let snap = snapshot(&tgt).unwrap();
+        let tmp = match w.copy_to_temp(&src, &tgt, false, 0) {
+            Ok(t) => t,
+            Err(_) => panic!("copy_to_temp"),
+        };
+        assert!(std::fs::metadata(&tmp).unwrap().permissions().readonly());
+        write(&tgt, "CHANGED");
+        assert!(matches!(w.commit(&tmp, &tgt, Some(&snap)), Commit::Conflict));
+        w.discard_temp(&tmp);
+        assert!(d.leftovers().is_empty(), "{:?}", d.leftovers());
+        assert_eq!(read(&tgt), "CHANGED");
+    }
+
+    // ------------------------------------------------------------ ジョブ全体
+
+    #[test]
+    fn job_copy_overwrite_and_new() {
+        let d = TempDir::new("job");
+        std::fs::create_dir(d.path("dst")).unwrap();
+        write(&d.path("a.txt"), "NEW-A");
+        write(&d.path("b.txt"), "NEW-B");
+        write(&d.path("dst").join("a.txt"), "OLD-A");
+        let p = run_job(JobKind::Copy, vec![d.path("a.txt"), d.path("b.txt")], Some(d.path("dst")), overwrite);
+        assert_eq!((p.ok_files, p.failed, p.skipped), (2, 0, 0), "{:?}", p.errors);
+        assert_eq!(read(&d.path("dst").join("a.txt")), "NEW-A");
+        assert_eq!(read(&d.path("dst").join("b.txt")), "NEW-B");
+        assert!(d.leftovers().is_empty(), "{:?}", d.leftovers());
+    }
+
+    #[test]
+    fn job_copy_cancel_keeps_original() {
+        let d = TempDir::new("cancel");
+        std::fs::create_dir(d.path("dst")).unwrap();
+        let big = d.path("big.bin");
+        {
+            let f = File::create(&big).unwrap();
+            let chunk = vec![0x5Au8; 1 << 20];
+            let mut f = std::io::BufWriter::new(f);
+            for _ in 0..512 {
+                f.write_all(&chunk).unwrap();
+            }
+        }
+        write(&d.path("dst").join("big.bin"), "ORIGINAL");
+        let job = Job::start(JobKind::Copy, vec![big.clone()], Some(d.path("dst")));
+        let t0 = Instant::now();
+        loop {
+            let (fin, q, done) = {
+                let p = job.progress.lock().unwrap();
+                (p.finished, p.question.is_some(), p.cur_done)
+            };
+            if fin {
+                break;
+            }
+            if q {
+                job.progress.lock().unwrap().question = None;
+                job.answer_tx.send(Answer::Resolve { res: Resolution::Overwrite, all: false }).unwrap();
+            }
+            if done > 0 {
+                job.cancel.store(true, Ordering::Relaxed);
+            }
+            assert!(t0.elapsed() < Duration::from_secs(120));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let p = job.progress.lock().unwrap();
+        assert!(p.cancelled);
+        assert_eq!(p.ok_files, 0, "中断前にコピーが終わってしまった");
+        assert_eq!(read(&d.path("dst").join("big.bin")), "ORIGINAL");
+        assert!(d.leftovers().is_empty(), "{:?}", d.leftovers());
+    }
+
+    #[test]
+    fn job_copy_into_self_via_junction_refused() {
+        let d = TempDir::new("self");
+        std::fs::create_dir(d.path("src")).unwrap();
+        write(&d.path("src").join("f.txt"), "x");
+        let st = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(d.path("J"))
+            .arg(d.path("src"))
+            .output()
+            .unwrap();
+        assert!(st.status.success());
+        let p = run_job(JobKind::Copy, vec![d.path("src")], Some(d.path("J")), overwrite);
+        assert_eq!(p.failed, 1, "{:?}", p.errors);
+        assert!(!d.path("src").join("src").exists());
+    }
+
+    #[test]
+    fn job_move_locked_source_cross_volume() {
+        // 別ボリュームの代わりに \\localhost\C$ 経由のパスを使う（使えない環境では省略）
+        let d = TempDir::new("mv");
+        let local = d.0.display().to_string();
+        let Some(rest) = local.strip_prefix("C:\\").or_else(|| local.strip_prefix("c:\\")) else { return };
+        let unc = PathBuf::from(format!("\\\\localhost\\C$\\{}", rest));
+        if std::fs::metadata(&unc).is_err() {
+            eprintln!("\\\\localhost\\C$ が使えないため省略");
+            return;
+        }
+        std::fs::create_dir(d.path("dst")).unwrap();
+        let dst_unc = unc.join("dst");
+        // (1) 通常の移動：コピー後に移動元が消える。読み取り専用でも可
+        write(&d.path("a.txt"), "A");
+        set_readonly(&d.path("a.txt"), true).unwrap();
+        let p = run_job(JobKind::Move, vec![d.path("a.txt")], Some(dst_unc.clone()), overwrite);
+        assert_eq!((p.ok_files, p.failed), (1, 0), "{:?}", p.errors);
+        assert!(!d.path("a.txt").exists());
+        assert_eq!(read(&d.path("dst").join("a.txt")), "A");
+        // (2) 他のプロセスが書き込み中の移動元は確保できず、何もしない
+        write(&d.path("b.txt"), "B");
+        let wr = OpenOptions::new().write(true).open(d.path("b.txt")).unwrap();
+        let p = run_job(JobKind::Move, vec![d.path("b.txt")], Some(dst_unc.clone()), overwrite);
+        drop(wr);
+        assert_eq!((p.ok_files, p.failed), (0, 1), "{:?}", p.errors);
+        assert_eq!(read(&d.path("b.txt")), "B");
+        assert!(!d.path("dst").join("b.txt").exists());
+        assert!(d.leftovers().is_empty(), "{:?}", d.leftovers());
     }
 }
