@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_MINIMIZE};
 
 use crate::config::Config;
 use crate::fsutil::{self, disp_path, Entry, SortKey};
@@ -34,6 +35,8 @@ enum InputPurpose {
     Command,
     Exec,
     ConflictRename,
+    NewFile,
+    FindMark,
 }
 
 enum ConfirmPurpose {
@@ -46,6 +49,7 @@ enum ConfirmPurpose {
 enum MenuPurpose {
     Sort,
     Drive,
+    Clip,
 }
 
 struct MenuItem {
@@ -59,6 +63,8 @@ enum Modal {
     Menu { title: String, items: Vec<MenuItem>, sel: usize, purpose: MenuPurpose },
     Message { title: String, lines: Vec<String>, top: usize, error: bool },
     Conflict { q: Question, all: bool },
+    /// 属性変更。各属性は Some(ON/OFF) か None（そのまま）
+    Attr { targets: Vec<PathBuf>, state: [Option<bool>; 4], multi: bool },
 }
 
 pub enum Outcome {
@@ -78,6 +84,9 @@ pub struct App {
     sort: SortKey,
     reverse: bool,
     show_hidden: bool,
+    show_system: bool,
+    /// 日付表示: 0=更新日 1=作成日 2=アクセス日（WinFD の .）
+    date_kind: u8,
     columns: usize,
     modal: Option<Modal>,
     viewer: Option<Viewer>,
@@ -86,6 +95,16 @@ pub struct App {
     history: HashMap<Hist, Vec<String>>,
     drive_dirs: HashMap<char, PathBuf>,
     disk: Option<(u64, u64)>,
+    /// 直前の WM_KEYDOWN を処理済みなら、続く WM_CHAR を捨てる
+    eat_char: bool,
+    /// ディレクトリ移動の履歴（Ctrl+BS / Alt+← / Alt+→）
+    back: Vec<PathBuf>,
+    fwd: Vec<PathBuf>,
+    nav_hist: bool,
+    /// 再配置バッファ（DEL で蓄え INS で戻す。表示上の並べ替えのみ）
+    reorder: Vec<Entry>,
+    /// マークしたファイルの連続名前変更の残り
+    rename_queue: Vec<OsString>,
     // レイアウト（マウス用に保持）
     list_y: usize,
     list_h: usize,
@@ -111,6 +130,8 @@ impl App {
             sort: SortKey::from_str(&cfg.sort),
             reverse: cfg.sort_reverse,
             show_hidden: cfg.show_hidden,
+            show_system: cfg.show_system,
+            date_kind: 0,
             columns: cfg.columns.clamp(1, 6),
             cfg,
             hwnd: 0,
@@ -127,6 +148,12 @@ impl App {
             history: HashMap::new(),
             drive_dirs: HashMap::new(),
             disk: None,
+            eat_char: false,
+            back: Vec::new(),
+            fwd: Vec::new(),
+            nav_hist: false,
+            reorder: Vec::new(),
+            rename_queue: Vec::new(),
             list_y: LIST_Y,
             list_h: 1,
             col_w: 1,
@@ -155,6 +182,7 @@ impl App {
         self.cfg.sort = self.sort.as_str().into();
         self.cfg.sort_reverse = self.reverse;
         self.cfg.show_hidden = self.show_hidden;
+        self.cfg.show_system = self.show_system;
         self.cfg.last_dir = disp_path(&self.cwd);
         self.cfg.save();
     }
@@ -163,12 +191,21 @@ impl App {
 
     fn chdir(&mut self, dir: &Path, select: Option<&OsString>) -> std::io::Result<()> {
         let dir = fsutil::normalize(dir);
-        let mut list = fsutil::read_dir(&dir, self.show_hidden)?;
+        let mut list = fsutil::read_dir(&dir, self.show_hidden, self.show_system)?;
         let changed = dir != self.cwd;
         if changed {
             self.marks.clear();
             self.top = 0;
+            if !std::mem::take(&mut self.nav_hist) {
+                self.back.push(self.cwd.clone());
+                if self.back.len() > 100 {
+                    self.back.remove(0);
+                }
+                self.fwd.clear();
+            }
         }
+        self.nav_hist = false;
+        self.reorder.clear();
         if !self.mask.is_empty() {
             let m = self.mask.clone();
             list.retain(|e| e.is_dir || fsutil::mask_match(&m, &e.disp));
@@ -236,6 +273,15 @@ impl App {
 
     fn set_info(&mut self, s: String) {
         self.status = Some((s, false));
+    }
+
+    /// 表示する日付（. で更新日・作成日・アクセス日を切替）
+    fn etime(&self, e: &Entry) -> Option<std::time::SystemTime> {
+        match self.date_kind {
+            1 => e.created,
+            2 => e.accessed,
+            _ => e.modified,
+        }
     }
 
     fn cur(&self) -> Option<&Entry> {
@@ -350,6 +396,10 @@ impl App {
     // ------------------------------------------------------------ input
 
     pub fn on_char(&mut self, c: char) -> Outcome {
+        // 直前の WM_KEYDOWN で処理済みのキー（Shift/Ctrl+文字など）の文字は捨てる
+        if std::mem::take(&mut self.eat_char) {
+            return Outcome::None;
+        }
         if let Some(v) = self.viewer.as_mut() {
             if !v.key_char(c) {
                 self.viewer = None;
@@ -373,9 +423,12 @@ impl App {
         self.normal_char(c)
     }
 
-    pub fn on_vk(&mut self, vk: u16, ctrl: bool, shift: bool) -> Outcome {
+    pub fn on_vk(&mut self, vk: u16, ctrl: bool, shift: bool, alt: bool) -> Outcome {
+        self.eat_char = false;
         if let Some(v) = self.viewer.as_mut() {
-            v.key_vk(vk);
+            if v.key_vk(vk, ctrl, shift) {
+                self.eat_char = makes_char(vk);
+            }
             return Outcome::None;
         }
         if let Some(m) = self.modal.as_mut() {
@@ -401,245 +454,759 @@ impl App {
             return Outcome::None;
         }
         self.status = None;
+        let (handled, out) = self.normal_vk(vk, ctrl, shift, alt);
+        // 処理したキーが文字も生むなら、続く WM_CHAR を捨てる（機能キーなどは文字を生まない）
+        self.eat_char = handled && makes_char(vk);
+        out
+    }
+
+    // ------------------------------------------------------------ cursor helpers
+
+    fn set_cursor(&mut self, i: isize) {
         let n = self.entries.len();
-        if n == 0 {
-            if vk == VK_F5 {
-                self.reload();
-            }
-            return Outcome::None;
+        if n > 0 {
+            self.cursor = i.clamp(0, n as isize - 1) as usize;
         }
-        let page = self.list_h * self.columns;
-        let c = self.cursor;
-        match vk {
-            VK_UP => self.cursor = c.saturating_sub(1),
-            VK_DOWN => self.cursor = (c + 1).min(n - 1),
+    }
+
+    fn page(&self) -> isize {
+        (self.list_h * self.columns).max(1) as isize
+    }
+
+    /// 修飾キー付き・機能キーなど、仮想キーで判断する操作（WinFD の割り当て）。
+    /// 戻り値の bool は「処理した」（続く WM_CHAR を捨てる）。
+    fn normal_vk(&mut self, vk: u16, ctrl: bool, shift: bool, alt: bool) -> (bool, Outcome) {
+        let c = self.cursor as isize;
+        let page = self.page();
+        let letter = |ch: char| vk == ch as u16;
+        if alt {
+            match vk {
+                VK_LEFT => self.hist_back(),
+                VK_RIGHT => self.hist_fwd(),
+                VK_RETURN => self.cmd_properties(),
+                VK_F1 => {
+                    // 新しい fdmodoki を開く
+                    match std::env::current_exe() {
+                        Ok(exe) => {
+                            let p = format!("\"{}\"", disp_path(&self.cwd));
+                            if let Err(e) = crate::shell_execute(self.hwnd, None, &disp_path(&exe), Some(&p), &self.cwd) {
+                                self.set_error(e);
+                            }
+                        }
+                        Err(e) => self.set_error(e.to_string()),
+                    }
+                }
+                VK_F2 => self.cmd_explorer(),
+                VK_F3 => self.launch("control.exe", None),
+                VK_F5 => {
+                    // 設定ファイルをエディタで開く（現在の状態を保存してから）
+                    self.save_config();
+                    let p = format!("\"{}\"", disp_path(&crate::config::config_path()));
+                    let editor = self.cfg.editor.clone();
+                    self.launch(&editor, Some(&p));
+                }
+                VK_F6 => self.launch("regedit.exe", None),
+                _ => return (false, Outcome::None),
+            }
+            return (true, Outcome::None);
+        }
+        if ctrl && shift {
+            if letter('C') {
+                self.cmd_clip_menu();
+            } else if letter('H') {
+                self.show_hidden = !self.show_hidden;
+                self.reload();
+                self.set_info(if self.show_hidden { "隠しファイルを表示します" } else { "隠しファイルを表示しません" }.into());
+            } else if letter('S') {
+                self.show_system = !self.show_system;
+                self.reload();
+                self.set_info(if self.show_system { "システムファイルを表示します" } else { "システムファイルを表示しません" }.into());
+            } else if letter('M') {
+                self.cmd_editor();
+            } else if letter('I') {
+                self.cmd_mark_next();
+            } else if letter('Z') {
+                self.cmd_mark_all();
+            } else if letter('W') {
+                self.cmd_mark_reverse();
+            } else if letter('V') {
+                self.not_yet("ボリュームラベルの表示切替");
+            } else {
+                return (false, Outcome::None);
+            }
+            return (true, Outcome::None);
+        }
+        if ctrl {
+            match vk {
+                VK_HOME => self.cmd_root(),
+                VK_BACK => self.hist_back(),
+                0x31..=0x39 => self.cmd_drive((b'A' + (vk - 0x31) as u8) as char),
+                _ if letter('A') || letter('W') => self.cmd_mark_all(),
+                _ if letter('Z') => self.cmd_mark_reverse(),
+                _ if letter('E') => self.set_cursor(c - 1),
+                _ if letter('X') => self.set_cursor(c + 1),
+                _ if letter('R') => self.set_cursor(c - page),
+                _ if letter('C') => self.set_cursor(c + page),
+                _ if letter('T') => self.set_cursor(0),
+                _ if letter('B') => self.set_cursor(isize::MAX),
+                _ if letter('G') => self.cmd_reorder_store(),
+                _ if letter('V') => self.cmd_reorder_restore(),
+                _ if letter('L') => self.cmd_drive_menu(),
+                _ if letter('F') => self.cmd_windows_search(),
+                _ if letter('K') => self.not_yet("アイコン表示"),
+                _ if letter('P') => self.not_yet("MIEL モード"),
+                _ => return (false, Outcome::None),
+            }
+            return (true, Outcome::None);
+        }
+        if shift {
+            let out = match vk {
+                VK_F1 => self.normal_char('a'),
+                VK_F2 => self.normal_char('i'),
+                VK_F3 => self.normal_char('m'),
+                VK_F4 => {
+                    self.cmd_rmdir();
+                    Outcome::None
+                }
+                VK_F5 => self.normal_char('k'),
+                VK_F6 => self.normal_char('h'),
+                VK_F7 => {
+                    self.cmd_refresh();
+                    Outcome::None
+                }
+                VK_F8 => self.normal_char('e'),
+                VK_F9 => self.normal_char('v'),
+                VK_F10 => self.normal_char('p'),
+                VK_F11 => self.normal_char('q'),
+                VK_UP => {
+                    self.set_cursor(c - page);
+                    Outcome::None
+                }
+                VK_DOWN => {
+                    self.set_cursor(c + page);
+                    Outcome::None
+                }
+                VK_PRIOR => {
+                    self.set_cursor(0);
+                    Outcome::None
+                }
+                VK_NEXT => {
+                    self.set_cursor(isize::MAX);
+                    Outcome::None
+                }
+                VK_HOME => {
+                    self.cmd_mark_reverse();
+                    Outcome::None
+                }
+                VK_RETURN => {
+                    // Shift+Enter: エディタ（画像・音声・圧縮ファイルは Enter と同じ）
+                    match self.cur().cloned() {
+                        Some(e) if !e.is_dir && open_kind(&e.disp) == OpenKind::Text => self.cmd_editor(),
+                        _ => return (true, self.normal_char('\r')),
+                    }
+                    Outcome::None
+                }
+                VK_ESCAPE => {
+                    unsafe { ShowWindow(self.hwnd as _, SW_MINIMIZE) };
+                    Outcome::None
+                }
+                _ if letter('C') => self.normal_char('c'), // TreeCopy: ツリーは未実装のため入力で指定
+                _ if letter('M') => self.normal_char('m'), // TreeMove: 同上
+                _ if letter('D') => {
+                    self.cmd_rmdir();
+                    Outcome::None
+                }
+                _ if letter('L') => {
+                    self.cmd_drive_menu();
+                    Outcome::None
+                }
+                _ if letter('R') => {
+                    self.cmd_refresh();
+                    Outcome::None
+                }
+                _ if letter('X') => {
+                    self.cmd_assoc();
+                    Outcome::None
+                }
+                _ if letter('B') => {
+                    self.not_yet("背景画像");
+                    Outcome::None
+                }
+                _ => return (false, Outcome::None),
+            };
+            return (true, out);
+        }
+        let out = match vk {
+            VK_UP => {
+                self.set_cursor(c - 1);
+                Outcome::None
+            }
+            VK_DOWN => {
+                self.set_cursor(c + 1);
+                Outcome::None
+            }
             VK_LEFT => {
                 if self.columns > 1 {
-                    self.cursor = c.saturating_sub(self.list_h);
+                    self.set_cursor(c - self.list_h as isize);
                 } else {
                     self.go_parent();
                 }
+                Outcome::None
             }
             VK_RIGHT => {
                 if self.columns > 1 {
-                    self.cursor = (c + self.list_h).min(n - 1);
+                    self.set_cursor(c + self.list_h as isize);
+                    Outcome::None
                 } else if self.cur().map(|e| e.is_dir).unwrap_or(false) {
-                    return self.normal_char('\r');
+                    self.normal_char('\r')
+                } else {
+                    Outcome::None
                 }
             }
-            VK_PRIOR => self.cursor = c.saturating_sub(page),
-            VK_NEXT => self.cursor = (c + page).min(n - 1),
-            VK_HOME => self.cursor = 0,
-            VK_END => self.cursor = n - 1,
-            VK_INSERT => return self.normal_char(' '),
-            VK_DELETE => return self.normal_char('d'),
-            VK_F1 => return self.normal_char('?'),
-            VK_F5 => {
-                self.reload();
-                self.set_info("再読み込みしました".into());
+            VK_PRIOR => {
+                self.set_cursor(c - page);
+                Outcome::None
             }
-            VK_BACK if ctrl => self.go_parent(),
-            _ => {}
+            VK_NEXT => {
+                self.set_cursor(c + page);
+                Outcome::None
+            }
+            VK_HOME => {
+                self.cmd_mark_all();
+                Outcome::None
+            }
+            VK_END => {
+                self.cmd_mark_reverse();
+                Outcome::None
+            }
+            VK_INSERT => {
+                self.cmd_reorder_restore();
+                Outcome::None
+            }
+            VK_DELETE => {
+                self.cmd_reorder_store();
+                Outcome::None
+            }
+            VK_F1 => self.normal_char('?'),
+            VK_F2 => self.normal_char('x'),
+            VK_F3 => self.normal_char('c'),
+            VK_F4 => self.normal_char('d'),
+            VK_F5 => self.normal_char('r'),
+            VK_F6 => self.normal_char('s'),
+            VK_F7 => self.normal_char('f'),
+            VK_F8 => self.normal_char('t'),
+            VK_F9 => self.normal_char('l'),
+            VK_F10 => self.normal_char('u'),
+            VK_F11 => {
+                self.set_cursor(0);
+                Outcome::None
+            }
+            VK_F12 => {
+                self.set_cursor(isize::MAX);
+                Outcome::None
+            }
+            _ => return (false, Outcome::None),
+        };
+        (true, out)
+    }
+
+    /// 文字キー（WinFD の割り当て。英字は大文字小文字を区別しない）
+    fn normal_char(&mut self, c: char) -> Outcome {
+        match c {
+            ' ' => self.cmd_mark_next(),
+            '\t' => self.cmd_mark_here(),
+            '*' => self.open_input("指定ファイルにマーク", "マークするファイル名（ワイルドカード可, 例 *.txt;*.md）:", "", InputPurpose::FindMark, Hist::Mask),
+            '+' => self.cmd_mark_all(),
+            '-' => self.cmd_mark_reverse(),
+            '\r' => self.cmd_enter(),
+            '\x08' => self.go_parent(),
+            '\\' | '¥' => self.cmd_root(),
+            '\x1b' => return self.cmd_quit(),
+            '1'..='9' => self.columns = (c as u8 - b'0') as usize,
+            '.' => {
+                self.date_kind = (self.date_kind + 1) % 3;
+                self.set_info(format!("日付表示: {}", DATE_LABEL[self.date_kind as usize]));
+            }
+            '?' => self.show_help(),
+            _ => match c.to_ascii_lowercase() {
+                'a' => self.cmd_attr(),
+                'b' => self.not_yet("背景画像"),
+                'c' => self.start_dest_input(JobKind::Copy),
+                'd' => self.cmd_delete(),
+                'e' => self.cmd_editor(),
+                'f' => {
+                    let m = self.mask.clone();
+                    let edit = LineEdit::new(&m, self.hist(Hist::Mask)).selected();
+                    self.modal = Some(Modal::Input {
+                        title: "検索表示".into(),
+                        hint: "表示するファイル名（ワイルドカード可, 例 *.txt;*.md / 空で全表示）:".into(),
+                        edit,
+                        purpose: InputPurpose::Mask,
+                        hist: Hist::Mask,
+                    });
+                }
+                'g' => self.not_yet("大文字小文字切替"),
+                'h' => self.open_input("コマンドライン実行", "コマンドライン（空でコマンドプロンプトを開く）:", "", InputPurpose::Command, Hist::Command),
+                'i' => self.show_info(),
+                'j' => self.cmd_drive_menu(),
+                'k' => self.open_input("ディレクトリ作成", "作成するディレクトリ名:", "", InputPurpose::Mkdir, Hist::Name),
+                'l' => {
+                    let drives: String = fsutil::drives().iter().map(|d| format!("{}: ", d)).collect();
+                    let init = disp_path(&self.cwd);
+                    let edit = LineEdit::new(&init, self.hist(Hist::Dir)).selected();
+                    self.modal = Some(Modal::Input {
+                        title: "ドライブ変更".into(),
+                        hint: format!("ドライブまたはパス (ドライブ: {})", drives.trim()),
+                        edit,
+                        purpose: InputPurpose::ChangeDir,
+                        hist: Hist::Dir,
+                    });
+                }
+                'm' => self.start_dest_input(JobKind::Move),
+                'n' => self.open_input("新しいファイル", "作成するファイル名（中身は空）:", "", InputPurpose::NewFile, Hist::Name),
+                'o' => self.cmd_explorer(),
+                'p' => self.not_yet("圧縮 (Pack)"),
+                'q' => return self.cmd_quit(),
+                'r' => self.cmd_rename(),
+                's' => {
+                    let keys = [SortKey::Name, SortKey::Ext, SortKey::Size, SortKey::Date, SortKey::None];
+                    let mut items: Vec<MenuItem> = keys
+                        .iter()
+                        .zip(['N', 'E', 'S', 'D', 'U'])
+                        .map(|(k, ch)| MenuItem { key: ch, label: format!("{}順", k.label()) })
+                        .collect();
+                    items.push(MenuItem { key: 'R', label: format!("逆順 [{}]", if self.reverse { "ON" } else { "OFF" }) });
+                    let sel = keys.iter().position(|k| *k == self.sort).unwrap_or(0);
+                    self.modal = Some(Modal::Menu { title: "ソート".into(), items, sel, purpose: MenuPurpose::Sort });
+                }
+                't' => self.not_yet("ツリー表示"),
+                'u' => self.not_yet("解凍 (Unpack)"),
+                'v' => self.cmd_view(),
+                'w' => self.not_yet("再配置書込（NTFS では効果がありません）"),
+                'x' => {
+                    let init = match self.cur() {
+                        Some(e) if !e.is_parent => {
+                            if e.disp.contains(' ') { format!("\"{}\" ", e.disp) } else { format!("{} ", e.disp) }
+                        }
+                        _ => String::new(),
+                    };
+                    self.open_input("引数付きコマンドライン実行", "実行するファイルと引数:", &init, InputPurpose::Exec, Hist::Exec);
+                }
+                'z' => self.cmd_assoc(),
+                _ => {}
+            },
         }
-        let _ = shift;
         Outcome::None
     }
 
-    fn normal_char(&mut self, c: char) -> Outcome {
-        match c {
-            ' ' => {
-                if let Some(e) = self.cur() {
-                    if !e.is_parent {
-                        let name = e.name.clone();
-                        if !self.marks.remove(&name) {
-                            self.marks.insert(name);
-                        }
-                    }
-                }
-                self.cursor = (self.cursor + 1).min(self.entries.len().saturating_sub(1));
-            }
-            '*' => {
-                // ファイルのマークを反転
-                let names: Vec<OsString> =
-                    self.entries.iter().filter(|e| !e.is_dir).map(|e| e.name.clone()).collect();
-                for n in names {
-                    if !self.marks.remove(&n) {
-                        self.marks.insert(n);
-                    }
-                }
-            }
-            '+' => {
-                let names: Vec<OsString> = self.entries.iter().filter(|e| !e.is_parent).map(|e| e.name.clone()).collect();
-                self.marks.extend(names);
-            }
-            '-' => self.marks.clear(),
-            '\r' => {
-                let Some(e) = self.cur().cloned() else { return Outcome::None };
-                if e.is_parent {
-                    self.go_parent();
-                } else if e.is_dir {
-                    self.go(self.cwd.join(&e.name), None);
-                } else {
-                    let p = self.cwd.join(&e.name);
-                    self.shell_open(&p, None);
-                }
-            }
-            '\x08' => self.go_parent(),
-            '\\' => {
-                let root: PathBuf = fsutil::normalize(&self.cwd).ancestors().last().map(|p| p.to_path_buf()).unwrap_or_default();
-                let sel = self.cwd.iter().nth(2).map(|s| s.to_os_string());
-                self.go(root, sel);
-            }
-            '\x12' => {
-                // Ctrl+R
-                self.reload();
-                self.set_info("再読み込みしました".into());
-            }
-            '1'..='6' => {
-                self.columns = (c as u8 - b'0') as usize;
-            }
-            '.' => {
-                self.show_hidden = !self.show_hidden;
-                self.reload();
-                self.set_info(if self.show_hidden { "隠しファイルを表示します" } else { "隠しファイルを隠します" }.into());
-            }
-            'c' | 'C' => self.start_dest_input(JobKind::Copy),
-            'm' | 'M' => self.start_dest_input(JobKind::Move),
-            'd' | 'D' => {
-                let t = self.targets();
-                if t.is_empty() {
-                    return Outcome::None;
-                }
-                let mut lines = vec![format!("次の {} 項目を削除します（ごみ箱には入りません）", t.len()), String::new()];
-                for p in t.iter().take(8) {
-                    let dir = if p.is_dir() { "\\" } else { "" };
-                    lines.push(format!("  {}{}", p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(), dir));
-                }
-                if t.len() > 8 {
-                    lines.push(format!("  … ほか {} 項目", t.len() - 8));
-                }
-                lines.push(String::new());
-                lines.push("よろしいですか？  [Y] はい   [N] いいえ".into());
-                self.modal = Some(Modal::Confirm { title: "削除".into(), lines, purpose: ConfirmPurpose::Delete(t) });
-            }
-            'r' | 'R' => {
-                let Some(e) = self.cur().cloned() else { return Outcome::None };
-                if e.is_parent {
-                    return Outcome::None;
-                }
-                let pos = if e.is_dir { e.disp.chars().count() } else { e.disp.rfind('.').filter(|i| *i > 0).map(|i| e.disp[..i].chars().count()).unwrap_or(e.disp.chars().count()) };
-                let edit = LineEdit::new(&e.disp, self.hist(Hist::Name)).with_pos(pos);
-                self.modal = Some(Modal::Input {
-                    title: "名前の変更".into(),
-                    hint: format!("{} →", e.disp),
-                    edit,
-                    purpose: InputPurpose::Rename(e.name.clone()),
-                    hist: Hist::Name,
-                });
-            }
-            'k' | 'K' => self.open_input("ディレクトリ作成", "作成するディレクトリ名:", "", InputPurpose::Mkdir, Hist::Name),
-            'l' | 'L' => {
-                let drives: String = fsutil::drives().iter().map(|d| format!("{}: ", d)).collect();
-                let init = disp_path(&self.cwd);
-                let edit = LineEdit::new(&init, self.hist(Hist::Dir)).selected();
-                self.modal = Some(Modal::Input {
-                    title: "ディレクトリ移動".into(),
-                    hint: format!("移動先 (ドライブ: {})", drives.trim()),
-                    edit,
-                    purpose: InputPurpose::ChangeDir,
-                    hist: Hist::Dir,
-                });
-            }
-            'j' | 'J' => {
-                let items: Vec<MenuItem> = fsutil::drives()
-                    .into_iter()
-                    .map(|d| {
-                        let last = self.drive_dirs.get(&d).map(|p| disp_path(p)).unwrap_or_else(|| format!("{}:\\", d));
-                        MenuItem { key: d, label: last }
-                    })
-                    .collect();
-                let cur = drive_letter(&self.cwd);
-                let sel = items.iter().position(|i| Some(i.key) == cur).unwrap_or(0);
-                if !items.is_empty() {
-                    self.modal = Some(Modal::Menu { title: "ドライブ".into(), items, sel, purpose: MenuPurpose::Drive });
-                }
-            }
-            's' | 'S' => {
-                let keys = [SortKey::Name, SortKey::Ext, SortKey::Size, SortKey::Date, SortKey::None];
-                let mut items: Vec<MenuItem> = keys
-                    .iter()
-                    .zip(['N', 'E', 'S', 'D', 'U'])
-                    .map(|(k, ch)| MenuItem { key: ch, label: format!("{}順", k.label()) })
-                    .collect();
-                items.push(MenuItem { key: 'R', label: format!("逆順 [{}]", if self.reverse { "ON" } else { "OFF" }) });
-                let sel = keys.iter().position(|k| *k == self.sort).unwrap_or(0);
-                self.modal = Some(Modal::Menu { title: "ソート".into(), items, sel, purpose: MenuPurpose::Sort });
-            }
-            'f' | 'F' => {
-                let m = self.mask.clone();
-                let edit = LineEdit::new(&m, self.hist(Hist::Mask)).selected();
-                self.modal = Some(Modal::Input {
-                    title: "表示マスク".into(),
-                    hint: "例: *.txt;*.md  （空で全表示）".into(),
-                    edit,
-                    purpose: InputPurpose::Mask,
-                    hist: Hist::Mask,
-                });
-            }
-            'v' | 'V' => {
-                let Some(e) = self.cur().cloned() else { return Outcome::None };
-                if e.is_dir {
-                    return Outcome::None;
-                }
-                match Viewer::open(&self.cwd.join(&e.name)) {
-                    Ok(v) => self.viewer = Some(v),
-                    Err(err) => self.set_error(format!("{}: {}", e.disp, err)),
-                }
-            }
-            'e' | 'E' => {
-                let Some(e) = self.cur().cloned() else { return Outcome::None };
-                if e.is_dir {
-                    return Outcome::None;
-                }
-                let p = self.cwd.join(&e.name);
-                let editor = self.cfg.editor.clone();
-                let param = format!("\"{}\"", disp_path(&p));
-                if let Err(err) = crate::shell_execute(self.hwnd, None, &editor, Some(&param), &self.cwd) {
-                    self.set_error(format!("エディタ {} を起動できません: {}", editor, err));
-                }
-            }
-            'x' | 'X' => {
-                let init = match self.cur() {
-                    Some(e) if !e.is_parent => {
-                        if e.disp.contains(' ') { format!("\"{}\" ", e.disp) } else { format!("{} ", e.disp) }
-                    }
-                    _ => String::new(),
-                };
-                self.open_input("実行", "実行するファイルと引数:", &init, InputPurpose::Exec, Hist::Exec);
-            }
-            'h' | 'H' => self.open_input("コマンド実行", "コマンドライン（空でコマンドプロンプトを開く）:", "", InputPurpose::Command, Hist::Command),
-            'o' | 'O' => {
-                let d = disp_path(&self.cwd);
-                if let Err(err) = crate::shell_execute(self.hwnd, None, "explorer.exe", Some(&format!("\"{}\"", d)), &self.cwd) {
-                    self.set_error(err);
-                }
-            }
-            'i' | 'I' => self.show_info(),
-            '?' => self.show_help(),
-            'q' | 'Q' => {
-                if self.cfg.confirm_quit {
-                    self.modal = Some(Modal::Confirm {
-                        title: "終了".into(),
-                        lines: vec!["fdmodoki を終了しますか？".into(), String::new(), "[Y] はい   [N] いいえ".into()],
-                        purpose: ConfirmPurpose::Quit,
-                    });
-                } else {
-                    return Outcome::Quit;
-                }
-            }
-            _ => {}
+    // ------------------------------------------------------------ commands
+
+    fn not_yet(&mut self, what: &str) {
+        self.set_error(format!("{} は未実装です", what));
+    }
+
+    fn launch(&mut self, file: &str, params: Option<&str>) {
+        if let Err(e) = crate::shell_execute(self.hwnd, None, file, params, &self.cwd) {
+            self.set_error(format!("{}: {}", file, e));
         }
-        Outcome::None
+    }
+
+    fn cmd_quit(&mut self) -> Outcome {
+        if self.cfg.confirm_quit {
+            self.modal = Some(Modal::Confirm {
+                title: "終了".into(),
+                lines: vec!["fdmodoki を終了しますか？".into(), String::new(), "[Y] はい   [N] いいえ".into()],
+                purpose: ConfirmPurpose::Quit,
+            });
+            Outcome::None
+        } else {
+            Outcome::Quit
+        }
+    }
+
+    fn cmd_root(&mut self) {
+        let root: PathBuf = fsutil::normalize(&self.cwd).ancestors().last().map(|p| p.to_path_buf()).unwrap_or_default();
+        let sel = self.cwd.iter().nth(2).map(|s| s.to_os_string());
+        self.go(root, sel);
+    }
+
+    fn cmd_refresh(&mut self) {
+        self.reload();
+        self.set_info("最新の情報に更新しました".into());
+    }
+
+    fn toggle_mark(&mut self, idx: usize) {
+        if let Some(e) = self.entries.get(idx) {
+            if !e.is_parent {
+                let name = e.name.clone();
+                if !self.marks.remove(&name) {
+                    self.marks.insert(name);
+                }
+            }
+        }
+    }
+
+    /// Space: マークして次へ
+    fn cmd_mark_next(&mut self) {
+        self.toggle_mark(self.cursor);
+        self.set_cursor(self.cursor as isize + 1);
+    }
+
+    /// Tab: カーソルを動かさずにマーク
+    fn cmd_mark_here(&mut self) {
+        self.toggle_mark(self.cursor);
+    }
+
+    /// Home: ファイル全部にマーク（ディレクトリはマークしない）
+    fn cmd_mark_all(&mut self) {
+        let names: Vec<OsString> = self.entries.iter().filter(|e| !e.is_dir).map(|e| e.name.clone()).collect();
+        self.marks.extend(names);
+    }
+
+    /// End / Shift+Home: マークの有無を反転（ファイルのみ）
+    fn cmd_mark_reverse(&mut self) {
+        let names: Vec<OsString> = self.entries.iter().filter(|e| !e.is_dir).map(|e| e.name.clone()).collect();
+        for n in names {
+            if !self.marks.remove(&n) {
+                self.marks.insert(n);
+            }
+        }
+    }
+
+    /// Enter: ディレクトリなら入る。ファイルは閲覧（画像・動画・音声・圧縮ファイルは関連付けで開く）
+    fn cmd_enter(&mut self) {
+        let Some(e) = self.cur().cloned() else { return };
+        if e.is_parent {
+            self.go_parent();
+        } else if e.is_dir {
+            self.go(self.cwd.join(&e.name), None);
+        } else if open_kind(&e.disp) == OpenKind::Text {
+            self.cmd_view();
+        } else {
+            self.cmd_assoc();
+        }
+    }
+
+    fn cmd_view(&mut self) {
+        let Some(e) = self.cur().cloned() else { return };
+        if e.is_dir {
+            return;
+        }
+        match Viewer::open(&self.cwd.join(&e.name)) {
+            Ok(v) => self.viewer = Some(v),
+            Err(err) => self.set_error(format!("{}: {}", e.disp, err)),
+        }
+    }
+
+    fn cmd_editor(&mut self) {
+        let Some(e) = self.cur().cloned() else { return };
+        if e.is_dir {
+            return;
+        }
+        let p = self.cwd.join(&e.name);
+        let editor = self.cfg.editor.clone();
+        let param = format!("\"{}\"", disp_path(&p));
+        if let Err(err) = crate::shell_execute(self.hwnd, None, &editor, Some(&param), &self.cwd) {
+            self.set_error(format!("エディタ {} を起動できません: {}", editor, err));
+        }
+    }
+
+    /// Z / Shift+X: 関連付けで開く
+    fn cmd_assoc(&mut self) {
+        let Some(e) = self.cur().cloned() else { return };
+        if e.is_parent {
+            return;
+        }
+        let p = self.cwd.join(&e.name);
+        self.shell_open(&p, None);
+    }
+
+    fn cmd_properties(&mut self) {
+        let p = match self.cur() {
+            Some(e) if !e.is_parent => self.cwd.join(&e.name),
+            _ => self.cwd.clone(),
+        };
+        if let Err(e) = crate::shell_properties(self.hwnd, &disp_path(&p)) {
+            self.set_error(e);
+        }
+    }
+
+    fn cmd_explorer(&mut self) {
+        let d = format!("\"{}\"", disp_path(&self.cwd));
+        self.launch("explorer.exe", Some(&d));
+    }
+
+    /// Ctrl+F: Windows 標準のファイル検索（現在のディレクトリを対象）
+    fn cmd_windows_search(&mut self) {
+        let mut enc = String::new();
+        for b in disp_path(&self.cwd).bytes() {
+            if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
+                enc.push(b as char);
+            } else {
+                enc.push_str(&format!("%{:02X}", b));
+            }
+        }
+        let uri = format!("search-ms:crumb=location:{}", enc);
+        if let Err(e) = crate::shell_execute(self.hwnd, Some("open"), &uri, None, &self.cwd) {
+            self.set_error(format!("ファイル検索を開けません: {}", e));
+        }
+    }
+
+    fn cmd_drive_menu(&mut self) {
+        let items: Vec<MenuItem> = fsutil::drives()
+            .into_iter()
+            .map(|d| {
+                let last = self.drive_dirs.get(&d).map(|p| disp_path(p)).unwrap_or_else(|| format!("{}:\\", d));
+                MenuItem { key: d, label: last }
+            })
+            .collect();
+        let cur = drive_letter(&self.cwd);
+        let sel = items.iter().position(|i| Some(i.key) == cur).unwrap_or(0);
+        if !items.is_empty() {
+            self.modal = Some(Modal::Menu { title: "ドライブ変更".into(), items, sel, purpose: MenuPurpose::Drive });
+        }
+    }
+
+    /// Ctrl+1〜9: ドライブ A〜I へ直接移動
+    fn cmd_drive(&mut self, d: char) {
+        if !fsutil::drives().contains(&d) {
+            self.set_error(format!("{}: ドライブがありません", d));
+            return;
+        }
+        let p = self.drive_dirs.get(&d).cloned().unwrap_or_else(|| PathBuf::from(format!("{}:\\", d)));
+        if self.chdir(&p, None).is_err() {
+            self.go(PathBuf::from(format!("{}:\\", d)), None);
+        }
+    }
+
+    fn hist_back(&mut self) {
+        while let Some(p) = self.back.pop() {
+            let from = self.cwd.clone();
+            self.nav_hist = true;
+            if self.chdir(&p, None).is_ok() {
+                self.fwd.push(from);
+                return;
+            }
+            self.nav_hist = false;
+        }
+        self.set_error("前のディレクトリがありません".into());
+    }
+
+    fn hist_fwd(&mut self) {
+        while let Some(p) = self.fwd.pop() {
+            let from = self.cwd.clone();
+            self.nav_hist = true;
+            if self.chdir(&p, None).is_ok() {
+                self.back.push(from);
+                return;
+            }
+            self.nav_hist = false;
+        }
+        self.set_error("次のディレクトリがありません".into());
+    }
+
+    /// D / F4: ファイル削除。ディレクトリはマークしたときだけ（カーソル位置のディレクトリは Shift+D）
+    fn cmd_delete(&mut self) {
+        if self.marks.is_empty() {
+            match self.cur() {
+                Some(e) if e.is_parent => return,
+                Some(e) if e.is_dir => {
+                    self.set_error("ディレクトリの削除は Shift+D（または Shift+F4）です".into());
+                    return;
+                }
+                _ => {}
+            }
+        }
+        self.confirm_delete(self.targets(), "削除");
+    }
+
+    /// Shift+D / Shift+F4: ディレクトリ削除
+    fn cmd_rmdir(&mut self) {
+        let t = if self.marks.is_empty() {
+            match self.cur() {
+                Some(e) if e.is_dir && !e.is_parent => vec![self.cwd.join(&e.name)],
+                Some(e) if !e.is_parent => {
+                    self.set_error(format!("{} はディレクトリではありません", e.disp));
+                    return;
+                }
+                _ => return,
+            }
+        } else {
+            self.targets()
+        };
+        self.confirm_delete(t, "ディレクトリ削除");
+    }
+
+    fn confirm_delete(&mut self, t: Vec<PathBuf>, title: &str) {
+        if t.is_empty() {
+            return;
+        }
+        let mut lines = vec![format!("次の {} 項目を削除します（ごみ箱には入りません）", t.len()), String::new()];
+        for p in t.iter().take(8) {
+            let dir = if p.is_dir() { "\\ （中身もすべて）" } else { "" };
+            lines.push(format!("  {}{}", p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(), dir));
+        }
+        if t.len() > 8 {
+            lines.push(format!("  … ほか {} 項目", t.len() - 8));
+        }
+        lines.push(String::new());
+        lines.push("よろしいですか？  [Y] はい   [N] いいえ".into());
+        self.modal = Some(Modal::Confirm { title: title.into(), lines, purpose: ConfirmPurpose::Delete(t) });
+    }
+
+    /// R / F5: 名前変更。マークしてあれば順に連続して変更する
+    fn cmd_rename(&mut self) {
+        let marked: Vec<OsString> =
+            self.entries.iter().filter(|e| !e.is_parent && self.marks.contains(&e.name)).map(|e| e.name.clone()).collect();
+        if marked.is_empty() {
+            match self.cur() {
+                Some(e) if !e.is_parent => {
+                    let n = e.name.clone();
+                    self.open_rename(n);
+                }
+                _ => {}
+            }
+        } else {
+            self.rename_queue = marked;
+            self.rename_queue.reverse();
+            self.next_rename();
+        }
+    }
+
+    fn next_rename(&mut self) {
+        if let Some(n) = self.rename_queue.pop() {
+            self.open_rename(n);
+        }
+    }
+
+    fn open_rename(&mut self, name: OsString) {
+        let disp = self.entries.iter().find(|e| e.name == name).map(|e| e.disp.clone()).unwrap_or_else(|| name.to_string_lossy().to_string());
+        let is_dir = self.entries.iter().find(|e| e.name == name).map(|e| e.is_dir).unwrap_or(false);
+        if let Some(i) = self.entries.iter().position(|e| e.name == name) {
+            self.cursor = i;
+        }
+        let pos = if is_dir {
+            disp.chars().count()
+        } else {
+            disp.rfind('.').filter(|i| *i > 0).map(|i| disp[..i].chars().count()).unwrap_or(disp.chars().count())
+        };
+        let edit = LineEdit::new(&disp, self.hist(Hist::Name)).with_pos(pos);
+        let rest = if self.rename_queue.is_empty() { String::new() } else { format!("（残り {}）", self.rename_queue.len()) };
+        self.modal = Some(Modal::Input {
+            title: format!("名前の変更{}", rest),
+            hint: format!("{} →", disp),
+            edit,
+            purpose: InputPurpose::Rename(name),
+            hist: Hist::Name,
+        });
+    }
+
+    /// A / Shift+F1: 属性変更
+    fn cmd_attr(&mut self) {
+        let t = self.targets();
+        if t.is_empty() {
+            return;
+        }
+        let attrs: Vec<u32> = t
+            .iter()
+            .filter_map(|p| std::fs::symlink_metadata(p).ok().map(|m| std::os::windows::fs::MetadataExt::file_attributes(&m)))
+            .collect();
+        let multi = t.len() > 1;
+        let mut state = [None; 4];
+        for (i, bit) in ATTR_BITS.iter().enumerate() {
+            let on = attrs.iter().filter(|a| *a & bit.0 != 0).count();
+            state[i] = if on == attrs.len() && !attrs.is_empty() {
+                Some(true)
+            } else if on == 0 {
+                Some(false)
+            } else {
+                None
+            };
+        }
+        self.modal = Some(Modal::Attr { targets: t, state, multi });
+    }
+
+    fn apply_attr(&mut self, targets: Vec<PathBuf>, state: [Option<bool>; 4]) {
+        use windows_sys::Win32::Storage::FileSystem::SetFileAttributesW;
+        // 変更できる属性だけを扱う（ディレクトリ属性などは変更しない）
+        const SETTABLE: u32 = 0x1 | 0x2 | 0x4 | 0x20 | 0x100 | 0x1000 | 0x2000;
+        let mut errors = Vec::new();
+        let mut changed = 0;
+        for p in &targets {
+            let a = match std::fs::symlink_metadata(p) {
+                Ok(m) => std::os::windows::fs::MetadataExt::file_attributes(&m),
+                Err(e) => {
+                    errors.push(format!("{}: {}", disp_path(p), e));
+                    continue;
+                }
+            };
+            let mut n = a & SETTABLE;
+            for (i, bit) in ATTR_BITS.iter().enumerate() {
+                match state[i] {
+                    Some(true) => n |= bit.0,
+                    Some(false) => n &= !bit.0,
+                    None => {}
+                }
+            }
+            if n == a & SETTABLE {
+                continue;
+            }
+            let w = fsutil::long_path_w(p);
+            let v = if n == 0 { 0x80 } else { n };
+            if unsafe { SetFileAttributesW(w.as_ptr(), v) } == 0 {
+                errors.push(format!("{}: {}", disp_path(p), std::io::Error::last_os_error()));
+            } else {
+                changed += 1;
+            }
+        }
+        self.reload();
+        if errors.is_empty() {
+            self.set_info(format!("{} 項目の属性を変更しました", changed));
+        } else {
+            let mut lines = vec![format!("{} 項目を変更、{} 項目は失敗しました", changed, errors.len()), String::new()];
+            lines.extend(errors);
+            self.modal = Some(Modal::Message { title: "属性変更".into(), lines, top: 0, error: true });
+        }
+    }
+
+    /// Shift+Ctrl+C: ファイル名に関する文字列をクリップボードへ
+    fn cmd_clip_menu(&mut self) {
+        let items = vec![
+            MenuItem { key: 'N', label: "ファイル名".into() },
+            MenuItem { key: 'F', label: "フルパス".into() },
+            MenuItem { key: 'B', label: "拡張子を除いたファイル名".into() },
+            MenuItem { key: 'D', label: "現在のディレクトリ".into() },
+        ];
+        self.modal = Some(Modal::Menu { title: "クリップボードへコピー".into(), items, sel: 0, purpose: MenuPurpose::Clip });
+    }
+
+    /// DEL: カーソル位置のファイルを再配置バッファへ（最大 5 個）
+    fn cmd_reorder_store(&mut self) {
+        let Some(e) = self.cur() else { return };
+        if e.is_parent {
+            return;
+        }
+        if self.reorder.len() >= 5 {
+            self.set_error("再配置バッファがいっぱいです（最大 5 個）。INS で戻してください".into());
+            return;
+        }
+        let e = self.entries.remove(self.cursor);
+        self.reorder.push(e);
+        self.set_cursor(self.cursor as isize);
+        self.set_info(format!("再配置バッファ: {} 個（INS で指定位置に戻す）", self.reorder.len()));
+    }
+
+    /// INS: 再配置バッファのファイルをカーソル位置に戻す
+    fn cmd_reorder_restore(&mut self) {
+        let Some(e) = self.reorder.pop() else {
+            self.set_error("再配置バッファは空です（DEL で蓄える）".into());
+            return;
+        };
+        // ".." より前には置かない
+        let min = if self.entries.first().map(|e| e.is_parent).unwrap_or(false) { 1 } else { 0 };
+        let at = self.cursor.max(min).min(self.entries.len());
+        self.entries.insert(at, e);
+        self.cursor = at;
     }
 
     fn start_dest_input(&mut self, kind: JobKind) {
@@ -703,9 +1270,29 @@ impl App {
     fn modal_char(&mut self, c: char) -> Outcome {
         let modal = self.modal.take().unwrap();
         match modal {
+            Modal::Attr { targets, mut state, multi } => match c.to_ascii_lowercase() {
+                'r' | 'h' | 's' | 'a' => {
+                    let i = ATTR_BITS.iter().position(|b| b.1 == c.to_ascii_uppercase()).unwrap();
+                    // 単独: ON⇔OFF / 複数: ON→OFF→そのまま→ON
+                    state[i] = match (state[i], multi) {
+                        (Some(true), _) => Some(false),
+                        (Some(false), true) => None,
+                        (Some(false), false) => Some(true),
+                        (None, _) => Some(true),
+                    };
+                    self.modal = Some(Modal::Attr { targets, state, multi });
+                }
+                '\r' => self.apply_attr(targets, state),
+                '\x1b' => {}
+                _ => self.modal = Some(Modal::Attr { targets, state, multi }),
+            },
             Modal::Input { title, hint, mut edit, purpose, hist } => match edit.key_char(c) {
                 EditResult::None => self.modal = Some(Modal::Input { title, hint, edit, purpose, hist }),
-                EditResult::Cancel => {}
+                EditResult::Cancel => {
+                    if matches!(purpose, InputPurpose::Rename(_)) {
+                        self.rename_queue.clear();
+                    }
+                }
                 EditResult::Enter => {
                     let text = edit.text();
                     if !matches!(purpose, InputPurpose::ConflictRename) {
@@ -808,30 +1395,40 @@ impl App {
                 }
             }
             InputPurpose::Rename(old) => {
-                let new = text.trim().to_string();
-                if new.is_empty() || OsString::from(&new) == old {
+                self.do_rename(old, text);
+                self.next_rename();
+            }
+            InputPurpose::NewFile => {
+                let name = text.trim();
+                if name.is_empty() {
                     return;
                 }
-                if new.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|']) {
-                    self.set_error(format!("名前に使えない文字が含まれています: {}", new));
-                    return;
-                }
-                let from = self.cwd.join(&old);
-                let to = self.cwd.join(&new);
-                let case_only = old.to_string_lossy().to_lowercase() == new.to_lowercase();
-                if !case_only && std::fs::symlink_metadata(&to).is_ok() {
-                    self.set_error(format!("{} は既に存在します", new));
-                    return;
-                }
-                match rename_no_replace(&from, &to) {
-                    Ok(()) => {
-                        let sel = OsString::from(&new);
-                        self.marks.remove(&old);
+                let p = fsutil::resolve(&self.cwd, name);
+                // 既存ファイルは上書きしない
+                match std::fs::OpenOptions::new().write(true).create_new(true).open(&p) {
+                    Ok(_) => {
+                        let sel = if fsutil::parent_of(&p).as_deref() == Some(self.cwd.as_path()) {
+                            p.file_name().map(|n| n.to_os_string())
+                        } else {
+                            None
+                        };
                         let cwd = self.cwd.clone();
-                        self.go(cwd, Some(sel));
+                        self.go(cwd, sel);
                     }
-                    Err(e) => self.set_error(format!("名前を変更できません: {}", e)),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => self.set_error(format!("{} は既に存在します", name)),
+                    Err(e) => self.set_error(format!("{}: {}", name, e)),
                 }
+            }
+            InputPurpose::FindMark => {
+                let m = text.trim().to_string();
+                if m.is_empty() {
+                    return;
+                }
+                let names: Vec<OsString> =
+                    self.entries.iter().filter(|e| !e.is_dir && fsutil::mask_match(&m, &e.disp)).map(|e| e.name.clone()).collect();
+                let n = names.len();
+                self.marks.extend(names);
+                self.set_info(format!("{} 個のファイルにマークしました ({})", n, m));
             }
             InputPurpose::Mkdir => {
                 let name = text.trim();
@@ -912,6 +1509,37 @@ impl App {
         }
     }
 
+    fn do_rename(&mut self, old: OsString, text: String) {
+        let new = text.trim().to_string();
+        if new.is_empty() || OsString::from(&new) == old {
+            return;
+        }
+        if new.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|']) {
+            self.set_error(format!("名前に使えない文字が含まれています: {}", new));
+            return;
+        }
+        let from = self.cwd.join(&old);
+        let to = self.cwd.join(&new);
+        let case_only = old.to_string_lossy().to_lowercase() == new.to_lowercase();
+        if !case_only && std::fs::symlink_metadata(&to).is_ok() {
+            self.set_error(format!("{} は既に存在します", new));
+            return;
+        }
+        match rename_no_replace(&from, &to) {
+            Ok(()) => {
+                let sel = OsString::from(&new);
+                let was_marked = self.marks.remove(&old);
+                let cwd = self.cwd.clone();
+                self.go(cwd, Some(sel.clone()));
+                // 連続変更中は変更後の名前でマークを残す
+                if was_marked && !self.rename_queue.is_empty() {
+                    self.marks.insert(sel);
+                }
+            }
+            Err(e) => self.set_error(format!("{}: 名前を変更できません: {}", old.to_string_lossy(), e)),
+        }
+    }
+
     fn confirm_done(&mut self, purpose: ConfirmPurpose) -> Outcome {
         match purpose {
             ConfirmPurpose::Quit => return Outcome::Quit,
@@ -942,6 +1570,35 @@ impl App {
                     _ => {}
                 }
                 self.reload();
+            }
+            MenuPurpose::Clip => {
+                let targets = self.targets();
+                let text = if item.key == 'D' {
+                    disp_path(&self.cwd)
+                } else {
+                    targets
+                        .iter()
+                        .map(|p| {
+                            let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                            match item.key {
+                                'F' => disp_path(p),
+                                'B' => match name.rfind('.') {
+                                    Some(i) if i > 0 && !p.is_dir() => name[..i].to_string(),
+                                    _ => name,
+                                },
+                                _ => name,
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\r\n")
+                };
+                if text.is_empty() {
+                    return;
+                }
+                match crate::set_clipboard_text(&text) {
+                    Ok(()) => self.set_info(format!("クリップボードへコピーしました: {}", text.lines().next().unwrap_or(""))),
+                    Err(e) => self.set_error(e),
+                }
             }
             MenuPurpose::Drive => {
                 let p = self.drive_dirs.get(&item.key).cloned().unwrap_or_else(|| PathBuf::from(format!("{}:\\", item.key)));
@@ -1032,6 +1689,12 @@ impl App {
         let mut right = String::new();
         if !self.mask.is_empty() {
             right.push_str(&format!("[{}] ", self.mask));
+        }
+        if !self.reorder.is_empty() {
+            right.push_str(&format!("[蓄え {}] ", self.reorder.len()));
+        }
+        if self.date_kind != 0 {
+            right.push_str(&format!("{} ", DATE_LABEL[self.date_kind as usize]));
         }
         right.push_str(&format!("{}{} ", self.sort.label(), if self.reverse { "↓" } else { "↑" }));
         let rw = str_width(&right).min(cols / 2);
@@ -1141,10 +1804,10 @@ impl App {
             }
         };
         let (name_w, tail): (usize, String) = if avail >= 60 {
-            let s = format!(" {:>14} {} {}", size_str(14), fsutil::fmt_time_mid(e.modified), fsutil::fmt_attrs(e.attrs));
+            let s = format!(" {:>14} {} {}", size_str(14), fsutil::fmt_time_mid(self.etime(e)), fsutil::fmt_attrs(e.attrs));
             (avail - str_width(&s), s)
         } else if avail >= 42 {
-            let s = format!(" {:>11} {}", size_str(11), fsutil::fmt_time_short(e.modified));
+            let s = format!(" {:>11} {}", size_str(11), fsutil::fmt_time_short(self.etime(e)));
             (avail - str_width(&s), s)
         } else if avail >= 22 {
             let s = format!(" {:>6}", size_str(6));
@@ -1171,9 +1834,9 @@ impl App {
         } else if let Some(e) = self.cur() {
             if !e.is_parent {
                 let info = if e.is_dir {
-                    format!("  <DIR>  {}  {}", fsutil::fmt_time_long(e.modified), fsutil::fmt_attrs(e.attrs))
+                    format!("  <DIR>  {}{}  {}", DATE_TAG[self.date_kind as usize], fsutil::fmt_time_long(self.etime(e)), fsutil::fmt_attrs(e.attrs))
                 } else {
-                    format!("  {} バイト  {}  {}", fsutil::commas(e.size), fsutil::fmt_time_long(e.modified), fsutil::fmt_attrs(e.attrs))
+                    format!("  {} バイト  {}{}  {}", fsutil::commas(e.size), DATE_TAG[self.date_kind as usize], fsutil::fmt_time_long(self.etime(e)), fsutil::fmt_attrs(e.attrs))
                 };
                 let iw = str_width(&info);
                 let nw = cols.saturating_sub(iw + 1);
@@ -1280,6 +1943,31 @@ impl App {
                 let more = if lines.len() > body { "↑↓:スクロール  " } else { "" };
                 g.put(x + 3, y + h - 2, &format!("{}Enter/Esc:閉じる", more), attr::DIM, w - 5);
             }
+            Modal::Attr { targets, state, multi } => {
+                let w = (cols - 4).min(60);
+                let h = 11;
+                let x = (cols - w) / 2;
+                let y = rows.saturating_sub(h) / 2;
+                g.frame(x, y, w, h, attr::DIALOG, "属性変更");
+                let iw = w - 4;
+                let what = if targets.len() == 1 {
+                    targets[0].file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
+                } else {
+                    format!("{} 項目", targets.len())
+                };
+                g.put(x + 2, y + 1, &truncate_left(&what, iw), attr::DIALOG_HI, iw);
+                for (i, b) in ATTR_BITS.iter().enumerate() {
+                    let v = match state[i] {
+                        Some(true) => "■ ON",
+                        Some(false) => "□ OFF",
+                        None => "－ そのまま",
+                    };
+                    let pad = " ".repeat(12usize.saturating_sub(str_width(b.2)));
+                    g.put(x + 4, y + 3 + i, &format!("[{}] {}{} {}", b.1, b.2, pad, v), attr::DIALOG, iw - 2);
+                }
+                let help = if *multi { "R/H/S/A: ON→OFF→そのまま  Enter:実行  Esc:取消" } else { "R/H/S/A: 切替  Enter:実行  Esc:取消" };
+                g.put(x + 2, y + h - 2, help, attr::DIM, iw);
+            }
             Modal::Conflict { q, all } => {
                 let w = (cols - 4).min(80);
                 let h = 10;
@@ -1303,6 +1991,11 @@ impl App {
             }
         }
     }
+}
+
+/// WM_KEYDOWN の後に WM_CHAR が続くキーか（英数字・Space・Tab・Enter・Esc・BS・記号キー）
+fn makes_char(vk: u16) -> bool {
+    matches!(vk, 0x30..=0x39 | 0x41..=0x5A | 0x08 | 0x09 | 0x0D | 0x1B | 0x20 | 0x6A..=0x6F | 0xBA..=0xC0 | 0xDB..=0xDF | 0xE2)
 }
 
 fn drive_letter(p: &Path) -> Option<char> {
@@ -1339,28 +2032,374 @@ fn split_command(s: &str) -> (String, String) {
     }
 }
 
-const HELP_LINE: &str = " C:複写 M:移動 D:削除 R:改名 K:作成 L:移動先 J:ドライブ S:ソート F:マスク V:表示 E:編集 X:実行 H:コマンド Q:終了 ?:ヘルプ";
+/// 属性変更ダイアログの属性 (ビット, キー, 名前)
+const ATTR_BITS: [(u32, char, &str); 4] = [(0x1, 'R', "読込専用"), (0x2, 'H', "隠し"), (0x4, 'S', "システム"), (0x20, 'A', "アーカイブ")];
+
+const DATE_LABEL: [&str; 3] = ["更新日", "作成日", "アクセス日"];
+const DATE_TAG: [&str; 3] = ["", "作成 ", "アクセス "];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum OpenKind {
+    /// テキストビューアで閲覧
+    Text,
+    /// 関連付けで開く（画像・動画・音声・圧縮ファイル）
+    Assoc,
+}
+
+/// Enter での開き方（WinFD: 画像・動画・音声・圧縮ファイルは専用の表示、それ以外はテキスト表示）
+fn open_kind(name: &str) -> OpenKind {
+    const ASSOC: &[&str] = &[
+        // 画像
+        "bmp", "dib", "jpg", "jpeg", "jpe", "jfif", "png", "gif", "tif", "tiff", "ico", "webp", "heic", "heif", "avif", "wmf", "emf", "psd",
+        // 動画
+        "avi", "mp4", "m4v", "mkv", "mov", "wmv", "mpg", "mpeg", "webm", "flv", "ts", "m2ts", "3gp",
+        // 音声
+        "wav", "mid", "midi", "mp3", "wma", "flac", "m4a", "aac", "ogg", "opus", "aif", "aiff",
+        // 圧縮ファイル
+        "zip", "lzh", "lha", "7z", "rar", "cab", "tar", "gz", "tgz", "bz2", "xz", "zst", "iso",
+    ];
+    match name.rsplit_once('.') {
+        Some((b, ext)) if !b.is_empty() && ASSOC.contains(&ext.to_ascii_lowercase().as_str()) => OpenKind::Assoc,
+        _ => OpenKind::Text,
+    }
+}
+
+const HELP_LINE: &str = " A:属性 C:複写 D:削除 E:編集 F:検索 H:shell I:情報 K:mkdir L:drive M:移動 N:新規 R:改名 S:sort V:閲覧 X:実行 Z:関連付け Q:終了 ?:help";
 
 const HELP: &str = "\
-↑↓←→        カーソル移動（1列表示時 ←:親へ →:入る）
-PgUp/PgDn     ページ移動    Home/End: 先頭/末尾
-Enter         ディレクトリに入る / ファイルを関連付けで開く
-BackSpace     親ディレクトリへ        \\  ルートへ
-Space/Insert  マーク切替して次へ
-*  ファイルのマーク反転    +  全マーク    -  マーク解除
-C  コピー        M  移動        D/Delete  削除
-R  名前変更      K  ディレクトリ作成
-L  ディレクトリ移動（パス入力, 例 D: や %USERPROFILE%）
-J  ドライブ選択
-S  ソート        F  表示マスク（例 *.txt;*.md）
-V  テキストビューア（UTF-8/Shift_JIS/EUC-JP/UTF-16 自動判定）
-E  エディタで編集（設定: editor）
-X  ファイルを実行（引数入力）
-H  コマンドラインを実行 / コマンドプロンプトを開く
-O  エクスプローラで開く     I  情報表示
-1〜6  表示列数              .  隠しファイル表示切替
-F5/Ctrl+R  再読み込み        Ctrl+ホイール/Ctrl+±  文字サイズ
-Q  終了
+WinFD 互換のキー割り当てです（英字は大文字小文字を区別しません）。
+
+■ ファイル操作
+A  Shift+F1   属性変更（読込専用・隠し・システム・アーカイブ）
+C  F3         コピー（マークがあればマークしたものを）  Shift+C: 同じ
+M  Shift+F3   移動                                      Shift+M: 同じ
+D  F4         ファイル削除（マークしたディレクトリも）
+Shift+D  Shift+F4   ディレクトリ削除
+R  F5         名前変更（マークしてあれば連続して変更）
+K  Shift+F5   ディレクトリ作成       N  新しい空のファイル
+E  Shift+F8   エディタで編集         Shift+Enter  同じ
+V  Shift+F9   テキスト表示           Enter  閲覧（画像・音声・圧縮は関連付け）
+Z  Shift+X    関連付けで開く         Alt+Enter  プロパティ
+X  F2         引数付きコマンドライン実行
+H  Shift+F6   コマンドライン実行（空 Enter でコマンドプロンプト）
+Shift+Ctrl+C  ファイル名をクリップボードへ
+
+■ 移動・表示
+↑↓←→ / Ctrl+E Ctrl+X   カーソル移動
+PgUp PgDn / Shift+↑↓ / Ctrl+R Ctrl+C   ページ移動
+Shift+PgUp Shift+PgDn / F11 F12 / Ctrl+T Ctrl+B   先頭 / 最後
+Enter  ディレクトリに入る       BackSpace  親ディレクトリへ
+\\  Ctrl+Home  ルートへ          Ctrl+BS  Alt+←  直前のディレクトリへ   Alt+→  次へ
+L  F9   ドライブ変更（パス入力可）   Shift+L Ctrl+L J  ドライブ一覧
+Ctrl+1〜9   ドライブ A〜I へ
+F  F7   検索表示（ワイルドカードに合うものだけ表示, 空で解除）
+Ctrl+F   Windows のファイル検索
+S  F6   ソート                Shift+R  Shift+F7  最新情報に更新
+1〜9    表示列数              .  日付表示（更新日→作成日→アクセス日）
+Shift+Ctrl+H  隠しファイル表示切替     Shift+Ctrl+S  システムファイル表示切替
+I  Shift+F2   情報表示
+
+■ マーク
+Space  マークして次へ     Tab  カーソルを動かさずにマーク
+Home  Ctrl+A  全ファイルにマーク     End  Shift+Home  Ctrl+Z  マーク反転
+*  ワイルドカードに合うファイルにマーク     +  全マーク   -  反転
+DEL  ファイルを再配置バッファへ（最大5個）   INS  カーソル位置へ戻す
+
+■ その他
+Q  Shift+F11  Esc   終了          Shift+Esc  最小化
+Alt+F1 新しいウィンドウ  Alt+F2 エクスプローラ  Alt+F3 コントロールパネル
+Alt+F5 設定ファイルを開く  Alt+F6 レジストリエディタ
+O  エクスプローラで開く（fdmodoki 独自）
+Ctrl+ホイール / Ctrl+±  文字サイズ        ? F1  このヘルプ
+
+■ テキストビューア
+F ^  次を検索   B \\  前を検索   n N  再検索   L  文字コード切替   Tab  16進表示
+Ctrl+T 先頭  Ctrl+B 最後  Ctrl+R/C 前頁/次頁  Ctrl+N 行指定  Ctrl+M 行マーク  Ctrl+J マーク行へ
+Esc  戻る
+
+■ 未実装
+T ツリー  P 圧縮  U 解凍  W 再配置書込  G 大文字小文字  B 背景  Ctrl+K アイコン  Ctrl+P MIEL
 
 マウス: クリック=選択 ダブルクリック=開く 右クリック=マーク
 設定ファイル: %APPDATA%\\fdmodoki\\fdmodoki.ini";
+
+// ---------------------------------------------------------------------------
+// キー割り当てのテスト（ウィンドウなしで App を動かす）
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Tmp(PathBuf);
+    impl Drop for Tmp {
+        fn drop(&mut self) {
+            for e in walk(&self.0) {
+                if let Ok(m) = std::fs::metadata(&e) {
+                    let mut p = m.permissions();
+                    #[allow(clippy::permissions_set_readonly_false)]
+                    p.set_readonly(false);
+                    let _ = std::fs::set_permissions(&e, p);
+                }
+            }
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    fn walk(p: &Path) -> Vec<PathBuf> {
+        let mut v = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(p) {
+            for e in rd.flatten() {
+                if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                    v.extend(walk(&e.path()));
+                }
+                v.push(e.path());
+            }
+        }
+        v
+    }
+
+    fn setup(tag: &str) -> (Tmp, App) {
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        let d = std::env::temp_dir().join(format!("fdmodoki-keytest-{}-{}-{}", tag, std::process::id(), n));
+        std::fs::create_dir_all(d.join("sub")).unwrap();
+        std::fs::write(d.join("a.txt"), "hello\nworld\n").unwrap();
+        std::fs::write(d.join("b.txt"), "B").unwrap();
+        std::fs::write(d.join("c.md"), "C").unwrap();
+        std::fs::write(d.join("pic.png"), "PNG").unwrap();
+        let mut cfg = Config::default();
+        cfg.last_dir = disp_path(&d);
+        cfg.confirm_quit = true;
+        let mut app = App::new(cfg);
+        let mut g = Grid::new(100, 30);
+        app.draw(&mut g);
+        (Tmp(d), app)
+    }
+
+    /// Windows と同じ順序で WM_KEYDOWN → WM_CHAR を送る
+    fn press(app: &mut App, vk: u16, ctrl: bool, shift: bool, ch: Option<char>) -> Outcome {
+        let o = app.on_vk(vk, ctrl, shift, false);
+        if let Some(c) = ch {
+            if let Outcome::Quit = app.on_char(c) {
+                return Outcome::Quit;
+            }
+        }
+        o
+    }
+    fn key(app: &mut App, c: char) {
+        // 英数字と Space 以外は仮想キーを送らない（'.' as u16 は VK_DELETE になるため）
+        let vk = if c.is_ascii_alphanumeric() || c == ' ' { c.to_ascii_uppercase() as u16 } else { 0 };
+        press(app, vk, false, c.is_ascii_uppercase(), Some(c));
+    }
+    fn typed(app: &mut App, s: &str) {
+        for c in s.chars() {
+            app.on_char(c);
+        }
+    }
+    fn goto(app: &mut App, name: &str) {
+        app.cursor = app.entries.iter().position(|e| e.disp == name).unwrap();
+    }
+    fn marked(app: &App) -> Vec<String> {
+        let mut v: Vec<String> = app.marks.iter().map(|m| m.to_string_lossy().to_string()).collect();
+        v.sort();
+        v
+    }
+    fn screen(app: &mut App) -> String {
+        let mut g = Grid::new(100, 30);
+        app.draw(&mut g);
+        let mut s = String::new();
+        for y in 0..g.rows {
+            for x in 0..g.cols {
+                let c = g.cells[y * g.cols + x];
+                if !c.cont {
+                    s.push(c.ch);
+                }
+            }
+            s.push('\n');
+        }
+        s
+    }
+
+    #[test]
+    fn home_end_marks_files_only() {
+        let (_t, mut app) = setup("mark");
+        press(&mut app, VK_HOME, false, false, None);
+        assert_eq!(marked(&app), ["a.txt", "b.txt", "c.md", "pic.png"]);
+        press(&mut app, VK_END, false, false, None);
+        assert!(marked(&app).is_empty());
+        // Ctrl+A は全マーク。続く WM_CHAR(0x01) は捨てられる
+        press(&mut app, 'A' as u16, true, false, Some('\x01'));
+        assert_eq!(marked(&app).len(), 4);
+        // Shift+Home は反転
+        press(&mut app, VK_HOME, false, true, None);
+        assert!(marked(&app).is_empty());
+    }
+
+    #[test]
+    fn space_tab_and_find_mark() {
+        let (_t, mut app) = setup("space");
+        goto(&mut app, "a.txt");
+        press(&mut app, VK_SPACE, false, false, Some(' '));
+        assert_eq!(marked(&app), ["a.txt"]);
+        assert_eq!(app.cur().unwrap().disp, "b.txt"); // 次へ移動
+        press(&mut app, VK_TAB, false, false, Some('\t'));
+        assert_eq!(marked(&app), ["a.txt", "b.txt"]);
+        assert_eq!(app.cur().unwrap().disp, "b.txt"); // 動かない
+        press(&mut app, VK_END, false, false, None);
+        assert_eq!(marked(&app), ["c.md", "pic.png"]);
+        press(&mut app, VK_END, false, false, None);
+        key(&mut app, '*');
+        typed(&mut app, "*.txt\r");
+        assert_eq!(marked(&app), ["a.txt", "b.txt"]);
+    }
+
+    #[test]
+    fn shift_letters_are_distinct_and_char_is_eaten() {
+        let (t, mut app) = setup("shift");
+        goto(&mut app, "a.txt");
+        // Shift+R は最新情報に更新（名前変更ではない）
+        key(&mut app, 'R');
+        assert!(app.modal.is_none());
+        // r / F5 は名前変更
+        key(&mut app, 'r');
+        assert!(matches!(app.modal, Some(Modal::Input { purpose: InputPurpose::Rename(_), .. })));
+        typed(&mut app, "\x1b");
+        press(&mut app, VK_F5, false, false, None);
+        assert!(matches!(app.modal, Some(Modal::Input { purpose: InputPurpose::Rename(_), .. })));
+        typed(&mut app, "\x1b");
+        // D はディレクトリ上では削除しない（Shift+D を案内）
+        goto(&mut app, "sub");
+        key(&mut app, 'd');
+        assert!(app.modal.is_none());
+        assert!(app.status.as_ref().unwrap().0.contains("Shift+D"));
+        key(&mut app, 'D');
+        assert!(matches!(app.modal, Some(Modal::Confirm { purpose: ConfirmPurpose::Delete(_), .. })));
+        typed(&mut app, "n");
+        assert!(t.0.join("sub").exists());
+    }
+
+    #[test]
+    fn enter_views_text_and_ctrl_bs_goes_back() {
+        let (t, mut app) = setup("enter");
+        goto(&mut app, "a.txt");
+        press(&mut app, VK_RETURN, false, false, Some('\r'));
+        assert!(app.viewer.is_some(), "テキストは内部ビューアで閲覧");
+        // ビューア: Ctrl+B で最後、Ctrl+T で先頭、Esc で戻る
+        press(&mut app, 'B' as u16, true, false, Some('\x02'));
+        press(&mut app, 'T' as u16, true, false, Some('\x14'));
+        assert!(app.viewer.is_some());
+        press(&mut app, VK_ESCAPE, false, false, Some('\x1b'));
+        assert!(app.viewer.is_none());
+        // 画像は関連付けで開く（ビューアにはしない）
+        assert_eq!(open_kind("pic.png"), OpenKind::Assoc);
+        assert_eq!(open_kind("a.txt"), OpenKind::Text);
+        assert_eq!(open_kind(".png"), OpenKind::Text);
+        // ディレクトリに入って Ctrl+BS で戻る
+        goto(&mut app, "sub");
+        press(&mut app, VK_RETURN, false, false, Some('\r'));
+        assert_eq!(app.cwd, fsutil::normalize(&t.0.join("sub")));
+        press(&mut app, VK_BACK, true, false, Some('\x7f'));
+        assert_eq!(app.cwd, fsutil::normalize(&t.0));
+        // Alt+→ で再び進む
+        app.on_vk(VK_RIGHT, false, false, true);
+        assert_eq!(app.cwd, fsutil::normalize(&t.0.join("sub")));
+    }
+
+    #[test]
+    fn attribute_dialog_sets_and_clears() {
+        let (t, mut app) = setup("attr");
+        goto(&mut app, "b.txt");
+        press(&mut app, VK_F1, false, true, None); // Shift+F1
+        assert!(matches!(app.modal, Some(Modal::Attr { .. })));
+        assert!(screen(&mut app).contains("読込専用"));
+        typed(&mut app, "rh\r");
+        let a = std::os::windows::fs::MetadataExt::file_attributes(&std::fs::metadata(t.0.join("b.txt")).unwrap());
+        assert_eq!(a & 0x3, 0x3, "読込専用と隠しが付く");
+        // 複数: R を「OFF」、H は「そのまま」
+        press(&mut app, VK_HOME, false, false, None);
+        key(&mut app, 'a');
+        if let Some(Modal::Attr { state, multi, .. }) = &app.modal {
+            assert!(*multi);
+            assert_eq!(state[0], None); // b.txt だけ ON なので混在
+        } else {
+            panic!("属性ダイアログが開かない");
+        }
+        typed(&mut app, "r"); // None → ON
+        typed(&mut app, "r"); // ON → OFF
+        typed(&mut app, "\r");
+        for n in ["a.txt", "b.txt", "c.md"] {
+            let a = std::os::windows::fs::MetadataExt::file_attributes(&std::fs::metadata(t.0.join(n)).unwrap());
+            assert_eq!(a & 1, 0, "{} は読込専用が外れる", n);
+        }
+        let a = std::os::windows::fs::MetadataExt::file_attributes(&std::fs::metadata(t.0.join("b.txt")).unwrap());
+        assert_eq!(a & 2, 2, "隠しはそのまま");
+    }
+
+    #[test]
+    fn rename_marked_files_in_sequence() {
+        let (t, mut app) = setup("ren");
+        goto(&mut app, "a.txt");
+        key(&mut app, ' ');
+        key(&mut app, ' ');
+        key(&mut app, 'r');
+        typed(&mut app, "\x15a2.txt\r"); // Ctrl+U で消して入力
+        assert!(matches!(app.modal, Some(Modal::Input { purpose: InputPurpose::Rename(_), .. })), "2 つ目の名前変更が続く");
+        typed(&mut app, "\x15b2.txt\r");
+        assert!(app.modal.is_none());
+        assert!(t.0.join("a2.txt").exists() && t.0.join("b2.txt").exists());
+        assert!(!t.0.join("a.txt").exists());
+    }
+
+    #[test]
+    fn new_file_reorder_date_and_columns() {
+        let (t, mut app) = setup("misc");
+        key(&mut app, 'n');
+        typed(&mut app, "new.txt\r");
+        assert!(t.0.join("new.txt").exists());
+        assert_eq!(app.cur().unwrap().disp, "new.txt");
+        // 既存は上書きしない
+        std::fs::write(t.0.join("keep.txt"), "KEEP").unwrap();
+        key(&mut app, 'n');
+        typed(&mut app, "keep.txt\r");
+        assert_eq!(std::fs::read_to_string(t.0.join("keep.txt")).unwrap(), "KEEP");
+        // DEL で蓄えて INS で戻す
+        app.reload();
+        goto(&mut app, "a.txt");
+        press(&mut app, VK_DELETE, false, false, None);
+        assert!(app.entries.iter().all(|e| e.disp != "a.txt"));
+        assert!(screen(&mut app).contains("[蓄え 1]"));
+        press(&mut app, VK_END, false, false, None); // マーク反転（カーソルは動かない）
+        app.cursor = app.entries.len() - 1;
+        press(&mut app, VK_INSERT, false, false, None);
+        assert_eq!(app.entries[app.cursor].disp, "a.txt");
+        assert!(t.0.join("a.txt").exists(), "ディスク上のファイルには触れない");
+        // . で日付表示切替、数字で列数
+        key(&mut app, '.');
+        assert!(screen(&mut app).contains("作成日"));
+        key(&mut app, '3');
+        assert_eq!(app.columns, 3);
+    }
+
+    #[test]
+    fn page_keys_and_quit() {
+        let (_t, mut app) = setup("page");
+        press(&mut app, VK_F12, false, false, None);
+        assert_eq!(app.cursor, app.entries.len() - 1);
+        press(&mut app, 'T' as u16, true, false, Some('\x14'));
+        assert_eq!(app.cursor, 0);
+        press(&mut app, 'X' as u16, true, false, Some('\x18'));
+        assert_eq!(app.cursor, 1);
+        press(&mut app, 'E' as u16, true, false, Some('\x05'));
+        assert_eq!(app.cursor, 0);
+        // Esc で終了確認、Y で終了
+        press(&mut app, VK_ESCAPE, false, false, Some('\x1b'));
+        assert!(matches!(app.modal, Some(Modal::Confirm { purpose: ConfirmPurpose::Quit, .. })));
+        assert!(matches!(app.on_char('y'), Outcome::Quit));
+        // ヘルプが描画できる
+        key(&mut app, '?');
+        assert!(screen(&mut app).contains("WinFD"));
+        // 未実装の機能はその旨を表示
+        typed(&mut app, "\x1b");
+        key(&mut app, 't');
+        assert!(app.status.as_ref().unwrap().0.contains("未実装"));
+    }
+}

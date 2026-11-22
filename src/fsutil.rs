@@ -30,6 +30,8 @@ pub struct Entry {
     pub is_parent: bool,
     pub size: u64,
     pub modified: Option<SystemTime>,
+    pub created: Option<SystemTime>,
+    pub accessed: Option<SystemTime>,
     pub attrs: u32,
 }
 
@@ -44,6 +46,8 @@ impl Entry {
             is_parent: true,
             size: 0,
             modified: None,
+            created: None,
+            accessed: None,
             attrs: ATTR_DIRECTORY,
         }
     }
@@ -200,7 +204,7 @@ pub fn parent_of(p: &Path) -> Option<PathBuf> {
     n.parent().map(|x| x.to_path_buf())
 }
 
-pub fn read_dir(dir: &Path, show_hidden: bool) -> std::io::Result<Vec<Entry>> {
+pub fn read_dir(dir: &Path, show_hidden: bool, show_system: bool) -> std::io::Result<Vec<Entry>> {
     let mut v = Vec::new();
     for de in std::fs::read_dir(dir)? {
         let de = match de {
@@ -211,7 +215,7 @@ pub fn read_dir(dir: &Path, show_hidden: bool) -> std::io::Result<Vec<Entry>> {
         let ft = de.file_type().ok();
         let md = de.metadata().ok();
         let attrs = md.as_ref().map(|m| m.file_attributes()).unwrap_or(0);
-        if !show_hidden && attrs & (ATTR_HIDDEN | ATTR_SYSTEM) != 0 {
+        if (!show_hidden && attrs & ATTR_HIDDEN != 0) || (!show_system && attrs & ATTR_SYSTEM != 0) {
             continue;
         }
         let is_link = ft.map(|t| t.is_symlink()).unwrap_or(false);
@@ -228,6 +232,8 @@ pub fn read_dir(dir: &Path, show_hidden: bool) -> std::io::Result<Vec<Entry>> {
             is_parent: false,
             size,
             modified,
+            created: md.as_ref().and_then(|m| m.created().ok()),
+            accessed: md.as_ref().and_then(|m| m.accessed().ok()),
             attrs,
         });
     }

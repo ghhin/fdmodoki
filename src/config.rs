@@ -12,6 +12,7 @@ pub struct Config {
     pub sort: String,
     pub sort_reverse: bool,
     pub show_hidden: bool,
+    pub show_system: bool,
     pub last_dir: String,
     pub confirm_quit: bool,
     pub win_w: i32,
@@ -28,6 +29,7 @@ impl Default for Config {
             sort: "name".into(),
             sort_reverse: false,
             show_hidden: true,
+            show_system: true,
             last_dir: String::new(),
             confirm_quit: true,
             win_w: 0,
@@ -63,10 +65,11 @@ impl Config {
                 "font" => c.font = v,
                 "font_size" => c.font_size = v.parse().unwrap_or(c.font_size).clamp(8, 72),
                 "editor" => c.editor = v,
-                "columns" => c.columns = v.parse().unwrap_or(c.columns).clamp(1, 6),
+                "columns" => c.columns = v.parse().unwrap_or(c.columns).clamp(1, 9),
                 "sort" => c.sort = v,
                 "sort_reverse" => c.sort_reverse = parse_bool(&v),
                 "show_hidden" => c.show_hidden = parse_bool(&v),
+                "show_system" => c.show_system = parse_bool(&v),
                 "last_dir" => c.last_dir = v,
                 "confirm_quit" => c.confirm_quit = parse_bool(&v),
                 "win_w" => c.win_w = v.parse().unwrap_or(0),
@@ -93,6 +96,7 @@ impl Config {
              sort={}\r\n\
              sort_reverse={}\r\n\
              show_hidden={}\r\n\
+             show_system={}\r\n\
              confirm_quit={}\r\n\
              last_dir={}\r\n\
              win_w={}\r\n\
@@ -104,6 +108,7 @@ impl Config {
             self.sort,
             self.sort_reverse,
             self.show_hidden,
+            self.show_system,
             self.confirm_quit,
             self.last_dir,
             self.win_w,

@@ -51,7 +51,18 @@ pub struct Viewer {
     height: usize,
     search: String,
     pub message: String,
+    /// 入力中の文字列（検索語・行番号）
     pub searching: Option<String>,
+    prompt: Prompt,
+    /// Ctrl+M で付けた行マーク
+    mark_line: Option<usize>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Prompt {
+    SearchFwd,
+    SearchBack,
+    Line,
 }
 
 fn detect(data: &[u8]) -> (Enc, bool) {
@@ -124,6 +135,8 @@ impl Viewer {
             search: String::new(),
             message: String::new(),
             searching: None,
+            prompt: Prompt::SearchFwd,
+            mark_line: None,
         };
         v.decode();
         Ok(v)
@@ -161,10 +174,18 @@ impl Viewer {
                 '\r' => {
                     let s = std::mem::take(s);
                     self.searching = None;
-                    if !s.is_empty() {
-                        self.search = s;
+                    match self.prompt {
+                        Prompt::Line => match s.trim().parse::<usize>() {
+                            Ok(n) if n >= 1 => self.goto_line(n - 1),
+                            _ => self.message = "行番号を入力してください".into(),
+                        },
+                        p => {
+                            if !s.is_empty() {
+                                self.search = s;
+                            }
+                            self.find_next(p == Prompt::SearchBack);
+                        }
                     }
-                    self.find_next(false);
                 }
                 '\x1b' => self.searching = None,
                 '\x08' => {
@@ -179,27 +200,19 @@ impl Viewer {
         match c {
             '\x1b' | 'q' | 'Q' | 'v' | 'V' | '\r' => return false,
             ' ' => self.scroll(self.height as isize - 1),
-            'b' | 'B' => self.scroll(-(self.height as isize - 1)),
             'j' => self.scroll(1),
             'k' => self.scroll(-1),
             'g' | '<' => self.top = 0,
             'G' | '>' => self.top = self.max_top(),
-            'c' | 'C' => {
+            // WinFD: F/^ = 次検索, B/￥ = 前検索, L = 言語モード（文字コード）, TAB = 16進表示
+            'f' | 'F' | '^' | '/' => self.start_prompt(Prompt::SearchFwd),
+            'b' | 'B' | '\\' | '¥' => self.start_prompt(Prompt::SearchBack),
+            'l' | 'L' | 'c' | 'C' => {
                 self.enc = self.enc.next();
                 self.bom = false;
                 self.decode();
             }
-            'h' | 'H' | 'x' | 'X' => {
-                if self.enc == Enc::Hex {
-                    let e = detect(&self.data).0;
-                    self.enc = if e == Enc::Hex { Enc::Utf8 } else { e };
-                } else {
-                    self.enc = Enc::Hex;
-                }
-                self.top = 0;
-                self.decode();
-            }
-            '/' => self.searching = Some(String::new()),
+            '\t' | 'h' | 'H' | 'x' | 'X' => self.toggle_hex(),
             'n' => self.find_next(false),
             'N' => self.find_next(true),
             _ => {}
@@ -207,22 +220,72 @@ impl Viewer {
         true
     }
 
-    pub fn key_vk(&mut self, vk: u16) {
+    fn start_prompt(&mut self, p: Prompt) {
+        self.prompt = p;
+        self.searching = Some(String::new());
+    }
+
+    fn toggle_hex(&mut self) {
+        if self.enc == Enc::Hex {
+            let e = detect(&self.data).0;
+            self.enc = if e == Enc::Hex { Enc::Utf8 } else { e };
+        } else {
+            self.enc = Enc::Hex;
+        }
+        self.top = 0;
+        self.decode();
+    }
+
+    fn goto_line(&mut self, i: usize) {
+        self.top = i.min(self.lines.len().saturating_sub(1));
+    }
+
+    /// 仮想キー。処理したら true（対応する WM_CHAR は捨てる）
+    pub fn key_vk(&mut self, vk: u16, ctrl: bool, shift: bool) -> bool {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
         if self.searching.is_some() {
-            return;
+            return false;
+        }
+        let page = self.height as isize - 1;
+        if ctrl {
+            self.message.clear();
+            match vk {
+                // WinFD テキストビューワ: Ctrl+T 先頭 / Ctrl+B 最後 / Ctrl+R 前頁 / Ctrl+C 次頁
+                0x54 /* T */ => self.top = 0,
+                0x42 /* B */ => self.top = self.max_top(),
+                0x52 /* R */ => self.scroll(-page),
+                0x43 /* C */ => self.scroll(page),
+                0x45 /* E */ => self.scroll(-1),
+                0x58 /* X */ => self.scroll(1),
+                0x4E /* N */ => self.start_prompt(Prompt::Line),
+                0x4D /* M */ => {
+                    self.mark_line = Some(self.top);
+                    self.message = format!("{} 行目をマークしました（Ctrl+J で戻る）", self.top + 1);
+                }
+                0x4A /* J */ => match self.mark_line {
+                    Some(l) => self.goto_line(l),
+                    None => self.message = "マークした行がありません（Ctrl+M でマーク）".into(),
+                },
+                VK_HOME => self.top = 0,
+                VK_END => self.top = self.max_top(),
+                _ => return false,
+            }
+            return true;
         }
         match vk {
+            VK_UP if shift => self.scroll(-page),
+            VK_DOWN if shift => self.scroll(page),
             VK_UP => self.scroll(-1),
             VK_DOWN => self.scroll(1),
-            VK_PRIOR => self.scroll(-(self.height as isize - 1)),
-            VK_NEXT => self.scroll(self.height as isize - 1),
+            VK_PRIOR => self.scroll(-page),
+            VK_NEXT => self.scroll(page),
             VK_HOME => self.top = 0,
             VK_END => self.top = self.max_top(),
             VK_LEFT => self.left = self.left.saturating_sub(8),
             VK_RIGHT => self.left += 8,
             _ => {}
         }
+        false
     }
 
     pub fn scroll(&mut self, d: isize) {
@@ -284,14 +347,19 @@ impl Viewer {
         let y = rows - 1;
         g.fill(0, y, cols, ' ', attr::HELP);
         if let Some(s) = &self.searching {
-            let prompt = format!("検索: {}", s);
+            let label = match self.prompt {
+                Prompt::SearchFwd => "次を検索",
+                Prompt::SearchBack => "前を検索",
+                Prompt::Line => "行番号",
+            };
+            let prompt = format!("{}: {}", label, s);
             let w = g.put(0, y, &prompt, attr::INPUT, cols);
             g.caret = Some((w, y));
         } else if !self.message.is_empty() {
             g.put(0, y, &self.message, attr::ERROR, cols);
         } else {
             let _ = self.total;
-            g.put(0, y, " ↑↓PgUp/PgDn:スクロール  C:文字コード切替  H:16進  /:検索 n/N:次/前  Esc/Q:戻る", attr::HELP, cols);
+            g.put(0, y, " F/^:次検索 B/\\:前検索 n/N:再検索  L:文字コード  Tab:16進  ^T/^B:先頭/最後  ^N:行指定  ^M/^J:行マーク/戻る  Esc:戻る", attr::HELP, cols);
         }
     }
 }

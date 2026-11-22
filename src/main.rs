@@ -51,6 +51,7 @@ struct State {
 
 thread_local! {
     static STATE: RefCell<Option<State>> = RefCell::new(None);
+    static EAT_SYSCHAR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
@@ -111,6 +112,53 @@ pub fn shell_execute(hwnd: isize, verb: Option<&str>, file: &str, params: Option
             _ => format!("実行できません (code {})", r),
         })
     }
+}
+
+/// クリップボードへ文字列を設定する
+pub fn set_clipboard_text(s: &str) -> Result<(), String> {
+    use windows_sys::Win32::System::Memory::{GlobalAlloc, GMEM_MOVEABLE};
+    let w: Vec<u16> = s.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        if OpenClipboard(null_mut()) == 0 {
+            return Err("クリップボードを開けません".into());
+        }
+        EmptyClipboard();
+        let h = GlobalAlloc(GMEM_MOVEABLE, w.len() * 2);
+        let mut ok = false;
+        if !h.is_null() {
+            let p = GlobalLock(h) as *mut u16;
+            if !p.is_null() {
+                std::ptr::copy_nonoverlapping(w.as_ptr(), p, w.len());
+                GlobalUnlock(h);
+                ok = !SetClipboardData(13 /* CF_UNICODETEXT */, h as HANDLE).is_null();
+            }
+            if !ok {
+                GlobalFree(h);
+            }
+        }
+        CloseClipboard();
+        if ok { Ok(()) } else { Err("クリップボードに設定できません".into()) }
+    }
+}
+
+/// Windows 標準のプロパティを開く
+pub fn shell_properties(hwnd: isize, file: &str) -> Result<(), String> {
+    use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW};
+    let verb = wz("properties");
+    let f = wz(file);
+    unsafe {
+        let mut info: SHELLEXECUTEINFOW = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+        info.fMask = SEE_MASK_INVOKEIDLIST;
+        info.hwnd = hwnd as HWND;
+        info.lpVerb = verb.as_ptr();
+        info.lpFile = f.as_ptr();
+        info.nShow = SW_SHOWNORMAL;
+        if ShellExecuteExW(&mut info) == 0 {
+            return Err(format!("プロパティを開けません: {}", std::io::Error::last_os_error()));
+        }
+    }
+    Ok(())
 }
 
 pub fn start_timer(hwnd: isize) {
@@ -429,9 +477,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let vk = wp as u16;
             let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
             let shift = GetKeyState(VK_SHIFT as i32) < 0;
-            if msg == WM_SYSKEYDOWN && vk != VK_F10 {
+            let alt = msg == WM_SYSKEYDOWN && (lp >> 29) & 1 != 0;
+            // Alt との組み合わせは WinFD の割り当てがあるものだけ受け取る（Alt+F4 などは既定の動作）
+            if msg == WM_SYSKEYDOWN
+                && vk != VK_F10
+                && !(alt && matches!(vk, VK_LEFT | VK_RIGHT | VK_RETURN | VK_F1 | VK_F2 | VK_F3 | VK_F5 | VK_F6))
+            {
                 return DefWindowProcW(hwnd, msg, wp, lp);
             }
+            EAT_SYSCHAR.with(|e| e.set(msg == WM_SYSKEYDOWN));
             if ctrl && (vk == VK_OEM_PLUS || vk == VK_ADD) {
                 change_font_size(hwnd, 1);
                 return 0;
@@ -440,10 +494,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 change_font_size(hwnd, -1);
                 return 0;
             }
-            let out = with_state(|st| st.app.on_vk(vk, ctrl, shift)).unwrap_or(Outcome::None);
+            let out = with_state(|st| st.app.on_vk(vk, ctrl, shift, alt)).unwrap_or(Outcome::None);
             after_input(hwnd, out);
             0
         }
+        // 受け取った Alt+キーの WM_SYSCHAR は捨てる（既定処理の警告音を防ぐ）
+        WM_SYSCHAR if EAT_SYSCHAR.with(|e| e.replace(false)) => 0,
         WM_CHAR => {
             let code = wp as u32;
             // サロゲートペアは上位を保持して結合
