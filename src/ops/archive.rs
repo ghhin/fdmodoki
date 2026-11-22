@@ -88,6 +88,28 @@ pub(super) fn lha_name(h: &delharc::LhaHeader) -> String {
     decode_name(&dir)
 }
 
+/// 書庫の大きさから末尾の 0x1A の詰め物を除いた長さ
+fn lha_data_len(f: &File) -> io::Result<u64> {
+    use std::os::windows::fs::FileExt;
+    let mut len = f.metadata()?.len();
+    let mut buf = vec![0u8; 4096];
+    while len > 0 {
+        let n = (len as usize).min(buf.len());
+        let got = f.seek_read(&mut buf[..n], len - n as u64)?;
+        if got != n {
+            break;
+        }
+        let pad = buf[..n].iter().rev().take_while(|&&b| b == 0x1A).count();
+        len -= pad as u64;
+        if pad < n {
+            break;
+        }
+    }
+    // Windows の seek_read は読み取り位置を動かすので先頭へ戻す
+    io::Seek::seek(&mut &*f, io::SeekFrom::Start(0))?;
+    Ok(len)
+}
+
 fn lha_mtime(h: &delharc::LhaHeader) -> Option<SystemTime> {
     use delharc::header::TimestampResult;
     match h.parse_last_modified() {
@@ -756,9 +778,13 @@ impl Worker {
     }
 
     fn unpack_lha(&mut self, archive: &Path, dest: &Path) {
-        let open = || -> Result<delharc::LhaDecodeReader<BufReader<File>>, String> {
+        // 末尾の Ctrl+Z（0x1A）の詰め物（パソコン通信での転送などで付く）は書庫の外として扱う。
+        // 終端の 0 バイトが無くても、詰め物の手前で終わっていればエラーにしない。
+        let open = || -> Result<delharc::LhaDecodeReader<io::Take<BufReader<File>>>, String> {
             let f = File::open(archive).map_err(|e| format!("{}: {}", disp_path(archive), err_text(&e)))?;
-            delharc::LhaDecodeReader::new(BufReader::new(f)).map_err(|e| format!("{}: LHA として読めません: {}", disp_path(archive), e))
+            let len = lha_data_len(&f).map_err(|e| format!("{}: {}", disp_path(archive), err_text(&e)))?;
+            delharc::LhaDecodeReader::new(BufReader::new(f).take(len))
+                .map_err(|e| format!("{}: LHA として読めません: {}", disp_path(archive), e))
         };
         // 集計（見出しだけを読み飛ばす）
         let (mut files, mut bytes) = (0u64, 0u64);
@@ -769,7 +795,7 @@ impl Worker {
                     files += 1;
                     bytes += h.original_size;
                 }
-                match rd.seek_next_file() {
+                match rd.next_file() {
                     Ok(true) => {}
                     _ => break,
                 }
@@ -825,7 +851,7 @@ impl Worker {
                     }
                 }
             }
-            match rd.seek_next_file() {
+            match rd.next_file() {
                 Ok(true) => {}
                 Ok(false) => break,
                 Err(e) => {

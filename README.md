@@ -56,6 +56,7 @@ cargo test --release
 - FAT32 ボリューム（新しい削除方式が使えない場合の経路）：`$env:FDMODOKI_TEST_FAT='U:'`
 - シンボリックリンク：作成権限（開発者モードなど）が必要
 - 別ボリューム移動：`\\localhost\C$` に接続できる必要がある
+- 実物の書庫の解凍：$env:FDMODOKI_SAMPLE_ARCHIVES='書庫を置いたフォルダ'（中の zip / lzh などをすべて解凍し、エラーが無いか確かめる）
 
 ## キー操作（WinFD 互換）
 

@@ -2490,4 +2490,62 @@ mod tests {
             Err(_) => eprintln!("省略: 7z がありません"),
         }
     }
+
+    /// 実物の書庫で解凍を試す（FDMODOKI_SAMPLE_ARCHIVES に書庫のあるフォルダを指定したときだけ）
+    #[test]
+    fn sample_archives_unpack() {
+        let Some(dir) = std::env::var_os("FDMODOKI_SAMPLE_ARCHIVES") else {
+            eprintln!("省略: FDMODOKI_SAMPLE_ARCHIVES が未設定");
+            return;
+        };
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            let p = e.path();
+            if archive_format(&p.file_name().unwrap().to_string_lossy()).is_none() {
+                continue;
+            }
+            let d = TempDir::new("sample");
+            let r = run_job(JobKind::Unpack, vec![p.clone()], Some(d.path("out")), overwrite);
+            eprintln!("{}: 成功 {} / 失敗 {} {:?}", disp_path(&p), r.ok_files, r.failed, r.errors);
+            for f in walk(&d.path("out")) {
+                eprintln!("  {} ({} バイト)", disp_path(&f), std::fs::metadata(&f).map(|m| m.len()).unwrap_or(0));
+            }
+            if let Some(keep) = std::env::var_os("FDMODOKI_SAMPLE_KEEP") {
+                for f in walk(&d.path("out")) {
+                    if f.is_file() {
+                        let _ = std::fs::copy(&f, Path::new(&keep).join(f.file_name().unwrap()));
+                    }
+                }
+            }
+            assert!(r.errors.is_empty() && r.failed == 0 && r.ok_files > 0, "{}", disp_path(&p));
+            assert!(d.leftovers().is_empty());
+        }
+    }
+
+    #[test]
+    fn lha_unpack_tolerates_ctrl_z_padding() {
+        let d = TempDir::new("lzhpad");
+        write(&d.path("a.txt"), &"ABC ".repeat(500));
+        let zp = d.path("base.lzh");
+        let mut a = lha::LhaArchive::new(File::create(&zp).unwrap());
+        let mut f = File::open(d.path("a.txt")).unwrap();
+        assert!(a.add_file(&[b"a.txt".to_vec()], lha::dos_time(None), &mut f, &mut |_| true).is_ok());
+        a.finish().unwrap();
+        let base = std::fs::read(&zp).unwrap();
+        let body = &base[..base.len() - 1]; // 終端の 0 を除いたもの
+        let variants: Vec<(&str, Vec<u8>)> = vec![
+            ("終端+詰め物", [base.clone(), vec![0x1A; 31]].concat()),
+            ("終端なし+詰め物", [body.to_vec(), vec![0x1A; 128]].concat()),
+            ("終端なし", body.to_vec()),
+            ("詰め物 5000", [base.clone(), vec![0x1A; 5000]].concat()),
+        ];
+        for (name, bytes) in variants {
+            let p = d.path(&format!("{}.lzh", name));
+            std::fs::write(&p, bytes).unwrap();
+            let out = d.path(&format!("out-{}", name));
+            let r = run_job(JobKind::Unpack, vec![p], Some(out.clone()), overwrite);
+            assert_eq!((r.ok_files, r.failed), (1, 0), "{}: {:?}", name, r.errors);
+            assert!(r.errors.is_empty(), "{}: {:?}", name, r.errors);
+            assert_eq!(read(&out.join("a.txt")), "ABC ".repeat(500));
+        }
+    }
 }
