@@ -86,6 +86,8 @@ pub struct PicArea {
     pub h: usize,
     /// true: 等倍、false: 領域に合わせて拡大縮小
     pub actual: bool,
+    /// 全体表示で小さい画像を拡大する
+    pub enlarge: bool,
     /// 等倍で領域に収まらないときの表示位置（0.0〜1.0、横・縦）
     pub pan: (f32, f32),
 }

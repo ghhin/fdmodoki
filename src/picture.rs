@@ -63,6 +63,18 @@ impl Picture {
     }
 }
 
+/// 画面に描く大きさ（ピクセル）。`aw` × `ah` は表示領域。
+/// 全体表示では領域に収まるよう縮小し、`enlarge` のときだけ小さい画像を拡大する。
+/// 等倍・拡大しないときも、ドットの縦横比（MAG の 200 ライン）は反映する。
+pub fn fit_size(pic_w: u32, pic_h: u32, aspect: u32, aw: i32, ah: i32, actual: bool, enlarge: bool) -> (i32, i32) {
+    let (iw, ih) = (pic_w as f64, pic_h as f64 * aspect as f64);
+    let mut scale = if actual { 1.0 } else { (aw.max(1) as f64 / iw).min(ah.max(1) as f64 / ih) };
+    if !actual && !enlarge {
+        scale = scale.min(1.0);
+    }
+    (((iw * scale).round() as i32).max(1), ((ih * scale).round() as i32).max(1))
+}
+
 fn decode_common(name: &str, data: &[u8]) -> Result<Picture, String> {
     use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader};
     let mut rd = ImageReader::new(std::io::Cursor::new(data));
@@ -512,6 +524,21 @@ pub mod tests {
         assert_eq!(&d[..3], &[255, 255, 255]);
         let (_, _, d) = Picture::new(1, n as u32, white, 1, "t").scaled(1, 1);
         assert_eq!(&d[..3], &[255, 255, 255]);
+    }
+
+    #[test]
+    fn fit_size_enlarges_only_when_asked() {
+        // 小さい画像：既定は元の大きさ、拡大の設定なら領域いっぱい
+        assert_eq!(fit_size(224, 144, 1, 1000, 600, false, false), (224, 144));
+        assert_eq!(fit_size(224, 144, 1, 1000, 600, false, true), (933, 600));
+        // 大きい画像はどちらでも縮小
+        assert_eq!(fit_size(1920, 1200, 1, 960, 900, false, false), (960, 600));
+        assert_eq!(fit_size(1920, 1200, 1, 960, 900, false, true), (960, 600));
+        // 200 ラインの MAG は拡大しなくても縦 2 倍（縦横比は保つ）
+        assert_eq!(fit_size(640, 200, 2, 1000, 900, false, false), (640, 400));
+        assert_eq!(fit_size(640, 200, 2, 1000, 200, false, false), (320, 200));
+        // 等倍は設定に関係なく元の大きさ
+        assert_eq!(fit_size(224, 144, 1, 100, 100, true, true), (224, 144));
     }
 
     #[test]

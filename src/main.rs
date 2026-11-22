@@ -353,11 +353,7 @@ impl Renderer {
         if aw <= 0 || ah <= 0 {
             return;
         }
-        // 表示上の大きさ（縦横比を反映）
-        let (iw, ih) = (pic.w as f64, pic.h as f64 * pic.aspect as f64);
-        let scale = if pa.actual { 1.0 } else { (aw as f64 / iw).min(ah as f64 / ih) };
-        let dw = ((iw * scale).round() as i32).max(1);
-        let dh = ((ih * scale).round() as i32).max(1);
+        let (dw, dh) = picture::fit_size(pic.w, pic.h, pic.aspect, aw, ah, pa.actual, pa.enlarge);
         let place = |d: i32, a: i32, pan: f32| if d <= a { (a - d) / 2 } else { -(((d - a) as f32 * pan.clamp(0.0, 1.0)).round() as i32) };
         let dl = al + place(dw, aw, pa.pan.0);
         let dt = at + place(dh, ah, pa.pan.1);

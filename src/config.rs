@@ -17,6 +17,8 @@ pub struct Config {
     pub confirm_quit: bool,
     pub win_w: i32,
     pub win_h: i32,
+    /// 画像ビューアの全体表示で、ウィンドウより小さい画像を拡大するか
+    pub image_enlarge: bool,
 }
 
 impl Default for Config {
@@ -34,6 +36,7 @@ impl Default for Config {
             confirm_quit: true,
             win_w: 0,
             win_h: 0,
+            image_enlarge: false,
         }
     }
 }
@@ -74,6 +77,7 @@ impl Config {
                 "confirm_quit" => c.confirm_quit = parse_bool(&v),
                 "win_w" => c.win_w = v.parse().unwrap_or(0),
                 "win_h" => c.win_h = v.parse().unwrap_or(0),
+                "image_enlarge" => c.image_enlarge = parse_bool(&v),
                 _ => {}
             }
         }
@@ -100,7 +104,9 @@ impl Config {
              confirm_quit={}\r\n\
              last_dir={}\r\n\
              win_w={}\r\n\
-             win_h={}\r\n",
+             win_h={}\r\n\
+             ; 画像ビューアの全体表示で、ウィンドウより小さい画像を拡大する (true / false)\r\n\
+             image_enlarge={}\r\n",
             self.font,
             self.font_size,
             self.editor,
@@ -112,7 +118,8 @@ impl Config {
             self.confirm_quit,
             self.last_dir,
             self.win_w,
-            self.win_h
+            self.win_h,
+            self.image_enlarge
         );
         // 一時ファイルに書いてから置き換え（書き込み途中で壊れないように）
         let tmp = p.with_extension("ini.tmp");

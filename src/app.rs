@@ -653,7 +653,7 @@ impl App {
         }
         if let Some(p) = &iv.pic {
             if rows > 2 {
-                g.picture = Some(crate::grid::PicArea { pic: p.clone(), x: 0, y: 1, w: cols, h: rows - 2, actual: iv.actual, pan: iv.pan });
+                g.picture = Some(crate::grid::PicArea { pic: p.clone(), x: 0, y: 1, w: cols, h: rows - 2, actual: iv.actual, enlarge: self.cfg.image_enlarge, pan: iv.pan });
             }
         }
     }
@@ -3231,7 +3231,12 @@ mod tests {
         let mut g = Grid::new(100, 30);
         app.draw(&mut g);
         let pa = g.picture.as_ref().expect("画像を描く領域");
-        assert_eq!((pa.pic.w, pa.pic.h, pa.y, pa.h, pa.actual), (30, 20, 1, 28, false));
+        assert_eq!((pa.pic.w, pa.pic.h, pa.y, pa.h, pa.actual, pa.enlarge), (30, 20, 1, 28, false, false));
+        app.cfg.image_enlarge = true;
+        let mut g = Grid::new(100, 30);
+        app.draw(&mut g);
+        assert!(g.picture.as_ref().unwrap().enlarge);
+        app.cfg.image_enlarge = false;
         assert!(app.title().contains("p1.png"));
         let sc = screen(&mut app);
         assert!(sc.contains("30 × 20") && sc.contains("PNG") && sc.contains("1/3"), "{}", sc);
