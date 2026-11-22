@@ -30,7 +30,7 @@ use std::time::SystemTime;
 use windows_sys::Win32::Storage::FileSystem::{
     CopyFileExW, GetFinalPathNameByHandleW, FileBasicInfo, FileDispositionInfo, FileDispositionInfoEx, FileIdInfo, FileRenameInfo,
     GetFileInformationByHandle, GetFileInformationByHandleEx, MoveFileExW, SetFileAttributesW, SetFileInformationByHandle,
-    BY_HANDLE_FILE_INFORMATION, COPY_FILE_COPY_SYMLINK, COPY_FILE_FAIL_IF_EXISTS, FILE_ID_INFO, FILE_RENAME_INFO,
+    BY_HANDLE_FILE_INFORMATION, COPY_FILE_FAIL_IF_EXISTS, FILE_ID_INFO, FILE_RENAME_INFO,
 };
 
 use crate::fsutil::{disp_path, long_path_w, ATTR_DIRECTORY, ATTR_READONLY};
@@ -891,7 +891,21 @@ impl Worker {
     /// コピー先と同じディレクトリの一時ファイルへコピーする
     fn copy_to_temp(&self, src: &Path, target: &Path, is_link: bool, base: u64) -> Result<PathBuf, CopyErr> {
         let dir = target.parent().unwrap_or(Path::new("."));
-        let flags = COPY_FILE_FAIL_IF_EXISTS | if is_link { COPY_FILE_COPY_SYMLINK } else { 0 };
+        if is_link {
+            // リンク自体の複製。CopyFileExW(COPY_FILE_COPY_SYMLINK) は開発者モードでも管理者権限を
+            // 要求する（os error 1314）ため、リンク先を読み取り、非特権作成を許可するフラグ付きで作り直す。
+            let link_target = std::fs::read_link(src).map_err(CopyErr::Io)?;
+            for _ in 0..16 {
+                let tmp = temp_path(dir);
+                match std::os::windows::fs::symlink_file(&link_target, &tmp) {
+                    Ok(()) => return Ok(tmp),
+                    Err(e) if is_exists_err(&e) => continue,
+                    Err(e) => return Err(CopyErr::Io(e)),
+                }
+            }
+            return Err(CopyErr::Io(io::Error::from_raw_os_error(ERROR_FILE_EXISTS)));
+        }
+        let flags = COPY_FILE_FAIL_IF_EXISTS;
         let ws = long_path_w(src);
         for _ in 0..16 {
             let tmp = temp_path(dir);
@@ -1778,6 +1792,30 @@ mod tests {
         let p = run_job(JobKind::Copy, vec![d.path("link.txt")], Some(d.path("dst")), overwrite);
         assert_eq!((p.ok_files, p.failed), (1, 0), "{:?}", p.errors);
         assert!(std::fs::symlink_metadata(d.path("dst").join("link.txt")).unwrap().file_type().is_symlink());
+        assert_eq!(read(&d.path("dst").join("link.txt")), "REAL"); // 同じリンク先を指す
+        // 相対リンクは相対のまま複製される
+        std::os::windows::fs::symlink_file("real.txt", d.path("rel.txt")).unwrap();
+        std::fs::create_dir(d.path("dst2")).unwrap();
+        write(&d.path("dst2").join("real.txt"), "OTHER");
+        let p = run_job(JobKind::Copy, vec![d.path("rel.txt")], Some(d.path("dst2")), overwrite);
+        assert_eq!((p.ok_files, p.failed), (1, 0), "{:?}", p.errors);
+        assert_eq!(std::fs::read_link(d.path("dst2").join("rel.txt")).unwrap(), PathBuf::from("real.txt"));
+        // リンクの移動（同じボリューム）もリンク自体を移す
+        let p = run_job(JobKind::Move, vec![d.path("dst2").join("rel.txt")], Some(d.path("dst")), overwrite);
+        assert_eq!((p.ok_files, p.failed), (1, 0), "{:?}", p.errors);
+        assert!(std::fs::symlink_metadata(d.path("dst").join("rel.txt")).unwrap().file_type().is_symlink());
+        assert_eq!(read(&d.path("dst2").join("real.txt")), "OTHER");
+        // 別ボリューム（NTFS の試験用ボリューム）への移動：リンクを作り直して元のリンクを削除。リンク先は消えない
+        if let Some(vol) = test_volume("FDMODOKI_TEST_SMALL") {
+            let far = TempDir::new_in(&vol, "symmv");
+            let p = run_job(JobKind::Move, vec![d.path("link.txt")], Some(far.0.clone()), overwrite);
+            assert_eq!((p.ok_files, p.failed), (1, 0), "{:?}", p.errors);
+            assert!(std::fs::symlink_metadata(far.path("link.txt")).unwrap().file_type().is_symlink());
+            assert!(std::fs::symlink_metadata(d.path("link.txt")).is_err());
+            assert_eq!(read(&real), "REAL");
+            assert_eq!(read(&far.path("link.txt")), "REAL");
+            assert!(far.leftovers().is_empty(), "{:?}", far.leftovers());
+        }
         // (2) 上書き先がリンクでも、リンク先のファイルには書き込まない
         write(&d.path("victim.txt"), "VICTIM");
         std::os::windows::fs::symlink_file(d.path("victim.txt"), d.path("dst").join("a.txt")).unwrap();
