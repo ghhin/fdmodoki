@@ -36,10 +36,13 @@ use windows_sys::Win32::Storage::FileSystem::{
 use crate::fsutil::{disp_path, long_path_w, ATTR_DIRECTORY, ATTR_READONLY};
 
 const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+const FILE_LIST_DIRECTORY: u32 = 0x1;
 const FILE_READ_ATTRIBUTES: u32 = 0x80;
 const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
 const DELETE: u32 = 0x1_0000;
 const FILE_SHARE_READ: u32 = 0x1;
+const FILE_SHARE_WRITE: u32 = 0x2;
+const ATTR_REPARSE_POINT: u32 = 0x400;
 const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
@@ -267,6 +270,34 @@ fn open_held(p: &Path) -> io::Result<File> {
         .share_mode(FILE_SHARE_READ)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(p)
+}
+
+/// 書き込み先のディレクトリを開いて保持する。
+/// 削除の共有を許さないので、保持している間はこのディレクトリも上位のディレクトリも
+/// 名前変更・削除できない（確認済みのフォルダをリンクへ差し替えて外へ書かせることを防ぐ）。
+/// `follow` が false ならリンクを辿らず、リンク／ジャンクションや非ディレクトリは拒否する。
+fn hold_dir(p: &Path, follow: bool) -> io::Result<File> {
+    let flags = FILE_FLAG_BACKUP_SEMANTICS | if follow { 0 } else { FILE_FLAG_OPEN_REPARSE_POINT };
+    // 属性の読み取りだけのハンドルは共有の判定に参加しない（他者の名前変更を止められない）ので、
+    // 一覧の読み取り権限（FILE_LIST_DIRECTORY）も付けて開く
+    let f = OpenOptions::new()
+        .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(flags)
+        .open(p)?;
+    let a = f.metadata()?.file_attributes();
+    if a & ATTR_DIRECTORY == 0 || (!follow && a & ATTR_REPARSE_POINT != 0) {
+        return Err(io::Error::other("ディレクトリではないか、リンク／ジャンクションです"));
+    }
+    Ok(f)
+}
+
+/// ジョブの書き込み先（ユーザーが指定したディレクトリ）を保持し、実体の完全パスを返す。
+/// 指定先がリンク／ジャンクションでもよい（辿った先を保持する）。以降は返したパスへ書く。
+fn hold_dest(p: &Path) -> Result<(File, PathBuf), String> {
+    let f = hold_dir(p, true).map_err(|e| format!("{}: 書き込み先を確保できません: {}", disp_path(p), err_text(&e)))?;
+    let real = final_path(&f).map_err(|e| format!("{}: 書き込み先を確認できません: {}", disp_path(p), err_text(&e)))?;
+    Ok((f, real))
 }
 
 fn raw(f: &File) -> windows_sys::Win32::Foundation::HANDLE {
@@ -607,6 +638,18 @@ impl Worker {
             p.total_bytes = bytes;
             p.phase = format!("{}中", self.kind.label());
         }
+        // コピー・移動先は最後まで保持し、確保した実体のパスへ書く
+        let mut _dest_held = None;
+        let dest = match dest {
+            Some(d) if self.kind != JobKind::Delete => match hold_dest(&d) {
+                Ok((h, real)) => {
+                    _dest_held = Some(h);
+                    Some(real)
+                }
+                Err(m) => return self.note_error(m),
+            },
+            d => d,
+        };
         for s in &sources {
             if self.cancelled() {
                 break;
@@ -696,8 +739,15 @@ impl Worker {
         Some((names, complete))
     }
 
-    /// コピー先ディレクトリを用意する（実ディレクトリでなければ書き込まない）
-    fn prepare_dir(&self, dst: &Path) -> Result<(), String> {
+    /// コピー先ディレクトリを用意し、保持したハンドルを返す（実ディレクトリでなければ書き込まない）。
+    /// ハンドルを持っている間はこのディレクトリをリンクへ差し替えられない。中へ書き終わるまで手放さないこと。
+    fn prepare_dir(&self, dst: &Path) -> Result<File, String> {
+        self.prepare_dir_path(dst)?;
+        // 確認から保持までの間に差し替えられていないか、保持したハンドルで確かめる
+        hold_dir(dst, false).map_err(|e| format!("{}: ディレクトリを確保できません: {}", disp_path(dst), err_text(&e)))
+    }
+
+    fn prepare_dir_path(&self, dst: &Path) -> Result<(), String> {
         let check = |m: &Metadata| match kind_of(m) {
             Kind::Dir => Ok(()),
             Kind::DirLink => Err(format!("{}: リンク／ジャンクションのため中へは書き込みません", disp_path(dst))),
@@ -1080,10 +1130,13 @@ impl Worker {
                 self.transfer_file(src, dst, k, size, false)
             }
             Kind::Dir => {
-                if let Err(m) = self.prepare_dir(dst) {
-                    self.item_fail(m);
-                    return Flow::Continue;
-                }
+                let _held = match self.prepare_dir(dst) {
+                    Ok(h) => h,
+                    Err(m) => {
+                        self.item_fail(m);
+                        return Flow::Continue;
+                    }
+                };
                 let Some((names, _)) = self.list_dir(src) else { return Flow::Continue };
                 for name in names {
                     if let Flow::Abort = self.copy_item(&src.join(&name), &dst.join(&name)) {
@@ -1165,10 +1218,13 @@ impl Worker {
     }
 
     fn move_dir_merge(&mut self, src: &Path, dst: &Path) -> Flow {
-        if let Err(m) = self.prepare_dir(dst) {
-            self.item_fail(m);
-            return Flow::Continue;
-        }
+        let _held = match self.prepare_dir(dst) {
+            Ok(h) => h,
+            Err(m) => {
+                self.item_fail(m);
+                return Flow::Continue;
+            }
+        };
         let (f0, s0) = {
             let p = self.p();
             (p.failed, p.skipped)
@@ -2116,5 +2172,87 @@ mod tests {
         assert!(!p.errors.is_empty());
         assert!(std::fs::read_dir(&out).unwrap().next().is_none());
         assert!(d.leftovers().is_empty(), "{:?}", d.leftovers());
+    }
+
+    // ------------------------------------------------------------ 書き込み先フォルダの差し替え
+
+    /// 問い合わせの待ち時間に、書き込み先フォルダ（とその上位）を差し替えようとする。
+    /// 名前変更できてしまったら、元の名前で外部へのリンクを作る（指摘された攻撃の再現）。
+    fn try_swap(dirs: &[PathBuf], outside: &Path) -> Vec<String> {
+        let mut swapped = Vec::new();
+        for (i, p) in dirs.iter().enumerate() {
+            let moved = p.with_file_name(format!("moved{}", i));
+            if std::fs::rename(p, &moved).is_ok() {
+                swapped.push(disp_path(p));
+                let _ = std::os::windows::fs::symlink_dir(outside, p);
+            }
+        }
+        swapped
+    }
+
+    #[test]
+    fn unpack_dest_dirs_cannot_be_swapped_while_asking() {
+        let d = TempDir::new("swapz");
+        let outside = d.path("outside");
+        std::fs::create_dir(&outside).unwrap();
+        let out = d.path("a").join("out");
+        std::fs::create_dir_all(out.join("sub")).unwrap();
+        write(&out.join("sub").join("a.txt"), "OLD");
+        make_zip(&d.path("z.zip"), &[(b"sub/a.txt", b"NEW"), (b"sub/b.txt", b"B")]);
+        let dirs = [out.join("sub"), out.clone(), d.path("a")];
+        let swapped = Mutex::new(Vec::new());
+        let p = run_job(JobKind::Unpack, vec![d.path("z.zip")], Some(out.clone()), |q| {
+            swapped.lock().unwrap().extend(try_swap(&dirs, &outside));
+            overwrite(q)
+        });
+        assert!(swapped.lock().unwrap().is_empty(), "差し替えできた: {:?}", swapped.lock().unwrap());
+        assert_eq!((p.ok_files, p.failed), (2, 0), "{:?}", p.errors);
+        assert_eq!(read(&out.join("sub").join("b.txt")), "B");
+        assert!(std::fs::read_dir(&outside).unwrap().next().is_none());
+        // 解凍が終われば手放している
+        std::fs::rename(out.join("sub"), out.join("sub2")).unwrap();
+        assert!(d.leftovers().is_empty(), "{:?}", d.leftovers());
+    }
+
+    #[test]
+    fn copy_dest_dirs_cannot_be_swapped_while_asking() {
+        let d = TempDir::new("swapc");
+        let outside = d.path("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::create_dir_all(d.path("tree")).unwrap();
+        write(&d.path("tree").join("a.txt"), "NEW");
+        write(&d.path("tree").join("b.txt"), "B");
+        let dst = d.path("dst");
+        std::fs::create_dir_all(dst.join("tree")).unwrap();
+        write(&dst.join("tree").join("a.txt"), "OLD");
+        let dirs = [dst.join("tree"), dst.clone()];
+        let swapped = Mutex::new(Vec::new());
+        let p = run_job(JobKind::Copy, vec![d.path("tree")], Some(dst.clone()), |q| {
+            swapped.lock().unwrap().extend(try_swap(&dirs, &outside));
+            overwrite(q)
+        });
+        assert!(swapped.lock().unwrap().is_empty(), "差し替えできた: {:?}", swapped.lock().unwrap());
+        assert_eq!((p.ok_files, p.failed), (2, 0), "{:?}", p.errors);
+        assert_eq!(read(&dst.join("tree").join("b.txt")), "B");
+        assert!(std::fs::read_dir(&outside).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn pack_counts_success_only_after_saved() {
+        let d = TempDir::new("pkl");
+        write(&d.path("a.txt"), "A");
+        let zp = d.path("a.zip");
+        write(&zp, "OLDZIP");
+        // 既存の書庫を他のプロセスが使用中 → 置き換えに失敗する
+        let lock = lock_exclusive(&zp);
+        let p = run_job(JobKind::Pack, vec![d.path("a.txt")], Some(zp.clone()), overwrite);
+        drop(lock);
+        assert_eq!((p.ok_files, p.ok_bytes, p.failed), (0, 0, 1), "{:?}", p.errors);
+        assert!(!p.errors.is_empty());
+        assert_eq!(read(&zp), "OLDZIP");
+        assert!(d.leftovers().is_empty(), "{:?}", d.leftovers());
+        // 保存できれば成功として数える
+        let p = run_job(JobKind::Pack, vec![d.path("a.txt")], Some(zp.clone()), overwrite);
+        assert_eq!((p.ok_files, p.ok_bytes, p.failed), (1, 1, 0), "{:?}", p.errors);
     }
 }

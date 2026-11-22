@@ -10,7 +10,7 @@
 //! 書庫の中の危険な名前（絶対パス・「..」・ドライブ指定・予約名など）は展開せずに報告する。
 
 use super::*;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
@@ -152,6 +152,12 @@ fn tar_exe() -> PathBuf {
     root.join("System32").join("tar.exe")
 }
 
+/// 圧縮しないもの（作成中の書庫）
+struct Exclude {
+    paths: Vec<PathBuf>,
+    ids: Vec<FileId>,
+}
+
 enum PumpErr {
     Cancelled,
     Read(io::Error),
@@ -227,15 +233,26 @@ impl Worker {
             Decision::Fail(m) => return self.note_error(m),
             Decision::Abort => return self.cancel.store(true, Ordering::Relaxed),
         };
-        let Some(dir) = target.parent().map(Path::to_path_buf) else {
+        let (Some(dir), Some(fname)) = (target.parent(), target.file_name()) else {
             return self.note_error(format!("{}: 作成先が不正です", disp_path(&target)));
         };
+        // 作成先のフォルダは確定まで保持し、実体のパスへ書く（途中でリンクへ差し替えられない）
+        let (_dir_held, dir) = match hold_dest(dir) {
+            Ok(x) => x,
+            Err(m) => return self.note_error(m),
+        };
+        target = dir.join(fname);
         let (tmp, file) = match create_temp(&dir) {
             Ok(x) => x,
             Err(e) => return self.note_error(format!("{}: 書庫を作成できません: {}", disp_path(&target), err_text(&e))),
         };
-        // 作成中の一時ファイルと書庫自身は入れない（親フォルダごと圧縮する場合）
-        let exclude = [tmp.clone(), target.clone()];
+        // 作成中の一時ファイルと書庫自身は入れない（親フォルダごと圧縮する場合）。名前とファイル ID の両方で判定
+        let exclude = Exclude {
+            paths: vec![tmp.clone(), target.clone()],
+            ids: [file_id(&tmp).ok(), file_id(&target).ok()].into_iter().flatten().collect(),
+        };
+        // 書庫へ入れた数。書庫の保存が確定してから成功として数える
+        let mut packed = (0u64, 0u64);
         let mut zw = ZipWriter::new(BufWriter::with_capacity(CHUNK, file)).set_auto_large_file();
         let mut stop = None;
         for s in sources {
@@ -250,7 +267,7 @@ impl Worker {
                     continue;
                 }
             };
-            if let Err(e) = self.pack_item(&mut zw, s, &name, &exclude, &target) {
+            if let Err(e) = self.pack_item(&mut zw, s, &name, &exclude, &target, &mut packed) {
                 stop = Some(e);
                 break;
             }
@@ -276,14 +293,22 @@ impl Worker {
             // 書きかけの書庫は捨てる（既存の書庫はそのまま）
             self.discard_temp(&tmp);
             match m {
-                Some(m) => self.note_error(m),
+                Some(m) => {
+                    self.note_error(m);
+                    self.pack_lost(packed.0);
+                }
                 None => self.cancel.store(true, Ordering::Relaxed),
             }
             return;
         }
         loop {
             match self.commit(&tmp, &target, replace.as_ref()) {
-                Commit::Done => return,
+                Commit::Done => {
+                    let mut p = self.p();
+                    p.ok_files += packed.0;
+                    p.ok_bytes += packed.1;
+                    return;
+                }
                 Commit::Conflict => match self.decide(first, &target, None, Some(&info)) {
                     Decision::Write { target: t, replace: r } => {
                         target = t;
@@ -295,7 +320,8 @@ impl Worker {
                     }
                     Decision::Fail(m) => {
                         self.discard_temp(&tmp);
-                        return self.note_error(m);
+                        self.note_error(m);
+                        return self.pack_lost(packed.0);
                     }
                     Decision::Abort => {
                         self.discard_temp(&tmp);
@@ -304,9 +330,19 @@ impl Worker {
                 },
                 Commit::Failed(e) => {
                     self.discard_temp(&tmp);
-                    return self.note_error(format!("{}: {}", disp_path(&target), err_text(&e)));
+                    self.note_error(format!("{}: 書庫を保存できません: {}", disp_path(&target), err_text(&e)));
+                    return self.pack_lost(packed.0);
                 }
             }
+        }
+    }
+
+    /// 書庫を保存できなかったとき、書庫へ入れたつもりのファイルを失敗として数える
+    fn pack_lost(&self, files: u64) {
+        if files > 0 {
+            let mut p = self.p();
+            p.failed += files;
+            p.errors.push(format!("書庫を保存できなかったため、{} 個のファイルは圧縮されていません", files));
         }
     }
 
@@ -315,13 +351,14 @@ impl Worker {
         zw: &mut ZipWriter<W>,
         path: &Path,
         zname: &str,
-        exclude: &[PathBuf],
+        exclude: &Exclude,
         archive: &Path,
+        packed: &mut (u64, u64),
     ) -> Result<(), Stop> {
         if self.cancelled() {
             return Err(Stop::Cancelled);
         }
-        if exclude.iter().any(|x| path_eq(x, path)) {
+        if exclude.paths.iter().any(|x| path_eq(x, path)) {
             return Ok(());
         }
         let fatal = |e: io::Error| Stop::Fatal(format!("{}: 書庫へ書き込めません: {}", disp_path(archive), err_text(&e)));
@@ -347,13 +384,18 @@ impl Worker {
                 for n in names {
                     let child = path.join(&n);
                     match n.to_str() {
-                        Some(s) => self.pack_item(zw, &child, &format!("{}/{}", zname, s), exclude, archive)?,
+                        Some(s) => self.pack_item(zw, &child, &format!("{}/{}", zname, s), exclude, archive, packed)?,
                         None => self.item_fail(format!("{}: 名前を UTF-8 に変換できないため圧縮できません", disp_path(&child))),
                     }
                 }
                 Ok(())
             }
             Kind::File => {
+                if let Ok(id) = file_id(path) {
+                    if exclude.ids.iter().any(|x| id_eq(x, &id)) {
+                        return Ok(());
+                    }
+                }
                 let size = md.len();
                 let base = self.begin_item(path, size);
                 let mut f = match File::open(path) {
@@ -370,7 +412,10 @@ impl Worker {
                 self.end_item(base, size);
                 match r {
                     Ok(n) => {
-                        self.item_ok(1, n);
+                        // 成功として数えるのは書庫の保存が確定してから（pack）
+                        self.p().proc_files += 1;
+                        packed.0 += 1;
+                        packed.1 += n;
                         Ok(())
                     }
                     Err(PumpErr::Cancelled) => Err(Stop::Cancelled),
@@ -389,25 +434,38 @@ impl Worker {
     // ================================================================ 解凍
 
     pub(super) fn unpack(&mut self, archive: &Path, dest: &Path) {
-        if let Err(m) = self.prepare_dir(dest) {
-            return self.note_error(m);
+        match probe(dest) {
+            Ok(None) => {
+                if let Err(e) = std::fs::create_dir(dest) {
+                    return self.note_error(format!("{}: ディレクトリを作成できません: {}", disp_path(dest), err_text(&e)));
+                }
+            }
+            Ok(Some(_)) => {}
+            Err(e) => return self.note_error(format!("{}: 確認できません: {}", disp_path(dest), err_text(&e))),
         }
+        // 解凍先は最後まで保持し、実体のパスへ書く
+        let (_dest_held, dest) = match hold_dest(dest) {
+            Ok(x) => x,
+            Err(m) => return self.note_error(m),
+        };
         let name = archive.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         match archive_format(&name) {
-            Some(ArchiveFormat::Zip) => self.unpack_zip(archive, dest),
-            Some(ArchiveFormat::Tar) => self.unpack_tar(archive, dest),
+            Some(ArchiveFormat::Zip) => self.unpack_zip(archive, &dest),
+            Some(ArchiveFormat::Tar) => self.unpack_tar(archive, &dest),
             None => self.note_error(format!("{}: 対応していない形式です", disp_path(archive))),
         }
     }
 
-    /// `dest` の下に `parts` のディレクトリを用意する（リンクの中へは書かない）
-    fn ensure_dirs(&self, dest: &Path, parts: &[String], made: &mut HashSet<PathBuf>) -> Result<(), String> {
+    /// `dest` の下に `parts` のディレクトリを用意する（リンクの中へは書かない）。
+    /// 用意したディレクトリは `held` で解凍が終わるまで保持する（確認済みのフォルダを
+    /// 問い合わせの待ち時間などにリンクへ差し替えられ、解凍先の外へ書かされることを防ぐ）。
+    fn ensure_dirs(&self, dest: &Path, parts: &[String], held: &mut HashMap<PathBuf, File>) -> Result<(), String> {
         let mut p = dest.to_path_buf();
         for c in parts {
             p.push(c);
-            if !made.contains(&p) {
-                self.prepare_dir(&p)?;
-                made.insert(p.clone());
+            if !held.contains_key(&p) {
+                let h = self.prepare_dir(&p)?;
+                held.insert(p.clone(), h);
             }
         }
         Ok(())
@@ -437,7 +495,7 @@ impl Worker {
             p.total_bytes = bytes;
             p.phase = "解凍中".into();
         }
-        let mut made = HashSet::new();
+        let mut held = HashMap::new();
         for i in 0..za.len() {
             if self.cancelled() {
                 break;
@@ -460,7 +518,7 @@ impl Worker {
                 }
             };
             if is_dir {
-                if let Err(m) = self.ensure_dirs(dest, &parts, &mut made) {
+                if let Err(m) = self.ensure_dirs(dest, &parts, &mut held) {
                     self.note_error(m);
                 }
                 continue;
@@ -474,7 +532,7 @@ impl Worker {
                 self.item_fail(format!("{}: パスワード付きの項目には対応していません", disp_path(&dst)));
                 continue;
             }
-            if let Err(m) = self.ensure_dirs(dest, &parts[..parts.len() - 1], &mut made) {
+            if let Err(m) = self.ensure_dirs(dest, &parts[..parts.len() - 1], &mut held) {
                 self.item_fail(m);
                 continue;
             }
@@ -601,6 +659,17 @@ impl Worker {
         };
         // 書庫は標準入力（ファイルのハンドルなのでシーク可）、展開先はカレントディレクトリで渡す。
         // コマンドライン引数にパスを書かないので、ANSI に無い文字を含むパスでも化けない。
+        // 作業フォルダも保持する（展開・配置の間に差し替えられないように）。削除の前に手放す
+        let work_held = match self.prepare_dir(&work) {
+            Ok(h) => h,
+            Err(m) => {
+                self.note_error(m);
+                if let Err(e) = remove_tree_own(&work) {
+                    self.note_error(format!("{}: 作業フォルダを削除できません: {}", disp_path(&work), err_text(&e)));
+                }
+                return;
+            }
+        };
         let ok = self.run_tar(&exe, input, &work, archive);
         if ok && !self.cancelled() {
             let (mut files, mut bytes) = (0u64, 0u64);
@@ -633,6 +702,7 @@ impl Worker {
                 }
             }
         }
+        drop(work_held);
         if let Err(e) = remove_tree_own(&work) {
             self.note_error(format!("{}: 作業フォルダを削除できません: {}", disp_path(&work), err_text(&e)));
         }
@@ -643,7 +713,7 @@ impl Worker {
         let mut child = match Command::new(exe)
             .arg("-xf")
             .arg("-")
-            .current_dir(work)
+            .current_dir(PathBuf::from(disp_path(work)))
             .stdin(Stdio::from(input))
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
