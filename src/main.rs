@@ -586,7 +586,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         WM_ACTIVATE => {
-            // 他アプリで変更されたかもしれないので、戻ってきたら再読込はしない（明示 F5）
+            // 一覧は戻ってきても読み直さない（明示 Shift+R）。設定ファイルだけは、
+            // Alt+F5 のエディタで書き換えられていれば読み直して反映する
+            if (wp & 0xFFFF) as u32 != WA_INACTIVE {
+                with_state(|st| {
+                    if st.app.reload_config_if_changed() {
+                        let face = st.app.cfg.font.clone();
+                        let size = st.app.cfg.font_size;
+                        st.r.set_font(&face, size);
+                        let (c, r) = grid_size(hwnd, &st.r);
+                        st.grid.resize(c, r);
+                    }
+                });
+                invalidate(hwnd);
+            }
             DefWindowProcW(hwnd, msg, wp, lp)
         }
         WM_DPICHANGED => {

@@ -1,7 +1,7 @@
 //! 設定ファイル (%APPDATA%\fdmodoki\fdmodoki.ini)
 //! `key=value` 形式の単純なテキスト。UTF-8 で読み書きする。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone)]
 pub struct Config {
@@ -46,14 +46,24 @@ pub fn config_path() -> PathBuf {
     base.join("fdmodoki").join("fdmodoki.ini")
 }
 
+/// 設定ファイルの更新日時と大きさ（外で書き換えられたかの判定用）。無ければ None
+pub fn stamp(path: &Path) -> Option<(std::time::SystemTime, u64)> {
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.modified().ok()?, m.len()))
+}
+
 fn parse_bool(v: &str) -> bool {
     matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
 }
 
 impl Config {
     pub fn load() -> Config {
+        Config::load_from(&config_path())
+    }
+
+    pub fn load_from(path: &Path) -> Config {
         let mut c = Config::default();
-        let text = match std::fs::read(config_path()) {
+        let text = match std::fs::read(path) {
             Ok(b) => String::from_utf8_lossy(&b).into_owned(),
             Err(_) => return c,
         };
@@ -84,8 +94,7 @@ impl Config {
         c
     }
 
-    pub fn save(&self) {
-        let p = config_path();
+    pub fn save_to(&self, p: &Path) {
         if let Some(d) = p.parent() {
             let _ = std::fs::create_dir_all(d);
         }
@@ -124,7 +133,7 @@ impl Config {
         // 一時ファイルに書いてから置き換え（書き込み途中で壊れないように）
         let tmp = p.with_extension("ini.tmp");
         if std::fs::write(&tmp, s.as_bytes()).is_ok() {
-            let _ = std::fs::rename(&tmp, &p);
+            let _ = std::fs::rename(&tmp, p);
         }
     }
 }

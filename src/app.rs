@@ -150,6 +150,9 @@ pub struct App {
     arc: Option<ArcView>,
     /// 画像ビューア
     image: Option<ImageView>,
+    /// 設定ファイルの場所と、最後に読み書きしたときの更新日時・大きさ
+    cfg_path: PathBuf,
+    cfg_stamp: Option<(std::time::SystemTime, u64)>,
     // レイアウト（マウス用に保持）
     list_y: usize,
     list_h: usize,
@@ -201,6 +204,8 @@ impl App {
             rename_queue: Vec::new(),
             arc: None,
             image: None,
+            cfg_stamp: crate::config::stamp(&crate::config::config_path()),
+            cfg_path: crate::config::config_path(),
             list_y: LIST_Y,
             list_h: 1,
             col_w: 1,
@@ -242,14 +247,41 @@ impl App {
         self.job.is_some()
     }
 
+    /// 設定ファイルが外で（Alt+F5 で開いたエディタなどで）書き換えられていれば読み直して反映する。
+    /// 戻り値はフォントが変わったか（描画側でフォントを作り直す）。
+    pub fn reload_config_if_changed(&mut self) -> bool {
+        let now = crate::config::stamp(&self.cfg_path);
+        if now.is_none() || now == self.cfg_stamp {
+            return false;
+        }
+        self.cfg_stamp = now;
+        let mut new = Config::load_from(&self.cfg_path);
+        // ウィンドウの大きさは今の状態を優先（終了時に設定してから保存するため）
+        new.win_w = self.cfg.win_w;
+        new.win_h = self.cfg.win_h;
+        let font_changed = new.font != self.cfg.font || new.font_size != self.cfg.font_size;
+        self.sort = SortKey::from_str(&new.sort);
+        self.reverse = new.sort_reverse;
+        self.show_hidden = new.show_hidden;
+        self.show_system = new.show_system;
+        self.columns = new.columns.clamp(1, 9);
+        self.cfg = new;
+        self.reload();
+        self.set_info("設定ファイルの変更を反映しました".into());
+        font_changed
+    }
+
     pub fn save_config(&mut self) {
+        // 外での書き換えを先に取り込む（取り込まずに書くと、その変更を消してしまう）
+        self.reload_config_if_changed();
         self.cfg.columns = self.columns;
         self.cfg.sort = self.sort.as_str().into();
         self.cfg.sort_reverse = self.reverse;
         self.cfg.show_hidden = self.show_hidden;
         self.cfg.show_system = self.show_system;
         self.cfg.last_dir = disp_path(&self.cwd);
-        self.cfg.save();
+        self.cfg.save_to(&self.cfg_path);
+        self.cfg_stamp = crate::config::stamp(&self.cfg_path);
     }
 
     // ------------------------------------------------------------ directory
@@ -2774,6 +2806,9 @@ mod tests {
         cfg.last_dir = disp_path(&d);
         cfg.confirm_quit = true;
         let mut app = App::new(cfg);
+        // 試験では本物の設定ファイルに触らない
+        app.cfg_path = d.join("fdmodoki.ini");
+        app.cfg_stamp = None;
         let mut g = Grid::new(100, 30);
         app.draw(&mut g);
         (Tmp(d), app)
@@ -3212,6 +3247,49 @@ mod tests {
         let mut buf = std::io::Cursor::new(Vec::new());
         image::DynamicImage::ImageRgba8(img).write_to(&mut buf, image::ImageFormat::Png).unwrap();
         buf.into_inner()
+    }
+
+    /// Alt+F5 のエディタで書き換えた設定が、終了時の保存で消えない
+    #[test]
+    fn external_config_edit_survives_save() {
+        let (_t, mut app) = setup("cfg");
+        app.save_config();
+        let p = app.cfg_path.clone();
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(text.contains("image_enlarge=false"));
+        assert!(text.contains("columns=2") || text.contains(&format!("columns={}", app.columns)));
+        // 外で書き換える（更新日時が同じでも大きさで分かるよう行を足す）
+        let mut edited = String::new();
+        for line in text.lines() {
+            let l = if line.starts_with("image_enlarge=") {
+                "image_enlarge=true".to_string()
+            } else if line.starts_with("columns=") {
+                "columns=5".to_string()
+            } else if line.starts_with("show_hidden=") {
+                "show_hidden=false".to_string()
+            } else {
+                line.to_string()
+            };
+            edited.push_str(&l);
+            edited.push_str("\r\n");
+        }
+        edited.push_str("; 手で足した行\r\n");
+        std::fs::write(&p, &edited).unwrap();
+        // 終了時と同じ：ウィンドウの大きさを入れてから保存
+        app.cfg.win_w = 1234;
+        app.cfg.win_h = 567;
+        app.save_config();
+        assert!(app.cfg.image_enlarge);
+        assert_eq!(app.columns, 5);
+        assert!(!app.show_hidden);
+        let after = std::fs::read_to_string(&p).unwrap();
+        assert!(after.contains("image_enlarge=true"), "{}", after);
+        assert!(after.contains("columns=5"), "{}", after);
+        assert!(after.contains("show_hidden=false"), "{}", after);
+        assert!(after.contains("win_w=1234"), "{}", after);
+        // 変更が無ければ読み直さない
+        assert!(!app.reload_config_if_changed());
+        assert_eq!(app.columns, 5);
     }
 
     #[test]

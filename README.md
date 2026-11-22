@@ -148,7 +148,7 @@ cargo test --release
 
 ## 設定
 
-`%APPDATA%\fdmodoki\fdmodoki.ini`（終了時に保存。Alt+F5 で開けます）
+`%APPDATA%\fdmodoki\fdmodoki.ini`（終了時に保存。Alt+F5 で開けます。エディタで書き換えて保存すると、fdmodoki のウィンドウに戻ったとき・終了時に読み直して反映し、書き換えた内容は消えません）
 
 ```ini
 font=BIZ UDゴシック
