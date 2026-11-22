@@ -12,7 +12,7 @@ use crate::config::Config;
 use crate::fsutil::{self, disp_path, Entry, SortKey};
 use crate::grid::{attr, fit_name, str_width, truncate, truncate_left, Grid};
 use crate::lineedit::{EditResult, LineEdit};
-use crate::ops::{Answer, Job, JobKind, Question, Resolution};
+use crate::ops::{archive_format, Answer, ArchiveFormat, Job, JobKind, Question, Resolution};
 use crate::viewer::Viewer;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -28,6 +28,10 @@ enum Hist {
 enum InputPurpose {
     CopyDest,
     MoveDest,
+    /// 作成する書庫の名前
+    PackName,
+    /// 解凍先（書庫）
+    UnpackDest(PathBuf),
     Rename(OsString),
     Mkdir,
     ChangeDir,
@@ -339,14 +343,23 @@ impl App {
             let skipped_items = p.skipped_items.clone();
             let cancelled = p.cancelled;
             let failed = p.failed;
+            // 圧縮・解凍は作成先も示す
+            let made = match (job.kind, &job.dest) {
+                (JobKind::Pack, Some(d)) if !cancelled && p.errors.is_empty() && p.skipped == 0 => {
+                    format!(" → {}", d.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default())
+                }
+                (JobKind::Unpack, Some(d)) if !cancelled => format!(" → {}", disp_path(d)),
+                _ => String::new(),
+            };
             let msg = format!(
-                "{}{}: 成功 {} 個 ({} バイト){}{}",
+                "{}{}: 成功 {} 個 ({} バイト){}{}{}",
                 label,
                 if cancelled { "を中断しました" } else { "完了" },
                 p.ok_files,
                 fsutil::commas(p.ok_bytes),
                 if p.failed > 0 { format!(" / 失敗 {} 個", p.failed) } else { String::new() },
                 if p.skipped > 0 { format!(" / スキップ {} 個", p.skipped) } else { String::new() },
+                made,
             );
             drop(p);
             // 対話中のモーダル（上書き確認・中断確認）は閉じる
@@ -765,7 +778,7 @@ impl App {
                 'm' => self.start_dest_input(JobKind::Move),
                 'n' => self.open_input("新しいファイル", "作成するファイル名（中身は空）:", "", InputPurpose::NewFile, Hist::Name),
                 'o' => self.cmd_explorer(),
-                'p' => self.not_yet("圧縮 (Pack)"),
+                'p' => self.start_pack(),
                 'q' => return self.cmd_quit(),
                 'r' => self.cmd_rename(),
                 's' => {
@@ -780,7 +793,7 @@ impl App {
                     self.modal = Some(Modal::Menu { title: "ソート".into(), items, sel, purpose: MenuPurpose::Sort });
                 }
                 't' => self.not_yet("ツリー表示"),
-                'u' => self.not_yet("解凍 (Unpack)"),
+                'u' => self.start_unpack(),
                 'v' => self.cmd_view(),
                 'w' => self.not_yet("再配置書込（NTFS では効果がありません）"),
                 'x' => {
@@ -1231,6 +1244,53 @@ impl App {
         });
     }
 
+    /// P: マークしたもの（なければカーソル位置）を ZIP に圧縮する
+    fn start_pack(&mut self) {
+        let t = self.targets();
+        if t.is_empty() {
+            return;
+        }
+        let base = if t.len() == 1 {
+            let name = t[0].file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            match name.rfind('.') {
+                Some(i) if i > 0 && !t[0].is_dir() => name[..i].to_string(),
+                _ => name,
+            }
+        } else {
+            self.cwd.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "archive".into())
+        };
+        let what = if t.len() == 1 { t[0].file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default() } else { format!("{} 項目", t.len()) };
+        let name = format!("{}.zip", base);
+        let pos = base.chars().count();
+        let edit = LineEdit::new(&name, self.hist(Hist::Name)).with_pos(pos);
+        self.modal = Some(Modal::Input {
+            title: "圧縮".into(),
+            hint: format!("{} を圧縮する書庫の名前（ZIP）:", what),
+            edit,
+            purpose: InputPurpose::PackName,
+            hist: Hist::Name,
+        });
+    }
+
+    /// U: カーソル位置の書庫を解凍する
+    fn start_unpack(&mut self) {
+        let Some(e) = self.cur() else { return };
+        if e.is_dir || e.is_parent || archive_format(&e.name.to_string_lossy()).is_none() {
+            self.set_error("解凍できる書庫（zip 7z rar lzh tar tgz cab iso など）にカーソルを合わせてください".to_string());
+            return;
+        }
+        let archive = self.cwd.join(&e.name);
+        let what = e.disp.clone();
+        let edit = LineEdit::new(&disp_path(&self.cwd), self.hist(Hist::Dest)).selected();
+        self.modal = Some(Modal::Input {
+            title: "解凍".into(),
+            hint: format!("{} の解凍先:", what),
+            edit,
+            purpose: InputPurpose::UnpackDest(archive),
+            hist: Hist::Dest,
+        });
+    }
+
     fn shell_open(&mut self, p: &Path, params: Option<&str>) {
         if let Err(e) = crate::shell_execute(self.hwnd, Some("open"), &disp_path(p), params, &self.cwd) {
             self.set_error(format!("{}: {}", disp_path(p), e));
@@ -1366,6 +1426,35 @@ impl App {
 
     fn input_done(&mut self, purpose: InputPurpose, text: String) {
         match purpose {
+            InputPurpose::PackName => {
+                let mut name = text.trim().to_string();
+                if name.is_empty() {
+                    return;
+                }
+                match archive_format(&name) {
+                    Some(ArchiveFormat::Zip) => {}
+                    Some(ArchiveFormat::Tar) => return self.set_error("作成できるのは ZIP 形式だけです".to_string()),
+                    None => name.push_str(".zip"),
+                }
+                let dest = fsutil::resolve(&self.cwd, &name);
+                let sources = self.targets();
+                match dest.parent().map(std::fs::metadata) {
+                    Some(Ok(m)) if m.is_dir() => {}
+                    _ => return self.set_error(format!("{}: 作成先のディレクトリがありません", disp_path(&dest))),
+                }
+                if dest.is_dir() {
+                    return self.set_error(format!("{} はディレクトリです", disp_path(&dest)));
+                }
+                self.job = Some(Job::start(JobKind::Pack, sources, Some(dest)));
+                crate::start_timer(self.hwnd);
+            }
+            InputPurpose::UnpackDest(archive) => {
+                if text.trim().is_empty() {
+                    return;
+                }
+                let dest = fsutil::resolve(&self.cwd, &text);
+                self.start_dest_job(JobKind::Unpack, vec![archive], dest);
+            }
             InputPurpose::CopyDest | InputPurpose::MoveDest => {
                 let kind = if matches!(purpose, InputPurpose::CopyDest) { JobKind::Copy } else { JobKind::Move };
                 if text.trim().is_empty() {
@@ -1373,26 +1462,7 @@ impl App {
                 }
                 let dest = fsutil::resolve(&self.cwd, &text);
                 let sources = self.targets();
-                match std::fs::metadata(&dest) {
-                    Ok(m) if m.is_dir() => self.start_job(kind, sources, Some(dest)),
-                    Ok(_) => self.set_error(format!("{} はディレクトリではありません", disp_path(&dest))),
-                    // 「存在しない」と確定できたときだけ作成を提案する
-                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                        self.set_error(format!("{}: 確認できません: {}", disp_path(&dest), e))
-                    }
-                    Err(_) => {
-                        self.modal = Some(Modal::Confirm {
-                            title: "確認".into(),
-                            lines: vec![
-                                format!("{} はありません。", disp_path(&dest)),
-                                "作成して続行しますか？".into(),
-                                String::new(),
-                                "[Y] はい   [N] いいえ".into(),
-                            ],
-                            purpose: ConfirmPurpose::CreateDest { kind, sources, dest },
-                        });
-                    }
-                }
+                self.start_dest_job(kind, sources, dest);
             }
             InputPurpose::Rename(old) => {
                 self.do_rename(old, text);
@@ -1606,6 +1676,28 @@ impl App {
                     let root = PathBuf::from(format!("{}:\\", item.key));
                     self.go(root, None);
                 }
+            }
+        }
+    }
+
+    /// コピー・移動・解凍：コピー先ディレクトリを確かめて開始（無ければ作成を確認）
+    fn start_dest_job(&mut self, kind: JobKind, sources: Vec<PathBuf>, dest: PathBuf) {
+        match std::fs::metadata(&dest) {
+            Ok(m) if m.is_dir() => self.start_job(kind, sources, Some(dest)),
+            Ok(_) => self.set_error(format!("{} はディレクトリではありません", disp_path(&dest))),
+            // 「存在しない」と確定できたときだけ作成を提案する
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => self.set_error(format!("{}: 確認できません: {}", disp_path(&dest), e)),
+            Err(_) => {
+                self.modal = Some(Modal::Confirm {
+                    title: "確認".into(),
+                    lines: vec![
+                        format!("{} はありません。", disp_path(&dest)),
+                        "作成して続行しますか？".into(),
+                        String::new(),
+                        "[Y] はい   [N] いいえ".into(),
+                    ],
+                    purpose: ConfirmPurpose::CreateDest { kind, sources, dest },
+                });
             }
         }
     }
@@ -2077,6 +2169,7 @@ D  F4         ファイル削除（マークしたディレクトリも）
 Shift+D  Shift+F4   ディレクトリ削除
 R  F5         名前変更（マークしてあれば連続して変更）
 K  Shift+F5   ディレクトリ作成       N  新しい空のファイル
+P  Shift+F10  圧縮（ZIP）            U  F10  解凍（zip 7z rar lzh tar cab iso など）
 E  Shift+F8   エディタで編集         Shift+Enter  同じ
 V  Shift+F9   テキスト表示           Enter  閲覧（画像・音声・圧縮は関連付け）
 Z  Shift+X    関連付けで開く         Alt+Enter  プロパティ
@@ -2118,7 +2211,7 @@ Ctrl+T 先頭  Ctrl+B 最後  Ctrl+R/C 前頁/次頁  Ctrl+N 行指定  Ctrl+M �
 Esc  戻る
 
 ■ 未実装
-T ツリー  P 圧縮  U 解凍  W 再配置書込  G 大文字小文字  B 背景  Ctrl+K アイコン  Ctrl+P MIEL
+T ツリー  W 再配置書込  G 大文字小文字  B 背景  Ctrl+K アイコン  Ctrl+P MIEL
 
 マウス: クリック=選択 ダブルクリック=開く 右クリック=マーク
 設定ファイル: %APPDATA%\\fdmodoki\\fdmodoki.ini";
@@ -2467,5 +2560,51 @@ mod tests {
         typed(&mut app, "\x1b");
         key(&mut app, 't');
         assert!(app.status.as_ref().unwrap().0.contains("未実装"));
+    }
+
+    fn wait_job(app: &mut App) {
+        let t0 = std::time::Instant::now();
+        while app.job.is_some() {
+            app.tick();
+            assert!(t0.elapsed() < std::time::Duration::from_secs(60), "ジョブが終わらない");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn pack_and_unpack_keys() {
+        let (t, mut app) = setup("pack");
+        // P: 既定の名前は「<名前>.zip」、拡張子の前にカーソル。拡張子を省いても .zip になる
+        goto(&mut app, "sub");
+        press(&mut app, VK_SPACE, false, false, Some(' '));
+        goto(&mut app, "a.txt");
+        press(&mut app, VK_SPACE, false, false, Some(' '));
+        key(&mut app, 'p');
+        let sc = screen(&mut app);
+        assert!(sc.contains("2 項目 を圧縮"), "{}", sc);
+        typed(&mut app, "\x15arc\r");
+        wait_job(&mut app);
+        assert!(app.status.as_ref().map(|s| s.0.contains("圧縮完了")).unwrap_or(false), "{:?}", app.status.as_ref().map(|s| &s.0));
+        assert!(t.0.join("arc.zip").is_file());
+        // ZIP 以外の形式は作れない
+        goto(&mut app, "b.txt");
+        key(&mut app, 'p');
+        assert!(screen(&mut app).contains("b.zip"));
+        typed(&mut app, "\x15x.7z\r");
+        assert!(app.status.as_ref().unwrap().0.contains("ZIP"));
+        assert!(!t.0.join("x.7z").exists());
+        // U: 書庫でなければ案内だけ
+        goto(&mut app, "b.txt");
+        key(&mut app, 'u');
+        assert!(app.modal.is_none());
+        // F10 で解凍。解凍先が無ければ作成を確認
+        goto(&mut app, "arc.zip");
+        press(&mut app, VK_F10, false, false, None);
+        typed(&mut app, "\x15out\r");
+        assert!(screen(&mut app).contains("作成して続行しますか"));
+        key(&mut app, 'y');
+        wait_job(&mut app);
+        assert_eq!(std::fs::read_to_string(t.0.join("out").join("a.txt")).unwrap(), "hello\nworld\n");
+        assert!(t.0.join("out").join("sub").is_dir());
     }
 }

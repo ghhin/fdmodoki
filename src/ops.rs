@@ -52,6 +52,10 @@ pub enum JobKind {
     Copy,
     Move,
     Delete,
+    /// 圧縮：sources を dest（.zip の完全パス）へ
+    Pack,
+    /// 解凍：sources[0]（書庫）を dest（ディレクトリ）へ
+    Unpack,
 }
 
 impl JobKind {
@@ -60,6 +64,8 @@ impl JobKind {
             JobKind::Copy => "コピー",
             JobKind::Move => "移動",
             JobKind::Delete => "削除",
+            JobKind::Pack => "圧縮",
+            JobKind::Unpack => "解凍",
         }
     }
 }
@@ -582,6 +588,11 @@ impl Worker {
     }
 
     fn run(&mut self, sources: Vec<PathBuf>, dest: Option<PathBuf>) {
+        match self.kind {
+            JobKind::Pack => return self.pack(&sources, dest.as_ref().expect("dest")),
+            JobKind::Unpack => return self.unpack(&sources[0], dest.as_ref().expect("dest")),
+            _ => {}
+        }
         // 集計（見積もりなので列挙エラーはここでは報告しない。処理時に報告する）
         let (mut files, mut bytes) = (0u64, 0u64);
         for s in &sources {
@@ -602,6 +613,7 @@ impl Worker {
             }
             let flow = match self.kind {
                 JobKind::Delete => self.delete(s),
+                JobKind::Pack | JobKind::Unpack => unreachable!(),
                 JobKind::Copy | JobKind::Move => {
                     let dest = dest.as_ref().expect("dest");
                     let Some(name) = s.file_name() else {
@@ -707,7 +719,8 @@ impl Worker {
 
     // ------------------------------------------------------------ 上書き判断
 
-    fn decide(&mut self, src: &Path, dst: &Path, src_snap: Option<&Snapshot>) -> Decision {
+    /// info はコピー元が実ファイルでないとき（書庫の中身など）の大きさ・日時
+    fn decide(&mut self, src: &Path, dst: &Path, src_snap: Option<&Snapshot>, info: Option<&FileInfo>) -> Decision {
         let mut dst = dst.to_path_buf();
         loop {
             let md = match probe(&dst) {
@@ -723,9 +736,9 @@ impl Worker {
                 Err(e) => return Decision::Fail(format!("{}: コピー先を確認できません: {}", disp_path(&dst), err_text(&e))),
             };
             let same = src_snap.map(|s| id_eq(&s.id, &dsnap.id)).unwrap_or(false) || path_eq(src, &dst);
-            let src_info = FileInfo {
-                size: src_snap.map(|s| s.size).unwrap_or(0),
-                modified: src_snap.and_then(|s| s.modified),
+            let src_info = match info {
+                Some(i) => i.clone(),
+                None => FileInfo { size: src_snap.map(|s| s.size).unwrap_or(0), modified: src_snap.and_then(|s| s.modified) },
             };
             let apply = |res: Resolution, dst: PathBuf, dsnap: Snapshot| -> Decision {
                 let write = match res {
@@ -956,7 +969,7 @@ impl Worker {
             if self.cancelled() {
                 break Outcome::Aborted;
             }
-            let (target, replace) = match self.decide(src, &dst, src_snap.as_ref()) {
+            let (target, replace) = match self.decide(src, &dst, src_snap.as_ref(), None) {
                 Decision::Skip => break Outcome::Skipped,
                 Decision::Abort => break Outcome::Aborted,
                 Decision::Fail(m) => break Outcome::Failed(m),
@@ -1244,6 +1257,9 @@ impl Worker {
         Flow::Continue
     }
 }
+
+mod archive;
+pub use archive::{archive_format, ArchiveFormat};
 
 // ---------------------------------------------------------------------------
 // テスト（実ファイルで確認する。%TEMP% 配下に作業フォルダを作って片付ける）
@@ -1840,6 +1856,265 @@ mod tests {
         let p = run_job(JobKind::Delete, vec![d.path("dst").join("tree")], None, overwrite);
         assert_eq!((p.ok_files, p.failed), (1, 0), "{:?}", p.errors);
         assert_eq!(read(&d.path("outside").join("keep.txt")), "KEEP");
+        assert!(d.leftovers().is_empty(), "{:?}", d.leftovers());
+    }
+
+    // ------------------------------------------------------------ 圧縮・解凍
+
+    fn skip(_: &Question) -> Answer {
+        Answer::Resolve { res: Resolution::Skip, all: false }
+    }
+
+    /// 名前（生のバイト列）と内容から ZIP を作る（無圧縮）
+    fn make_zip(p: &Path, entries: &[(&[u8], &[u8])]) {
+        use zip::write::SimpleFileOptions;
+        let mut zw = zip::ZipWriter::new(File::create(p).unwrap());
+        for (name, data) in entries {
+            let o = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored).name(name);
+            zw.start_file_with_options(o).unwrap();
+            zw.write_all(data).unwrap();
+        }
+        zw.finish().unwrap();
+    }
+
+    fn zip_names(p: &Path) -> Vec<String> {
+        let mut za = zip::ZipArchive::new(File::open(p).unwrap()).unwrap();
+        (0..za.len()).map(|i| String::from_utf8(za.by_index_raw(i).unwrap().name_raw().to_vec()).unwrap()).collect()
+    }
+
+    fn tar_exe() -> PathBuf {
+        PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32").join("tar.exe")
+    }
+
+    fn tar(dir: &Path, args: &[&str]) {
+        let st = std::process::Command::new(tar_exe()).args(args).current_dir(dir).status().unwrap();
+        assert!(st.success(), "tar {:?}", args);
+    }
+
+    #[test]
+    fn archive_names_are_checked() {
+        use archive::{decode_name, safe_parts};
+        assert_eq!(safe_parts("a/./b\\c.txt").unwrap(), ["a", "b", "c.txt"]);
+        for bad in ["../x", "a/../../x", "/x", "\\x", "C:/x", "x:y", "CON", "nul.txt", "a /b", "a./b", "q?.txt", "t\u{1}.txt"] {
+            assert!(safe_parts(bad).is_err(), "{}", bad);
+        }
+        // Shift_JIS の 2 バイト目が「\」（0x5C）になる文字
+        let (raw, _, _) = encoding_rs::SHIFT_JIS.encode("表示ソフト");
+        assert_eq!(decode_name(&raw), "表示ソフト");
+        assert_eq!(decode_name("日本語😀".as_bytes()), "日本語😀");
+        assert_eq!(archive_format("A.ZIP"), Some(ArchiveFormat::Zip));
+        assert_eq!(archive_format("a.tar.gz"), Some(ArchiveFormat::Tar));
+        assert_eq!(archive_format("a.gz"), None);
+        assert_eq!(archive_format("a.txt"), None);
+    }
+
+    #[test]
+    fn pack_unpack_roundtrip_unicode() {
+        let d = TempDir::new("zip");
+        let src = d.path("データ");
+        std::fs::create_dir_all(src.join("サブ").join("空")).unwrap();
+        write(&src.join("日本語①.txt"), "あいう");
+        write(&src.join("サブ").join("emoji😀.txt"), "E");
+        let big = d.path("big.bin");
+        make_file(&big, 3);
+        let old = SystemTime::now() - Duration::from_secs(86400 * 400);
+        OpenOptions::new().write(true).open(&big).unwrap().set_modified(old).unwrap();
+        let zp = d.path("出力.zip");
+        let p = run_job(JobKind::Pack, vec![src.clone(), big.clone()], Some(zp.clone()), overwrite);
+        assert_eq!((p.ok_files, p.failed), (3, 0), "{:?}", p.errors);
+        assert!(p.errors.is_empty(), "{:?}", p.errors);
+        let names = zip_names(&zp);
+        for n in ["データ/", "データ/日本語①.txt", "データ/サブ/空/", "データ/サブ/emoji😀.txt", "big.bin"] {
+            assert!(names.iter().any(|x| x == n), "{} not in {:?}", n, names);
+        }
+        // 非 ASCII の名前には UTF-8 フラグ（汎用フラグ bit 11）が付いている（中央ディレクトリを直接読む）
+        let bytes = std::fs::read(&zp).unwrap();
+        let mut seen = 0;
+        for i in 0..bytes.len().saturating_sub(46) {
+            if &bytes[i..i + 4] == b"PK\x01\x02" {
+                let flags = u16::from_le_bytes([bytes[i + 8], bytes[i + 9]]);
+                let len = u16::from_le_bytes([bytes[i + 28], bytes[i + 29]]) as usize;
+                let name = &bytes[i + 46..i + 46 + len];
+                if !name.is_ascii() {
+                    assert!(flags & 0x0800 != 0, "{}", String::from_utf8_lossy(name));
+                    seen += 1;
+                }
+            }
+        }
+        assert_eq!(seen, 5); // データ/ と その下の 4 項目
+        // 解凍（解凍先が無ければ作る）
+        let out = d.path("out");
+        let p = run_job(JobKind::Unpack, vec![zp.clone()], Some(out.clone()), overwrite);
+        assert_eq!((p.ok_files, p.failed), (3, 0), "{:?}", p.errors);
+        assert!(p.errors.is_empty(), "{:?}", p.errors);
+        assert_eq!(read(&out.join("データ").join("日本語①.txt")), "あいう");
+        assert_eq!(read(&out.join("データ").join("サブ").join("emoji😀.txt")), "E");
+        assert!(out.join("データ").join("サブ").join("空").is_dir());
+        assert_eq!(std::fs::read(out.join("big.bin")).unwrap(), std::fs::read(&big).unwrap());
+        let m = std::fs::metadata(out.join("big.bin")).unwrap().modified().unwrap();
+        let diff = m.duration_since(old).unwrap_or_else(|e| e.duration());
+        assert!(diff <= Duration::from_secs(2), "{:?}", diff);
+        assert!(d.leftovers().is_empty(), "{:?}", d.leftovers());
+    }
+
+    #[test]
+    fn unpack_sjis_names() {
+        let d = TempDir::new("sjis");
+        let (raw, _, _) = encoding_rs::SHIFT_JIS.encode("表示/ソフト.txt");
+        make_zip(&d.path("s.zip"), &[(&raw, b"SJIS")]);
+        let p = run_job(JobKind::Unpack, vec![d.path("s.zip")], Some(d.path("out")), overwrite);
+        assert_eq!((p.ok_files, p.failed), (1, 0), "{:?}", p.errors);
+        assert_eq!(read(&d.path("out").join("表示").join("ソフト.txt")), "SJIS");
+    }
+
+    #[test]
+    fn unpack_refuses_unsafe_names() {
+        let d = TempDir::new("slip");
+        let out = d.path("a").join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let bad: &[&[u8]] = &[b"../evil1.txt", b"x/../../evil2.txt", b"/evil3.txt", b"C:/evil4.txt", b"..\\evil5.txt", b"CON.txt", b"bad?.txt"];
+        let mut entries: Vec<(&[u8], &[u8])> = bad.iter().map(|n| (*n, &b"EVIL"[..])).collect();
+        entries.push((b"ok/./fine.txt", b"OK"));
+        make_zip(&d.path("slip.zip"), &entries);
+        let p = run_job(JobKind::Unpack, vec![d.path("slip.zip")], Some(out.clone()), overwrite);
+        assert_eq!((p.ok_files, p.failed), (1, bad.len() as u64), "{:?}", p.errors);
+        assert_eq!(read(&out.join("ok").join("fine.txt")), "OK");
+        let all: Vec<PathBuf> = walk(&d.0);
+        assert!(all.iter().all(|x| !x.to_string_lossy().contains("evil")), "{:?}", all);
+        assert!(!Path::new(r"C:\evil4.txt").exists());
+    }
+
+    #[test]
+    fn unpack_conflict_skip_overwrite_and_broken_data() {
+        let d = TempDir::new("unc");
+        let out = d.path("out");
+        std::fs::create_dir_all(out.join("sub")).unwrap();
+        write(&out.join("a.txt"), "OLD");
+        write(&out.join("sub").join("b.txt"), "OLDB");
+        make_zip(&d.path("n.zip"), &[(b"a.txt", b"NEWDATA!"), (b"sub/b.txt", b"NEWB")]);
+        // スキップ：どちらも元のまま
+        let p = run_job(JobKind::Unpack, vec![d.path("n.zip")], Some(out.clone()), skip);
+        assert_eq!((p.ok_files, p.skipped, p.failed), (0, 2, 0), "{:?}", p.errors);
+        assert_eq!(read(&out.join("a.txt")), "OLD");
+        assert!(d.leftovers().is_empty(), "{:?}", d.leftovers());
+        // 上書き（読み取り専用でも）
+        set_readonly(&out.join("a.txt"), true).unwrap();
+        let p = run_job(JobKind::Unpack, vec![d.path("n.zip")], Some(out.clone()), overwrite);
+        assert_eq!((p.ok_files, p.failed), (2, 0), "{:?}", p.errors);
+        assert_eq!(read(&out.join("a.txt")), "NEWDATA!");
+        assert_eq!(read(&out.join("sub").join("b.txt")), "NEWB");
+        // 中身が壊れた書庫（CRC 不一致）では既存ファイルを置き換えない
+        write(&out.join("a.txt"), "OLD");
+        let mut bytes = std::fs::read(d.path("n.zip")).unwrap();
+        let at = bytes.windows(8).position(|w| w == b"NEWDATA!").unwrap();
+        bytes[at] = b'X';
+        std::fs::write(d.path("broken.zip"), bytes).unwrap();
+        let p = run_job(JobKind::Unpack, vec![d.path("broken.zip")], Some(out.clone()), overwrite);
+        assert_eq!((p.ok_files, p.failed), (1, 1), "{:?}", p.errors);
+        assert_eq!(read(&out.join("a.txt")), "OLD");
+        assert!(d.leftovers().is_empty(), "{:?}", d.leftovers());
+    }
+
+    #[test]
+    fn pack_excludes_own_archive_and_asks_before_overwrite() {
+        let d = TempDir::new("pk");
+        let src = d.path("src");
+        std::fs::create_dir(&src).unwrap();
+        write(&src.join("a.txt"), "A");
+        let zp = src.join("src.zip");
+        write(&zp, "OLDZIP");
+        // スキップすれば既存の書庫はそのまま
+        let p = run_job(JobKind::Pack, vec![src.clone()], Some(zp.clone()), skip);
+        assert_eq!(p.skipped, 1);
+        assert_eq!(read(&zp), "OLDZIP");
+        assert!(d.leftovers().is_empty(), "{:?}", d.leftovers());
+        // 上書き：作成中の一時ファイルと書庫自身は入らない
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        let p = run_job(JobKind::Pack, vec![src.clone()], Some(zp.clone()), |_| {
+            asked.fetch_add(1, Ordering::Relaxed);
+            overwrite(&Question {
+                src: PathBuf::new(),
+                dst: PathBuf::new(),
+                src_info: FileInfo { size: 0, modified: None },
+                dst_info: FileInfo { size: 0, modified: None },
+                same: false,
+            })
+        });
+        assert!(p.errors.is_empty(), "{:?}", p.errors);
+        assert_eq!(asked.load(Ordering::Relaxed), 1);
+        assert_eq!(zip_names(&zp), ["src/", "src/a.txt"]);
+        assert!(d.leftovers().is_empty(), "{:?}", d.leftovers());
+    }
+
+    #[test]
+    fn pack_cancel_keeps_existing_archive() {
+        let d = TempDir::new("pkc");
+        let big = d.path("big.bin");
+        make_file(&big, 300);
+        let zp = d.path("big.zip");
+        write(&zp, "OLDZIP");
+        let job = Job::start(JobKind::Pack, vec![big.clone()], Some(zp.clone()));
+        let t0 = Instant::now();
+        loop {
+            let (fin, q, done) = {
+                let p = job.progress.lock().unwrap();
+                (p.finished, p.question.clone(), p.cur_done)
+            };
+            if fin {
+                break;
+            }
+            if q.is_some() {
+                job.progress.lock().unwrap().question = None;
+                job.answer_tx.send(Answer::Resolve { res: Resolution::Overwrite, all: false }).unwrap();
+            }
+            if done > 0 {
+                job.cancel.store(true, Ordering::Relaxed);
+            }
+            assert!(t0.elapsed() < Duration::from_secs(120));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(job.progress.lock().unwrap().cancelled);
+        assert_eq!(read(&zp), "OLDZIP");
+        assert!(d.leftovers().is_empty(), "{:?}", d.leftovers());
+    }
+
+    #[test]
+    fn unpack_tar_formats_with_conflict() {
+        if !tar_exe().exists() {
+            eprintln!("省略: tar.exe がありません");
+            return;
+        }
+        let d = TempDir::new("tar");
+        let src = d.path("src");
+        std::fs::create_dir_all(src.join("sub")).unwrap();
+        write(&src.join("日本語.txt"), "J");
+        write(&src.join("sub").join("b.txt"), "B");
+        tar(&src, &["-cf", "..\\t.tar", "."]);
+        tar(&src, &["--format", "7zip", "-cf", "..\\t.7z", "."]);
+        for (i, name) in ["t.tar", "t.7z"].iter().enumerate() {
+            // 解凍先のパスに ANSI で表せない文字を含めても化けない
+            let out = d.path(&format!("出力😀{}", i));
+            std::fs::create_dir(&out).unwrap();
+            write(&out.join("日本語.txt"), "OLD");
+            let p = run_job(JobKind::Unpack, vec![d.path(name)], Some(out.clone()), skip);
+            assert_eq!((p.ok_files, p.skipped, p.failed), (1, 1, 0), "{}: {:?}", name, p.errors);
+            assert!(p.errors.is_empty(), "{}: {:?}", name, p.errors);
+            assert_eq!(read(&out.join("日本語.txt")), "OLD");
+            assert_eq!(read(&out.join("sub").join("b.txt")), "B");
+            // スキップした項目は解凍先のパスで示す（作業フォルダ名を出さない）
+            assert!(p.skipped_items[0].contains("出力😀") && !p.skipped_items[0].contains("~fdmodoki"), "{:?}", p.skipped_items);
+            let p = run_job(JobKind::Unpack, vec![d.path(name)], Some(out.clone()), overwrite);
+            assert_eq!((p.ok_files, p.failed), (2, 0), "{}: {:?}", name, p.errors);
+            assert!(p.errors.is_empty(), "{}: {:?}", name, p.errors);
+            assert_eq!(read(&out.join("日本語.txt")), "J");
+            assert!(d.leftovers().is_empty(), "{:?}", d.leftovers());
+        }
+        // 壊れた書庫：何も配置せず、作業フォルダも残さない
+        write(&d.path("bad.7z"), "this is not an archive");
+        let out = d.path("bad");
+        let p = run_job(JobKind::Unpack, vec![d.path("bad.7z")], Some(out.clone()), overwrite);
+        assert!(!p.errors.is_empty());
+        assert!(std::fs::read_dir(&out).unwrap().next().is_none());
         assert!(d.leftovers().is_empty(), "{:?}", d.leftovers());
     }
 }

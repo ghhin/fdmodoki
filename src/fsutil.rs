@@ -434,6 +434,39 @@ pub fn local_time(t: SystemTime) -> Option<LocalTime> {
     }
 }
 
+/// 現地時刻 → SystemTime（`local_time` の逆。ZIP の DOS 時刻の変換に使う）
+pub fn from_local_time(t: &LocalTime) -> Option<SystemTime> {
+    use windows_sys::Win32::System::Time::{SystemTimeToFileTime, TzSpecificLocalTimeToSystemTime};
+    unsafe {
+        let mut lt: SYSTEMTIME = std::mem::zeroed();
+        lt.wYear = t.year;
+        lt.wMonth = t.month;
+        lt.wDay = t.day;
+        lt.wHour = t.hour;
+        lt.wMinute = t.min;
+        lt.wSecond = t.sec;
+        let mut st: SYSTEMTIME = std::mem::zeroed();
+        if TzSpecificLocalTimeToSystemTime(std::ptr::null(), &lt, &mut st) == 0 {
+            return None;
+        }
+        let mut ft: FILETIME = std::mem::zeroed();
+        if SystemTimeToFileTime(&st, &mut ft) == 0 {
+            return None;
+        }
+        Some(filetime_to_system(((ft.dwHighDateTime as u64) << 32) | ft.dwLowDateTime as u64))
+    }
+}
+
+/// FILETIME（1601-01-01 からの 100ns 単位、UTC）→ SystemTime
+pub fn filetime_to_system(ticks: u64) -> SystemTime {
+    const EPOCH_DIFF: u64 = 11_644_473_600 * 10_000_000;
+    if ticks >= EPOCH_DIFF {
+        SystemTime::UNIX_EPOCH + std::time::Duration::from_nanos((ticks - EPOCH_DIFF).saturating_mul(100))
+    } else {
+        SystemTime::UNIX_EPOCH - std::time::Duration::from_nanos((EPOCH_DIFF - ticks).saturating_mul(100))
+    }
+}
+
 pub fn fmt_time_long(t: Option<SystemTime>) -> String {
     match t.and_then(local_time) {
         Some(l) => format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", l.year, l.month, l.day, l.hour, l.min, l.sec),
