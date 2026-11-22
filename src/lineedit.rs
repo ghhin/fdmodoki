@@ -83,16 +83,24 @@ impl LineEdit {
         EditResult::None
     }
 
+    /// 仮想キー。選択状態（初期値の全置換）は、ここで実際に処理したキーでだけ解除する。
+    /// 文字キーの WM_KEYDOWN でも呼ばれるので、それ以外では `fresh` を変えない
+    /// （変えると最初の文字が既存の値の末尾に追加されてしまう）。
     pub fn key_vk(&mut self, vk: u16) {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
-        self.fresh = false;
+        if !matches!(vk, VK_LEFT | VK_RIGHT | VK_HOME | VK_END | VK_DELETE | VK_UP | VK_DOWN) {
+            return;
+        }
+        let fresh = std::mem::replace(&mut self.fresh, false);
         match vk {
             VK_LEFT => self.pos = self.pos.saturating_sub(1),
             VK_RIGHT => self.pos = (self.pos + 1).min(self.buf.len()),
             VK_HOME => self.pos = 0,
             VK_END => self.pos = self.buf.len(),
             VK_DELETE => {
-                if self.pos < self.buf.len() {
+                if fresh {
+                    self.set("");
+                } else if self.pos < self.buf.len() {
                     self.buf.remove(self.pos);
                 }
             }

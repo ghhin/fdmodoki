@@ -132,7 +132,7 @@ impl App {
             show_hidden: cfg.show_hidden,
             show_system: cfg.show_system,
             date_kind: 0,
-            columns: cfg.columns.clamp(1, 6),
+            columns: cfg.columns.clamp(1, 9),
             cfg,
             hwnd: 0,
             cwd: cwd.clone(),
@@ -2185,14 +2185,26 @@ mod tests {
         }
         o
     }
+    /// 1 文字を実際のキー入力と同じ順序（WM_KEYDOWN → WM_CHAR）で送る
     fn key(app: &mut App, c: char) {
-        // 英数字と Space 以外は仮想キーを送らない（'.' as u16 は VK_DELETE になるため）
-        let vk = if c.is_ascii_alphanumeric() || c == ' ' { c.to_ascii_uppercase() as u16 } else { 0 };
-        press(app, vk, false, c.is_ascii_uppercase(), Some(c));
+        let (vk, ctrl, shift) = match c {
+            'a'..='z' | '0'..='9' => (c.to_ascii_uppercase() as u16, false, false),
+            'A'..='Z' => (c as u16, false, true),
+            ' ' => (VK_SPACE, false, false),
+            '\r' => (VK_RETURN, false, false),
+            '\x1b' => (VK_ESCAPE, false, false),
+            '\x08' => (VK_BACK, false, false),
+            '\t' => (VK_TAB, false, false),
+            '\x01'..='\x1a' => ((c as u8 - 1 + b'A') as u16, true, false),
+            // 記号は OEM キー（'.' as u16 は VK_DELETE になるので使わない）
+            '*' | '+' | '?' | ':' | '"' | '<' | '>' | '|' | '~' | '^' => (VK_OEM_1, false, true),
+            _ => (VK_OEM_PERIOD, false, false),
+        };
+        press(app, vk, ctrl, shift, Some(c));
     }
     fn typed(app: &mut App, s: &str) {
         for c in s.chars() {
-            app.on_char(c);
+            key(app, c);
         }
     }
     fn goto(app: &mut App, name: &str) {
@@ -2377,6 +2389,60 @@ mod tests {
         assert!(screen(&mut app).contains("作成日"));
         key(&mut app, '3');
         assert_eq!(app.columns, 3);
+    }
+
+    #[test]
+    fn typing_replaces_preselected_path() {
+        let (t, mut app) = setup("sel");
+        // L: 現在のパスが選択状態。最初の文字で全体が置き換わる
+        key(&mut app, 'l');
+        let dest = disp_path(&t.0.join("sub"));
+        typed(&mut app, &dest);
+        if let Some(Modal::Input { edit, .. }) = &app.modal {
+            assert_eq!(edit.text(), dest);
+        } else {
+            panic!("入力欄が開かない");
+        }
+        key(&mut app, '\r');
+        assert_eq!(app.cwd, fsutil::normalize(&t.0.join("sub")));
+        // ←で選択を解除すると、既存の値に続けて入力できる
+        key(&mut app, 'l');
+        press(&mut app, VK_END, false, false, None);
+        typed(&mut app, "x");
+        if let Some(Modal::Input { edit, .. }) = &app.modal {
+            assert_eq!(edit.text(), format!("{}x", disp_path(&app.cwd)));
+        }
+        key(&mut app, '\x1b');
+        // コピー先の入力も同様に置き換わる
+        key(&mut app, '\x08');
+        goto(&mut app, "a.txt");
+        key(&mut app, 'c');
+        typed(&mut app, "sub");
+        if let Some(Modal::Input { edit, .. }) = &app.modal {
+            assert_eq!(edit.text(), "sub");
+        } else {
+            panic!("コピー先の入力欄が開かない");
+        }
+        key(&mut app, '\x1b');
+        // Delete で選択中の値を消す
+        key(&mut app, 'l');
+        press(&mut app, VK_DELETE, false, false, None);
+        if let Some(Modal::Input { edit, .. }) = &app.modal {
+            assert_eq!(edit.text(), "");
+        }
+    }
+
+    #[test]
+    fn columns_up_to_nine_survive_restart() {
+        let (t, mut app) = setup("col");
+        key(&mut app, '8');
+        assert_eq!(app.columns, 8);
+        // save_config と同じ値の受け渡し（実際の設定ファイルには書かない）
+        let mut cfg = app.cfg.clone();
+        cfg.columns = app.columns;
+        cfg.last_dir = disp_path(&t.0);
+        let app2 = App::new(cfg);
+        assert_eq!(app2.columns, 8);
     }
 
     #[test]
