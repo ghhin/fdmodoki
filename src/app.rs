@@ -290,17 +290,18 @@ impl App {
             let p = job.progress.lock().unwrap_or_else(|e| e.into_inner());
             let label = job.kind.label();
             let errors = p.errors.clone();
-            let msg = if p.cancelled {
-                format!("{}を中断しました ({} / {} 個処理)", label, p.done_files, p.total_files)
-            } else {
-                format!(
-                    "{}完了: {} 個 {} バイト{}",
-                    label,
-                    p.done_files - p.skipped.min(p.done_files),
-                    fsutil::commas(p.done_bytes),
-                    if p.skipped > 0 { format!("（スキップ {} 個）", p.skipped) } else { String::new() }
-                )
-            };
+            let skipped_items = p.skipped_items.clone();
+            let cancelled = p.cancelled;
+            let failed = p.failed;
+            let msg = format!(
+                "{}{}: 成功 {} 個 ({} バイト){}{}",
+                label,
+                if cancelled { "を中断しました" } else { "完了" },
+                p.ok_files,
+                fsutil::commas(p.ok_bytes),
+                if p.failed > 0 { format!(" / 失敗 {} 個", p.failed) } else { String::new() },
+                if p.skipped > 0 { format!(" / スキップ {} 個", p.skipped) } else { String::new() },
+            );
             drop(p);
             // 対話中のモーダル（上書き確認・中断確認）は閉じる
             if matches!(
@@ -311,15 +312,29 @@ impl App {
             ) {
                 self.modal = None;
             }
-            if errors.is_empty() {
+            let clean = errors.is_empty() && failed == 0 && !cancelled;
+            if clean {
                 self.marks.clear();
             }
             self.reload();
-            if errors.is_empty() {
-                self.set_info(msg);
+            if errors.is_empty() && !cancelled {
+                if failed == 0 {
+                    self.set_info(msg);
+                } else {
+                    self.set_error(msg);
+                }
             } else {
-                let mut lines = vec![msg, format!("エラー {} 件:", errors.len())];
-                lines.extend(errors.into_iter().take(500));
+                let mut lines = vec![msg];
+                if !errors.is_empty() {
+                    lines.push(String::new());
+                    lines.push(format!("エラー {} 件:", errors.len()));
+                    lines.extend(errors.into_iter().take(500));
+                }
+                if !skipped_items.is_empty() {
+                    lines.push(String::new());
+                    lines.push(format!("スキップ {} 件:", skipped_items.len()));
+                    lines.extend(skipped_items.into_iter().take(500));
+                }
                 self.modal = Some(Modal::Message { title: format!("{}の結果", label), lines, top: 0, error: true });
             }
             return true;
@@ -774,6 +789,10 @@ impl App {
                 match std::fs::metadata(&dest) {
                     Ok(m) if m.is_dir() => self.start_job(kind, sources, Some(dest)),
                     Ok(_) => self.set_error(format!("{} はディレクトリではありません", disp_path(&dest))),
+                    // 「存在しない」と確定できたときだけ作成を提案する
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                        self.set_error(format!("{}: 確認できません: {}", disp_path(&dest), e))
+                    }
                     Err(_) => {
                         self.modal = Some(Modal::Confirm {
                             title: "確認".into(),
@@ -1188,12 +1207,12 @@ impl App {
             g.put(x + 2 + bw + 1, yy, &format!("{:>3}%", (frac * 100.0).min(100.0) as u32), attr::DIALOG, 5);
         };
         bar(g, y + 3, p.cur_done, p.cur_size);
-        bar(g, y + 5, p.done_bytes, p.total_bytes);
+        bar(g, y + 5, p.proc_bytes, p.total_bytes);
         let s = format!(
             "{} / {} 個   {} / {}",
-            p.done_files,
+            p.proc_files,
             p.total_files,
-            fsutil::human(p.done_bytes),
+            fsutil::human(p.proc_bytes),
             fsutil::human(p.total_bytes)
         );
         g.put(x + 2, y + 6, &s, attr::DIALOG, iw);
@@ -1242,6 +1261,8 @@ impl App {
             Modal::Message { title, lines, top, error } => {
                 let w = lines.iter().map(|l| str_width(l)).max().unwrap_or(10).max(str_width(title) + 4).max(30) + 6;
                 let w = w.min(cols - 2);
+                // 長い行（パス + エラー理由）は折り返して全文を表示する
+                let lines: Vec<String> = lines.iter().flat_map(|l| crate::grid::wrap(l, w - 5)).collect();
                 let h = (lines.len() + 3).min(rows - 2);
                 let x = (cols - w) / 2;
                 let y = rows.saturating_sub(h) / 2;
@@ -1266,7 +1287,7 @@ impl App {
                 let y = rows.saturating_sub(h) / 2;
                 g.frame(x, y, w, h, attr::DIALOG, "上書き確認");
                 let iw = w - 4;
-                g.put(x + 2, y + 1, "同じ名前のファイルがあります:", attr::DIALOG, iw);
+                g.put(x + 2, y + 1, if q.same { "コピー元と同じファイルです（上書きできません）:" } else { "同じ名前のファイルがあります:" }, if q.same { attr::DIALOG_HI } else { attr::DIALOG }, iw);
                 g.put(x + 2, y + 2, &truncate_left(&disp_path(&q.dst), iw), attr::DIALOG_HI, iw);
                 let newer = q.src_info.modified > q.dst_info.modified;
                 let line = |label: &str, i: &crate::ops::FileInfo, hi: bool| {
@@ -1276,7 +1297,8 @@ impl App {
                 let (l2, h2) = line("既存:", &q.dst_info, !newer);
                 g.put(x + 2, y + 3, &l1, if h1 { attr::DIALOG_HI } else { attr::DIALOG }, iw);
                 g.put(x + 2, y + 4, &l2, if h2 { attr::DIALOG_HI } else { attr::DIALOG }, iw);
-                g.put(x + 2, y + 6, "[O]上書き [U]新しければ上書き [S]スキップ [R]名前変更", attr::DIALOG, iw);
+                let opts = if q.same { "[S]スキップ [R]名前変更" } else { "[O]上書き [U]新しければ上書き [S]スキップ [R]名前変更" };
+                g.put(x + 2, y + 6, opts, attr::DIALOG, iw);
                 g.put(x + 2, y + 7, &format!("[A]以降すべてに適用: {}    [Esc]中止", if *all { "■ ON" } else { "□ OFF" }), attr::DIALOG, iw);
             }
         }

@@ -223,6 +223,26 @@ pub fn truncate(s: &str, w: usize) -> String {
     out
 }
 
+/// 幅 `w` ごとに折り返す（2 行目以降は字下げ 2）
+pub fn wrap(s: &str, w: usize) -> Vec<String> {
+    let w = w.max(4);
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut cw = 0;
+    for ch in display_chars(s) {
+        let c = char_width(ch);
+        if cw + c > w {
+            out.push(std::mem::take(&mut cur));
+            cur.push_str("  ");
+            cw = 2;
+        }
+        cur.push(ch);
+        cw += c;
+    }
+    out.push(cur);
+    out
+}
+
 /// 先頭を切って末尾 `w` 幅を残す（パス表示用）
 pub fn truncate_left(s: &str, w: usize) -> String {
     if str_width(s) <= w {
