@@ -91,48 +91,56 @@ fn decode_common(name: &str, data: &[u8]) -> Result<Picture, String> {
     Ok(Picture::new(w, h, out, 1, &format))
 }
 
+/// 縮小の重み：縮小後の各位置へ、元のどの画素がどれだけの幅で入るか。
+/// 長さを `d` 倍した単位で数える（縮小後の 1 画素 = `s`、元の 1 画素 = `d`）。
+/// 境界をまたぐ画素は、またいだ分の幅だけ両方に入る。各位置の重みの合計は `s`。
+fn shrink_weights(s: usize, d: usize) -> Vec<Vec<(usize, u64)>> {
+    (0..d)
+        .map(|x| {
+            let (a, b) = (x * s, (x + 1) * s);
+            (a / d..b.div_ceil(d))
+                .map(|i| (i, (b.min((i + 1) * d) - a.max(i * d)) as u64))
+                .filter(|&(_, w)| w > 0)
+                .collect()
+        })
+        .collect()
+}
+
 /// 面積平均による縮小（BGRX）。横・縦の順に 1 方向ずつ縮める。
+/// 途中の結果は 256 倍の精度で持ち、加算は 64bit で行う（極端に細長い画像でもあふれない）。
 fn shrink(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
     let (sw, sh, dw, dh) = (sw as usize, sh as usize, dw as usize, dh as usize);
-    let span = |i: usize, s: usize, d: usize| {
-        let a = i * s / d;
-        let b = ((i + 1) * s / d).max(a + 1).min(s);
-        (a, b)
-    };
     // 横
-    let mut mid = vec![0u8; dw * sh * 4];
+    let wx = shrink_weights(sw, dw);
+    let mut mid = vec![0u16; dw * sh * 3];
     for y in 0..sh {
         let row = &src[y * sw * 4..(y + 1) * sw * 4];
-        for x in 0..dw {
-            let (a, b) = span(x, sw, dw);
-            let mut acc = [0u32; 3];
-            for p in row[a * 4..b * 4].chunks_exact(4) {
-                acc[0] += p[0] as u32;
-                acc[1] += p[1] as u32;
-                acc[2] += p[2] as u32;
+        for (x, ws) in wx.iter().enumerate() {
+            let mut acc = [0u64; 3];
+            for &(i, w) in ws {
+                for c in 0..3 {
+                    acc[c] += row[i * 4 + c] as u64 * w;
+                }
             }
-            let n = (b - a) as u32;
-            let o = (y * dw + x) * 4;
+            let n = sw as u64;
             for c in 0..3 {
-                mid[o + c] = ((acc[c] + n / 2) / n) as u8;
+                mid[(y * dw + x) * 3 + c] = ((acc[c] * 256 + n / 2) / n) as u16;
             }
         }
     }
     // 縦
+    let wy = shrink_weights(sh, dh);
     let mut out = vec![0u8; dw * dh * 4];
-    let mut acc = vec![0u32; dw * 3];
-    for y in 0..dh {
-        let (a, b) = span(y, sh, dh);
+    let mut acc = vec![0u64; dw * 3];
+    let n = sh as u64 * 256;
+    for (y, ws) in wy.iter().enumerate() {
         acc.iter_mut().for_each(|v| *v = 0);
-        for sy in a..b {
-            let row = &mid[sy * dw * 4..(sy + 1) * dw * 4];
-            for x in 0..dw {
-                for c in 0..3 {
-                    acc[x * 3 + c] += row[x * 4 + c] as u32;
-                }
+        for &(sy, w) in ws {
+            let row = &mid[sy * dw * 3..(sy + 1) * dw * 3];
+            for (a, &v) in acc.iter_mut().zip(row) {
+                *a += v as u64 * w;
             }
         }
-        let n = (b - a) as u32;
         for x in 0..dw {
             for c in 0..3 {
                 out[(y * dw + x) * 4 + c] = ((acc[x * 3 + c] + n / 2) / n) as u8;
@@ -477,6 +485,33 @@ pub mod tests {
             }
         }
         assert!(bad.is_empty(), "{:#?}", bad);
+    }
+
+    #[test]
+    fn shrink_weights_partial_pixels() {
+        let px = |v: u8| [v, v, v, 0];
+        // 黒・白・黒 → 2 画素：どちらも黒 1 画素分と白 0.5 画素分の平均（255 × 0.5 / 1.5 = 85）
+        let src: Vec<u8> = [0u8, 255, 0].iter().flat_map(|&v| px(v)).collect();
+        let (_, _, d) = Picture::new(3, 1, src.clone(), 1, "t").scaled(2, 1);
+        assert_eq!(&d[..], &[85, 85, 85, 0, 85, 85, 85, 0]);
+        // 縦も同じ
+        let (_, _, d) = Picture::new(1, 3, src, 1, "t").scaled(1, 2);
+        assert_eq!(&d[..], &[85, 85, 85, 0, 85, 85, 85, 0]);
+        // 5 → 3 などでも、一様な画像は一様なまま
+        let src: Vec<u8> = (0..5 * 7).flat_map(|_| px(200)).collect();
+        let (_, _, d) = Picture::new(5, 7, src, 1, "t").scaled(3, 4);
+        assert!(d.chunks(4).all(|p| p == [200, 200, 200, 0]));
+    }
+
+    #[test]
+    fn shrink_extreme_aspect_does_not_overflow() {
+        // 許容画素数以内の、極端に横長・縦長の白い画像を 1 画素へ
+        let n = 17_000_000usize;
+        let white = vec![255u8; n * 4];
+        let (_, _, d) = Picture::new(n as u32, 1, white.clone(), 1, "t").scaled(1, 1);
+        assert_eq!(&d[..3], &[255, 255, 255]);
+        let (_, _, d) = Picture::new(1, n as u32, white, 1, "t").scaled(1, 1);
+        assert_eq!(&d[..3], &[255, 255, 255]);
     }
 
     #[test]
