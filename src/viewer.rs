@@ -3,8 +3,6 @@
 use crate::grid::{attr, char_width, display_chars, Grid};
 use std::path::{Path, PathBuf};
 
-pub const MAX_READ: u64 = 64 * 1024 * 1024;
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Enc {
     Utf8,
@@ -45,7 +43,10 @@ pub struct Viewer {
     total: u64,
     enc: Enc,
     bom: bool,
-    lines: Vec<String>,
+    /// 文字コードを変換した本文（16 進表示では空）。行は表示するときに作る
+    text: String,
+    /// 各行の先頭位置（text の中のバイト位置）
+    starts: Vec<usize>,
     top: usize,
     left: usize,
     height: usize,
@@ -114,12 +115,13 @@ fn detect(data: &[u8]) -> (Enc, bool) {
 }
 
 impl Viewer {
-    pub fn open(path: &Path) -> std::io::Result<Viewer> {
+    /// 先頭 `limit` バイトまで読んで表示する
+    pub fn open(path: &Path, limit: u64) -> std::io::Result<Viewer> {
         use std::io::Read;
         let f = std::fs::File::open(path)?;
         let total = f.metadata()?.len();
-        let mut data = Vec::new();
-        f.take(MAX_READ).read_to_end(&mut data)?;
+        let mut data = Vec::with_capacity(total.min(limit) as usize);
+        f.take(limit).read_to_end(&mut data)?;
         Ok(Viewer::from_bytes(path.to_path_buf(), data, total))
     }
 
@@ -133,7 +135,8 @@ impl Viewer {
             data,
             enc,
             bom,
-            lines: Vec::new(),
+            text: String::new(),
+            starts: Vec::new(),
             top: 0,
             left: 0,
             height: 20,
@@ -150,7 +153,9 @@ impl Viewer {
     fn decode(&mut self) {
         let text: String = match self.enc {
             Enc::Hex => {
-                self.lines = hex_lines(&self.data);
+                self.text = String::new();
+                self.starts = Vec::new();
+                self.top = self.top.min(self.line_count().saturating_sub(1));
                 return;
             }
             Enc::Utf8 => {
@@ -162,14 +167,44 @@ impl Viewer {
             Enc::Utf16Le => encoding_rs::UTF_16LE.decode(&self.data).0.into_owned(),
             Enc::Utf16Be => encoding_rs::UTF_16BE.decode(&self.data).0.into_owned(),
         };
-        self.lines = text
-            .split('\n')
-            .map(|l| expand_tabs(l.strip_suffix('\r').unwrap_or(l)))
-            .collect();
-        if self.lines.len() > 1 && self.lines.last().map(|s| s.is_empty()).unwrap_or(false) {
-            self.lines.pop();
+        // 行の先頭位置だけを数えておく（行ごとの文字列はその行を表示するときに作る）
+        let mut starts = Vec::with_capacity(text.len() / 40 + 1);
+        starts.push(0);
+        starts.extend(text.bytes().enumerate().filter(|(_, b)| *b == b'\n').map(|(i, _)| i + 1));
+        // 最後が改行で終わるなら、その後ろの空行は数えない
+        if starts.len() > 1 && *starts.last().unwrap() == text.len() {
+            starts.pop();
         }
-        self.top = self.top.min(self.lines.len().saturating_sub(1));
+        self.text = text;
+        self.starts = starts;
+        self.top = self.top.min(self.line_count().saturating_sub(1));
+    }
+
+    /// 読み込んだ大きさ（バイト）
+    #[cfg(test)]
+    pub fn loaded_len(&self) -> usize {
+        self.data.len()
+    }
+
+    fn line_count(&self) -> usize {
+        match self.enc {
+            Enc::Hex => self.data.len().div_ceil(16).max(1),
+            _ => self.starts.len(),
+        }
+    }
+
+    /// 表示する 1 行（タブは展開済み）
+    fn line(&self, i: usize) -> String {
+        if self.enc == Enc::Hex {
+            let off = i * 16;
+            let end = (off + 16).min(self.data.len());
+            return hex_line(off, &self.data[off.min(end)..end]);
+        }
+        let Some(&s) = self.starts.get(i) else { return String::new() };
+        let e = self.starts.get(i + 1).map(|&n| n - 1).unwrap_or(self.text.len());
+        let l = &self.text[s..e.max(s)];
+        let l = l.strip_suffix('\n').unwrap_or(l);
+        expand_tabs(l.strip_suffix('\r').unwrap_or(l))
     }
 
     /// 戻り値 false でビューア終了
@@ -242,7 +277,7 @@ impl Viewer {
     }
 
     fn goto_line(&mut self, i: usize) {
-        self.top = i.min(self.lines.len().saturating_sub(1));
+        self.top = i.min(self.line_count().saturating_sub(1));
     }
 
     /// 仮想キー。処理したら true（対応する WM_CHAR は捨てる）
@@ -299,7 +334,7 @@ impl Viewer {
     }
 
     fn max_top(&self) -> usize {
-        self.lines.len().saturating_sub(self.height.max(1))
+        self.line_count().saturating_sub(self.height.max(1))
     }
 
     fn find_next(&mut self, back: bool) {
@@ -307,12 +342,9 @@ impl Viewer {
             return;
         }
         let needle = self.search.to_lowercase();
-        let n = self.lines.len();
-        let found = if back {
-            (0..self.top).rev().find(|&i| self.lines[i].to_lowercase().contains(&needle))
-        } else {
-            (self.top + 1..n).find(|&i| self.lines[i].to_lowercase().contains(&needle))
-        };
+        let n = self.line_count();
+        let hit = |i: usize| self.line(i).to_lowercase().contains(&needle);
+        let found = if back { (0..self.top).rev().find(|&i| hit(i)) } else { (self.top + 1..n).find(|&i| hit(i)) };
         match found {
             Some(i) => self.top = i.min(self.max_top().max(i)),
             None => self.message = format!("「{}」は見つかりません", self.search),
@@ -326,7 +358,7 @@ impl Viewer {
         g.clear(attr::NORMAL);
         // ヘッダ
         g.fill(0, 0, cols, ' ', attr::HEADER);
-        let total_lines = self.lines.len().max(1);
+        let total_lines = self.line_count().max(1);
         let pct = ((self.top + self.height).min(total_lines) * 100) / total_lines;
         let right = format!(
             " {}  {}/{}行 {:>3}% ",
@@ -336,17 +368,22 @@ impl Viewer {
             pct
         );
         let rw = crate::grid::str_width(&right);
-        let title = format!(" {}{}", crate::fsutil::disp_path(&self.path), if self.truncated { " (先頭64MBのみ)" } else { "" });
+        let part = if self.truncated {
+            format!(" (先頭 {} / {} のみ)", size_text(self.data.len() as u64), size_text(self.total))
+        } else {
+            String::new()
+        };
+        let title = format!(" {}{}", crate::fsutil::disp_path(&self.path), part);
         let tw = cols.saturating_sub(rw);
         g.put(0, 0, &crate::grid::truncate_left(&title, tw), attr::HEADER, tw);
         g.put(cols.saturating_sub(rw), 0, &right, attr::HEADER, rw);
         // 本文
         for row in 0..self.height {
             let li = self.top + row;
-            if li >= self.lines.len() {
+            if li >= self.line_count() {
                 break;
             }
-            draw_line_scrolled(g, 1 + row, &self.lines[li], self.left, cols);
+            draw_line_scrolled(g, 1 + row, &self.line(li), self.left, cols);
         }
         // フッタ
         let y = rows - 1;
@@ -363,7 +400,6 @@ impl Viewer {
         } else if !self.message.is_empty() {
             g.put(0, y, &self.message, attr::ERROR, cols);
         } else {
-            let _ = self.total;
             g.put(0, y, " F/^:次検索 B/\\:前検索 n/N:再検索  L:文字コード  Tab:16進  ^T/^B:先頭/最後  ^N:行指定  ^M/^J:行マーク/戻る  Esc:戻る", attr::HELP, cols);
         }
     }
@@ -414,26 +450,91 @@ fn expand_tabs(s: &str) -> String {
     out
 }
 
-fn hex_lines(data: &[u8]) -> Vec<String> {
-    data.chunks(16)
-        .enumerate()
-        .map(|(i, c)| {
-            let mut s = format!("{:08X}  ", i * 16);
-            for j in 0..16 {
-                if j < c.len() {
-                    s.push_str(&format!("{:02X} ", c[j]));
-                } else {
-                    s.push_str("   ");
-                }
-                if j == 7 {
-                    s.push(' ');
-                }
-            }
+/// 16 進表示の 1 行（`off` はファイル内の位置、`c` は最大 16 バイト）
+fn hex_line(off: usize, c: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut s = String::with_capacity(80);
+    s.push_str(&format!("{:08X}  ", off));
+    for j in 0..16 {
+        if let Some(&b) = c.get(j) {
+            s.push(HEX[(b >> 4) as usize] as char);
+            s.push(HEX[(b & 15) as usize] as char);
             s.push(' ');
-            for b in c {
-                s.push(if (0x20..0x7f).contains(b) { *b as char } else { '.' });
-            }
-            s
-        })
-        .collect()
+        } else {
+            s.push_str("   ");
+        }
+        if j == 7 {
+            s.push(' ');
+        }
+    }
+    s.push(' ');
+    for b in c {
+        s.push(if (0x20..0x7f).contains(b) { *b as char } else { '.' });
+    }
+    s
+}
+
+/// 見出し用の大きさ（例: 64MB）
+fn size_text(n: u64) -> String {
+    format!("{}B", crate::fsutil::human(n))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lines(v: &Viewer) -> Vec<String> {
+        (0..v.line_count()).map(|i| v.line(i)).collect()
+    }
+
+    #[test]
+    fn text_lines_are_split_on_demand() {
+        let v = Viewer::from_bytes("a.txt".into(), b"one\r\ntwo\tx\n\nlast\n".to_vec(), 17);
+        assert_eq!(lines(&v), vec!["one", "two     x", "", "last"]);
+        let v = Viewer::from_bytes("a.txt".into(), b"no newline".to_vec(), 10);
+        assert_eq!(lines(&v), vec!["no newline"]);
+        let v = Viewer::from_bytes("a.txt".into(), Vec::new(), 0);
+        assert_eq!(lines(&v), vec![""]);
+        let v = Viewer::from_bytes("a.txt".into(), b"\n".to_vec(), 1);
+        assert_eq!(lines(&v), vec![""]);
+        // Shift_JIS
+        let v = Viewer::from_bytes("a.txt".into(), b"\x82\xa0\x82\xa2\r\n\x82\xa4".to_vec(), 8);
+        assert_eq!(lines(&v), vec!["あい", "う"]);
+    }
+
+    #[test]
+    fn hex_lines_are_made_on_demand() {
+        let data: Vec<u8> = (0u8..20).collect();
+        let mut v = Viewer::from_bytes("a.bin".into(), data, 20);
+        assert!(v.enc == Enc::Hex);
+        assert_eq!(v.line_count(), 2);
+        assert_eq!(
+            v.line(0),
+            "00000000  00 01 02 03 04 05 06 07  08 09 0A 0B 0C 0D 0E 0F  ................"
+        );
+        assert_eq!(v.line(1), format!("00000010  10 11 12 13{}  ....", " ".repeat(37)));
+        // 検索は行を作りながら探す
+        v.search = "00000010".into();
+        v.find_next(false);
+        assert_eq!(v.top, 1);
+    }
+
+    /// 64MB でもすぐ開ける（以前は 16 進で数秒かかっていた）
+    #[test]
+    fn large_data_opens_quickly() {
+        let mut data = Vec::with_capacity(64 << 20);
+        while data.len() < 64 << 20 {
+            data.extend_from_slice(b"the quick brown fox jumps over the lazy dog\tline\r\n");
+        }
+        let t = std::time::Instant::now();
+        let n = data.len() as u64;
+        let v = Viewer::from_bytes("big.txt".into(), data, n);
+        assert!(v.line_count() > 1_000_000);
+        let bin: Vec<u8> = (0..64u32 << 20).map(|i| (i * 7) as u8).collect();
+        let v2 = Viewer::from_bytes("big.bin".into(), bin, 64 << 20);
+        assert!(v2.enc == Enc::Hex);
+        assert_eq!(v2.line_count(), 4 << 20);
+        // 時間は環境で変わるので余裕を持たせる（以前の作りでは 16 進だけで 7 秒以上）
+        assert!(t.elapsed() < std::time::Duration::from_secs(5), "{:?}", t.elapsed());
+    }
 }

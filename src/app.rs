@@ -57,6 +57,8 @@ enum MenuPurpose {
     Sort,
     Drive,
     Clip,
+    /// 上限より大きいファイルの開き方
+    Large(PathBuf),
 }
 
 struct MenuItem {
@@ -520,7 +522,7 @@ impl App {
         let Some(&i) = a.files.get(&e.name) else { return };
         let it = &a.items[i];
         let shown = it.parts.iter().fold(a.path.clone(), |p, c| p.join(c));
-        match crate::ops::read_archive_entry(&a.path, it.index, crate::viewer::MAX_READ) {
+        match crate::ops::read_archive_entry(&a.path, it.index, self.view_limit()) {
             Ok((data, total)) => self.viewer = Some(Viewer::from_bytes(shown, data, total)),
             Err(err) => self.set_error(format!("{}: {}", e.disp, err)),
         }
@@ -1365,9 +1367,45 @@ impl App {
         if self.arc.is_some() {
             return self.arc_view(&e);
         }
-        match Viewer::open(&self.cwd.join(&e.name)) {
+        let p = self.cwd.join(&e.name);
+        let limit = self.view_limit();
+        if e.size > limit {
+            match self.cfg.view_large.as_str() {
+                "ask" => {
+                    let items = vec![
+                        MenuItem { key: 'H', label: format!("先頭 {}MB だけ表示", self.cfg.view_limit_mb) },
+                        MenuItem { key: 'E', label: "エディタで開く".into() },
+                        MenuItem { key: 'Z', label: "関連付けで開く".into() },
+                    ];
+                    let title = format!("大きいファイル（{}）", crate::fsutil::human(e.size));
+                    self.modal = Some(Modal::Menu { title, items, sel: 0, purpose: MenuPurpose::Large(p) });
+                    return;
+                }
+                "editor" => return self.open_in_editor(&p),
+                "assoc" => return self.shell_open(&p, None),
+                _ => {}
+            }
+        }
+        self.view_file(&p, &e.disp);
+    }
+
+    /// テキストビューアで読む上限（バイト）
+    fn view_limit(&self) -> u64 {
+        self.cfg.view_limit_mb.clamp(1, 2048) << 20
+    }
+
+    fn view_file(&mut self, p: &Path, disp: &str) {
+        match Viewer::open(p, self.view_limit()) {
             Ok(v) => self.viewer = Some(v),
-            Err(err) => self.set_error(format!("{}: {}", e.disp, err)),
+            Err(err) => self.set_error(format!("{}: {}", disp, err)),
+        }
+    }
+
+    fn open_in_editor(&mut self, p: &Path) {
+        let editor = self.cfg.editor.clone();
+        let param = format!("\"{}\"", disp_path(p));
+        if let Err(err) = crate::shell_execute(self.hwnd, None, &editor, Some(&param), &self.cwd) {
+            self.set_error(format!("エディタ {} を起動できません: {}", editor, err));
         }
     }
 
@@ -1380,11 +1418,7 @@ impl App {
             return;
         }
         let p = self.cwd.join(&e.name);
-        let editor = self.cfg.editor.clone();
-        let param = format!("\"{}\"", disp_path(&p));
-        if let Err(err) = crate::shell_execute(self.hwnd, None, &editor, Some(&param), &self.cwd) {
-            self.set_error(format!("エディタ {} を起動できません: {}", editor, err));
-        }
+        self.open_in_editor(&p);
     }
 
     /// Z / Shift+X: 関連付けで開く
@@ -2200,6 +2234,15 @@ impl App {
                     Err(e) => self.set_error(e),
                 }
             }
+            MenuPurpose::Large(p) => {
+                let disp = disp_path(&p);
+                match item.key {
+                    'H' => self.view_file(&p, &disp),
+                    'E' => self.open_in_editor(&p),
+                    'Z' => self.shell_open(&p, None),
+                    _ => {}
+                }
+            }
             MenuPurpose::Drive => {
                 let p = self.drive_dirs.get(&item.key).cloned().unwrap_or_else(|| PathBuf::from(format!("{}:\\", item.key)));
                 if self.chdir(&p, None).is_err() {
@@ -2926,6 +2969,39 @@ mod tests {
         assert!(matches!(app.modal, Some(Modal::Confirm { purpose: ConfirmPurpose::Delete(_), .. })));
         typed(&mut app, "n");
         assert!(t.0.join("sub").exists());
+    }
+
+    /// 上限より大きいファイル：設定 view_large で開き方を変えられる
+    #[test]
+    fn large_file_handling_follows_config() {
+        let (t, mut app) = setup("large");
+        std::fs::write(t.0.join("big.log"), vec![b'x'; 3 << 19]).unwrap(); // 1.5MB
+        app.cfg.view_limit_mb = 1;
+        app.reload();
+        // head（既定）：先頭だけ表示
+        goto(&mut app, "big.log");
+        press(&mut app, VK_RETURN, false, false, Some('\r'));
+        let v = app.viewer.as_ref().expect("先頭だけ表示");
+        assert_eq!(v.loaded_len(), 1 << 20);
+        press(&mut app, VK_ESCAPE, false, false, Some('\x1b'));
+        // ask：選ぶメニューを出し、H で先頭だけ表示
+        app.cfg.view_large = "ask".into();
+        press(&mut app, VK_RETURN, false, false, Some('\r'));
+        assert!(app.viewer.is_none());
+        assert!(matches!(app.modal, Some(Modal::Menu { purpose: MenuPurpose::Large(_), .. })));
+        typed(&mut app, "h");
+        assert!(app.modal.is_none());
+        assert!(app.viewer.is_some());
+        press(&mut app, VK_ESCAPE, false, false, Some('\x1b'));
+        // V でも同じ。Esc で何もせずに戻る
+        key(&mut app, 'v');
+        assert!(matches!(app.modal, Some(Modal::Menu { purpose: MenuPurpose::Large(_), .. })));
+        press(&mut app, VK_ESCAPE, false, false, Some('\x1b'));
+        assert!(app.modal.is_none() && app.viewer.is_none());
+        // 上限以下のファイルはそのまま表示
+        goto(&mut app, "a.txt");
+        press(&mut app, VK_RETURN, false, false, Some('\r'));
+        assert!(app.modal.is_none() && app.viewer.is_some());
     }
 
     #[test]

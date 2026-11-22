@@ -19,6 +19,10 @@ pub struct Config {
     pub win_h: i32,
     /// 画像ビューアの全体表示で、ウィンドウより小さい画像を拡大するか
     pub image_enlarge: bool,
+    /// テキストビューアで読む上限（MB）。これより大きいファイルは先頭だけ読む
+    pub view_limit_mb: u64,
+    /// 上限より大きいファイルを Enter / V で開いたとき：head（先頭だけ表示）/ ask（選ぶ）/ editor / assoc（関連付け）
+    pub view_large: String,
 }
 
 impl Default for Config {
@@ -37,6 +41,8 @@ impl Default for Config {
             win_w: 0,
             win_h: 0,
             image_enlarge: false,
+            view_limit_mb: 64,
+            view_large: "head".into(),
         }
     }
 }
@@ -88,6 +94,8 @@ impl Config {
                 "win_w" => c.win_w = v.parse().unwrap_or(0),
                 "win_h" => c.win_h = v.parse().unwrap_or(0),
                 "image_enlarge" => c.image_enlarge = parse_bool(&v),
+                "view_limit_mb" => c.view_limit_mb = v.parse().unwrap_or(c.view_limit_mb).clamp(1, 2048),
+                "view_large" => c.view_large = v.to_ascii_lowercase(),
                 _ => {}
             }
         }
@@ -115,7 +123,12 @@ impl Config {
              win_w={}\r\n\
              win_h={}\r\n\
              ; 画像ビューアの全体表示で、ウィンドウより小さい画像を拡大する (true / false)\r\n\
-             image_enlarge={}\r\n",
+             image_enlarge={}\r\n\
+             ; テキストビューアで読む上限 (MB、1〜2048)\r\n\
+             view_limit_mb={}\r\n\
+             ; 上限より大きいファイルを Enter / V で開いたとき\r\n\
+             ;   head = 先頭だけ表示 / ask = その都度選ぶ / editor = エディタで開く / assoc = 関連付けで開く\r\n\
+             view_large={}\r\n",
             self.font,
             self.font_size,
             self.editor,
@@ -128,7 +141,9 @@ impl Config {
             self.last_dir,
             self.win_w,
             self.win_h,
-            self.image_enlarge
+            self.image_enlarge,
+            self.view_limit_mb,
+            self.view_large
         );
         // 一時ファイルに書いてから置き換え（書き込み途中で壊れないように）
         let tmp = p.with_extension("ini.tmp");
