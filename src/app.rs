@@ -13,6 +13,7 @@ use crate::fsutil::{self, disp_path, Entry, SortKey};
 use crate::grid::{attr, fit_name, str_width, truncate, truncate_left, Grid};
 use crate::lineedit::{EditResult, LineEdit};
 use crate::ops::{archive_format, Answer, ArcItem, ArchiveFormat, Job, JobKind, Question, Resolution, UnpackSel};
+use crate::picture::{is_image, Picture};
 use crate::viewer::Viewer;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -78,6 +79,29 @@ pub enum Outcome {
     Quit,
 }
 
+/// 画像ビューアで見る画像の場所
+enum ImgSrc {
+    File(PathBuf),
+    /// 書庫の中（書庫, 書庫の中の順番）
+    Arc(PathBuf, usize),
+}
+
+/// 画像ビューア（今の一覧にある画像を順に見る）
+struct ImageView {
+    /// 見出しに出す名前と場所
+    list: Vec<(String, ImgSrc)>,
+    pos: usize,
+    pic: Option<std::rc::Rc<Picture>>,
+    err: Option<String>,
+    bytes: u64,
+    /// 等倍表示（false は全体表示）
+    actual: bool,
+    pan: (f32, f32),
+}
+
+/// 読み込む画像ファイルの上限
+const MAX_IMAGE_FILE: u64 = 512 * 1024 * 1024;
+
 /// 書庫（zip / lzh）の中を一覧しているときの状態（読むだけ）
 struct ArcView {
     /// 書庫のパス（cwd の中のファイル）
@@ -124,6 +148,8 @@ pub struct App {
     rename_queue: Vec<OsString>,
     /// 書庫の中を一覧中
     arc: Option<ArcView>,
+    /// 画像ビューア
+    image: Option<ImageView>,
     // レイアウト（マウス用に保持）
     list_y: usize,
     list_h: usize,
@@ -174,6 +200,7 @@ impl App {
             reorder: Vec::new(),
             rename_queue: Vec::new(),
             arc: None,
+            image: None,
             list_y: LIST_Y,
             list_h: 1,
             col_w: 1,
@@ -185,6 +212,9 @@ impl App {
     }
 
     pub fn title(&self) -> String {
+        if let Some(iv) = &self.image {
+            return format!("{} - fdmodoki", iv.list[iv.pos].0);
+        }
         format!("{} - fdmodoki", self.place())
     }
 
@@ -464,6 +494,170 @@ impl App {
         }
     }
 
+    // ------------------------------------------------------------ image view
+
+    /// Enter: カーソル位置の画像を表示する。今の一覧の画像を ←→ などで順に見られる
+    fn open_image(&mut self) {
+        let mut list = Vec::new();
+        let mut pos = 0;
+        for (i, e) in self.entries.iter().enumerate() {
+            if e.is_dir || !is_image(&e.disp) {
+                continue;
+            }
+            let item = match &self.arc {
+                Some(a) => match a.files.get(&e.name) {
+                    Some(&k) => {
+                        let it = &a.items[k];
+                        let shown = it.parts.iter().fold(a.path.clone(), |p, c| p.join(c));
+                        (disp_path(&shown), ImgSrc::Arc(a.path.clone(), it.index))
+                    }
+                    None => continue,
+                },
+                None => {
+                    let p = self.cwd.join(&e.name);
+                    (disp_path(&p), ImgSrc::File(p))
+                }
+            };
+            if i == self.cursor {
+                pos = list.len();
+            }
+            list.push(item);
+        }
+        if list.is_empty() {
+            return;
+        }
+        self.image = Some(ImageView { list, pos, pic: None, err: None, bytes: 0, actual: false, pan: (0.5, 0.5) });
+        self.image_load();
+    }
+
+    fn image_load(&mut self) {
+        let Some(iv) = self.image.as_mut() else { return };
+        let (name, src) = &iv.list[iv.pos];
+        let data: Result<Vec<u8>, String> = match src {
+            ImgSrc::File(p) => (|| {
+                use std::io::Read;
+                let f = std::fs::File::open(p).map_err(|e| e.to_string())?;
+                let len = f.metadata().map_err(|e| e.to_string())?.len();
+                if len > MAX_IMAGE_FILE {
+                    return Err(format!("大きすぎるため表示しません（{} バイト）", fsutil::commas(len)));
+                }
+                let mut v = Vec::with_capacity(len as usize);
+                f.take(MAX_IMAGE_FILE).read_to_end(&mut v).map_err(|e| e.to_string())?;
+                Ok(v)
+            })(),
+            ImgSrc::Arc(archive, index) => match crate::ops::read_archive_entry(archive, *index, MAX_IMAGE_FILE + 1) {
+                Ok((_, total)) if total > MAX_IMAGE_FILE => Err(format!("大きすぎるため表示しません（{} バイト）", fsutil::commas(total))),
+                Ok((d, _)) => Ok(d),
+                Err(e) => Err(e),
+            },
+        };
+        iv.bytes = data.as_ref().map(|d| d.len() as u64).unwrap_or(0);
+        iv.pan = (0.5, 0.5);
+        match data.and_then(|d| Picture::decode(name, &d)) {
+            Ok(p) => {
+                iv.pic = Some(std::rc::Rc::new(p));
+                iv.err = None;
+            }
+            Err(e) => {
+                iv.pic = None;
+                iv.err = Some(e);
+            }
+        }
+    }
+
+    /// 前後の画像へ（端では止まる）
+    fn image_step(&mut self, d: isize) {
+        let Some(iv) = self.image.as_mut() else { return };
+        let n = iv.list.len() as isize;
+        let p = (iv.pos as isize + d).clamp(0, n - 1) as usize;
+        if p != iv.pos {
+            iv.pos = p;
+            self.image_load();
+        }
+    }
+
+    fn image_close(&mut self) {
+        let Some(iv) = self.image.take() else { return };
+        // 最後に見た画像にカーソルを合わせる
+        let name = match &iv.list[iv.pos].1 {
+            ImgSrc::File(p) => p.file_name().map(|n| n.to_os_string()),
+            ImgSrc::Arc(..) => Path::new(&iv.list[iv.pos].0).file_name().map(|n| n.to_os_string()),
+        };
+        if let Some(i) = name.and_then(|n| self.entries.iter().position(|e| e.name == n)) {
+            self.cursor = i;
+        }
+    }
+
+    /// 画像ビューアのキー。処理したら true
+    fn image_vk(&mut self, vk: u16, shift: bool) -> bool {
+        let Some(iv) = self.image.as_mut() else { return false };
+        let step = if shift { 0.5 } else { 0.1 };
+        let pan = |v: &mut f32, d: f32| *v = (*v + d).clamp(0.0, 1.0);
+        match vk {
+            VK_ESCAPE | VK_RETURN => self.image_close(),
+            _ if vk == 'Q' as u16 => self.image_close(),
+            VK_NEXT | VK_SPACE => self.image_step(1),
+            VK_PRIOR | VK_BACK => self.image_step(-1),
+            VK_HOME => self.image_step(isize::MIN / 2),
+            VK_END => self.image_step(isize::MAX / 2),
+            // 等倍表示では矢印で表示位置を動かし、全体表示では前後の画像へ
+            VK_LEFT if iv.actual => pan(&mut iv.pan.0, -step),
+            VK_RIGHT if iv.actual => pan(&mut iv.pan.0, step),
+            VK_UP if iv.actual => pan(&mut iv.pan.1, -step),
+            VK_DOWN if iv.actual => pan(&mut iv.pan.1, step),
+            VK_LEFT | VK_UP => self.image_step(-1),
+            VK_RIGHT | VK_DOWN => self.image_step(1),
+            _ if vk == '1' as u16 || vk == 'Z' as u16 || vk == VK_NUMPAD1 => {
+                iv.actual = !iv.actual;
+                iv.pan = (0.5, 0.5);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn draw_image(&mut self, g: &mut Grid) {
+        let Some(iv) = self.image.as_ref() else { return };
+        let (cols, rows) = (g.cols, g.rows);
+        g.clear(attr::NORMAL);
+        g.fill(0, 0, cols, ' ', attr::HEADER);
+        let count = format!(" {}/{} ", iv.pos + 1, iv.list.len());
+        let cw = str_width(&count);
+        let title = format!(" {}", iv.list[iv.pos].0);
+        g.put(0, 0, &truncate_left(&title, cols.saturating_sub(cw)), attr::HEADER, cols.saturating_sub(cw));
+        g.put(cols.saturating_sub(cw), 0, &count, attr::HEADER, cw);
+        let info = match &iv.pic {
+            Some(p) => format!(
+                " {} × {}{}  {}  {} バイト  [{}]",
+                p.w,
+                p.h,
+                if p.aspect > 1 { "（縦 2 倍）" } else { "" },
+                p.format,
+                fsutil::commas(iv.bytes),
+                if iv.actual { "等倍" } else { "全体" }
+            ),
+            None => String::new(),
+        };
+        let keys = " ←→ Space BS:前後  1 / Z:等倍⇔全体  Esc:戻る ";
+        let y = rows.saturating_sub(1);
+        g.fill(0, y, cols, ' ', attr::INFO);
+        let kw = str_width(keys);
+        g.put(0, y, &info, attr::INFO, cols.saturating_sub(kw));
+        if kw < cols {
+            g.put(cols - kw, y, keys, attr::DIM, kw);
+        }
+        if let Some(e) = &iv.err {
+            let msg = format!("表示できません: {}", e);
+            let w = str_width(&msg).min(cols);
+            g.put((cols - w) / 2, rows / 2, &msg, attr::ERROR, cols);
+        }
+        if let Some(p) = &iv.pic {
+            if rows > 2 {
+                g.picture = Some(crate::grid::PicArea { pic: p.clone(), x: 0, y: 1, w: cols, h: rows - 2, actual: iv.actual, pan: iv.pan });
+            }
+        }
+    }
+
     /// 書庫の中では使えない操作なら true（メッセージを出す）
     fn arc_blocked(&mut self) -> bool {
         if self.arc.is_some() {
@@ -611,6 +805,10 @@ impl App {
         if std::mem::take(&mut self.eat_char) {
             return Outcome::None;
         }
+        if self.image.is_some() {
+            // 操作はすべて WM_KEYDOWN で受け取る
+            return Outcome::None;
+        }
         if let Some(v) = self.viewer.as_mut() {
             if !v.key_char(c) {
                 self.viewer = None;
@@ -636,6 +834,12 @@ impl App {
 
     pub fn on_vk(&mut self, vk: u16, ctrl: bool, shift: bool, alt: bool) -> Outcome {
         self.eat_char = false;
+        if self.image.is_some() {
+            if self.image_vk(vk, shift) {
+                self.eat_char = makes_char(vk);
+            }
+            return Outcome::None;
+        }
         if let Some(v) = self.viewer.as_mut() {
             if v.key_vk(vk, ctrl, shift) {
                 self.eat_char = makes_char(vk);
@@ -1091,7 +1295,7 @@ impl App {
         }
     }
 
-    /// Enter: ディレクトリなら入る。zip / lzh は中の一覧へ。ファイルは閲覧（画像・動画・音声・その他の書庫は関連付けで開く）
+    /// Enter: ディレクトリなら入る。zip / lzh は中の一覧へ、画像は画像ビューアへ。ファイルは閲覧（動画・音声・その他の書庫などは関連付けで開く）
     fn cmd_enter(&mut self) {
         let Some(e) = self.cur().cloned() else { return };
         if e.is_parent {
@@ -1103,11 +1307,15 @@ impl App {
                 self.reorder.clear();
                 self.top = 0;
                 self.arc_show(None, false);
+            } else if is_image(&e.disp) {
+                self.open_image();
             } else {
                 self.arc_view(&e);
             }
         } else if e.is_dir {
             self.go(self.cwd.join(&e.name), None);
+        } else if is_image(&e.disp) {
+            self.open_image();
         } else if matches!(archive_format(&e.disp), Some(ArchiveFormat::Zip | ArchiveFormat::Lha)) {
             self.enter_archive(&e.name);
         } else if open_kind(&e.disp) == OpenKind::Text {
@@ -2006,7 +2214,7 @@ impl App {
     // ------------------------------------------------------------ mouse
 
     pub fn on_click(&mut self, col: usize, row: usize, double: bool, right: bool) {
-        if self.viewer.is_some() || self.modal.is_some() || self.job.is_some() {
+        if self.viewer.is_some() || self.image.is_some() || self.modal.is_some() || self.job.is_some() {
             return;
         }
         if row < self.list_y || row >= self.list_y + self.list_h || self.col_w == 0 {
@@ -2031,6 +2239,10 @@ impl App {
     }
 
     pub fn on_wheel(&mut self, lines: isize) {
+        if self.image.is_some() {
+            self.image_step(if lines > 0 { 1 } else { -1 });
+            return;
+        }
         if let Some(v) = self.viewer.as_mut() {
             v.scroll(lines);
             return;
@@ -2045,6 +2257,10 @@ impl App {
     // ------------------------------------------------------------ drawing
 
     pub fn draw(&mut self, g: &mut Grid) {
+        if self.image.is_some() {
+            self.draw_image(g);
+            return;
+        }
         if let Some(v) = self.viewer.as_mut() {
             v.draw(g);
             return;
@@ -2464,7 +2680,8 @@ R  F5         名前変更（マークしてあれば連続して変更）
 K  Shift+F5   ディレクトリ作成       N  新しい空のファイル
 P  Shift+F10  圧縮（.zip / .lzh）     U  F10  解凍（zip lzh 7z rar tar cab iso など）
 E  Shift+F8   エディタで編集         Shift+Enter  同じ
-V  Shift+F9   テキスト表示           Enter  閲覧（画像・音声などは関連付け）
+V  Shift+F9   テキスト表示           Enter  閲覧（動画・音声などは関連付け）
+Enter（画像の上で）  画像ビューア（←→ Space BS:前後  1 / Z:等倍⇔全体  Esc:戻る。MAG にも対応）
 Enter（zip / lzh の上で）  書庫の中を一覧（V / Enter で表示、C / U でマークしたものを解凍、BS で戻る）
 Z  Shift+X    関連付けで開く         Alt+Enter  プロパティ
 X  F2         引数付きコマンドライン実行
@@ -2988,6 +3205,89 @@ mod tests {
         goto(&mut app, "a.txt");
         key(&mut app, '\r');
         assert!(app.arc.is_none() && app.viewer.is_some());
+    }
+
+    fn png_bytes(w: u32, h: u32) -> Vec<u8> {
+        let img = image::RgbaImage::from_pixel(w, h, image::Rgba([10, 20, 30, 255]));
+        let mut buf = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(img).write_to(&mut buf, image::ImageFormat::Png).unwrap();
+        buf.into_inner()
+    }
+
+    #[test]
+    fn image_viewer_keys() {
+        let (t, mut app) = setup("img");
+        // setup の pic.png は中身が画像ではない
+        std::fs::write(t.0.join("p1.png"), png_bytes(30, 20)).unwrap();
+        let idx: Vec<u8> = (0..16 * 8).map(|i| (i % 16) as u8).collect();
+        let pal: Vec<[u8; 3]> = (0..16).map(|i| [i as u8 * 16, 0, 0]).collect();
+        std::fs::write(t.0.join("p2.mag"), crate::picture::tests::encode_mag(16, 8, &idx, &pal, false, true)).unwrap();
+        app.reload();
+        goto(&mut app, "p1.png");
+        key(&mut app, '\r');
+        assert!(app.image.is_some());
+        let iv = app.image.as_ref().unwrap();
+        assert_eq!(iv.list.len(), 3, "{:?}", iv.list.iter().map(|x| &x.0).collect::<Vec<_>>());
+        let mut g = Grid::new(100, 30);
+        app.draw(&mut g);
+        let pa = g.picture.as_ref().expect("画像を描く領域");
+        assert_eq!((pa.pic.w, pa.pic.h, pa.y, pa.h, pa.actual), (30, 20, 1, 28, false));
+        assert!(app.title().contains("p1.png"));
+        let sc = screen(&mut app);
+        assert!(sc.contains("30 × 20") && sc.contains("PNG") && sc.contains("1/3"), "{}", sc);
+        // → で次（MAG）。1 で等倍、等倍では → で表示位置が動く
+        press(&mut app, VK_RIGHT, false, false, None);
+        let sc = screen(&mut app);
+        assert!(sc.contains("MAG 16色") && sc.contains("縦 2 倍") && sc.contains("2/3"), "{}", sc);
+        press(&mut app, '1' as u16, false, false, Some('1'));
+        assert!(app.image.as_ref().unwrap().actual);
+        press(&mut app, VK_RIGHT, false, false, None);
+        let iv = app.image.as_ref().unwrap();
+        assert_eq!(iv.pos, 1);
+        assert!(iv.pan.0 > 0.5);
+        // Space で次（読めない画像はメッセージ）、さらに次は無い（端で止まる）
+        press(&mut app, VK_SPACE, false, false, Some(' '));
+        press(&mut app, VK_SPACE, false, false, Some(' '));
+        let iv = app.image.as_ref().unwrap();
+        assert_eq!((iv.pos, iv.pic.is_none()), (2, true));
+        assert!(screen(&mut app).contains("表示できません"));
+        // BS で戻る。Esc で一覧へ戻り、最後に見た画像にカーソル
+        press(&mut app, VK_BACK, false, false, Some('\x08'));
+        press(&mut app, VK_ESCAPE, false, false, Some('\x1b'));
+        assert!(app.image.is_none() && app.modal.is_none());
+        assert_eq!(app.cur().unwrap().disp, "p2.mag");
+        // 画像でないファイルは従来どおり
+        goto(&mut app, "a.txt");
+        key(&mut app, '\r');
+        assert!(app.image.is_none() && app.viewer.is_some());
+        press(&mut app, VK_ESCAPE, false, false, Some('\x1b'));
+
+        // 書庫の中の画像
+        {
+            use std::io::Write;
+            let f = std::fs::File::create(t.0.join("img.zip")).unwrap();
+            let mut z = zip::ZipWriter::new(f);
+            let o = zip::write::SimpleFileOptions::default();
+            z.start_file("in/写真.png", o).unwrap();
+            z.write_all(&png_bytes(7, 9)).unwrap();
+            z.start_file("in/memo.txt", o).unwrap();
+            z.write_all(b"memo").unwrap();
+            z.finish().unwrap();
+        }
+        app.reload();
+        goto(&mut app, "img.zip");
+        key(&mut app, '\r');
+        goto(&mut app, "in");
+        key(&mut app, '\r');
+        goto(&mut app, "写真.png");
+        key(&mut app, '\r');
+        let iv = app.image.as_ref().expect("書庫の中の画像");
+        assert_eq!(iv.list.len(), 1);
+        assert_eq!(iv.pic.as_ref().map(|p| (p.w, p.h)), Some((7, 9)));
+        assert!(app.title().contains(r"img.zip\in\写真.png"));
+        press(&mut app, VK_RETURN, false, false, Some('\r'));
+        assert!(app.image.is_none() && app.arc.is_some());
+        assert_eq!(app.cur().unwrap().disp, "写真.png");
     }
 
     #[test]

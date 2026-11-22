@@ -73,11 +73,26 @@ pub struct Grid {
     pub cells: Vec<Cell>,
     /// IME 変換ウィンドウ / キャレット位置 (col,row)
     pub caret: Option<(usize, usize)>,
+    /// 文字の上に描く画像（画像ビューア）
+    pub picture: Option<PicArea>,
+}
+
+/// 画像を描く領域（セル単位）と表示方法
+pub struct PicArea {
+    pub pic: std::rc::Rc<crate::picture::Picture>,
+    pub x: usize,
+    pub y: usize,
+    pub w: usize,
+    pub h: usize,
+    /// true: 等倍、false: 領域に合わせて拡大縮小
+    pub actual: bool,
+    /// 等倍で領域に収まらないときの表示位置（0.0〜1.0、横・縦）
+    pub pan: (f32, f32),
 }
 
 impl Grid {
     pub fn new(cols: usize, rows: usize) -> Self {
-        Grid { cols, rows, cells: vec![Cell::default(); cols * rows], caret: None }
+        Grid { cols, rows, cells: vec![Cell::default(); cols * rows], caret: None, picture: None }
     }
 
     pub fn resize(&mut self, cols: usize, rows: usize) {
@@ -91,6 +106,7 @@ impl Grid {
             *c = Cell { ch: ' ', attr: a, cont: false };
         }
         self.caret = None;
+        self.picture = None;
     }
 
     pub fn fill(&mut self, x: usize, y: usize, w: usize, ch: char, a: Attr) {

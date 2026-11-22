@@ -7,6 +7,7 @@ mod fsutil;
 mod grid;
 mod lineedit;
 mod ops;
+mod picture;
 mod viewer;
 
 use std::cell::RefCell;
@@ -321,6 +322,9 @@ impl Renderer {
             for (x, y, ch, a) in boxes {
                 self.draw_box(mem, x, y, ch, rgb(PALETTE[a as usize].0));
             }
+            if let Some(pa) = &g.picture {
+                self.draw_picture(mem, pa);
+            }
             // キャレット
             if let Some((cx, cy)) = g.caret {
                 let r = RECT {
@@ -339,6 +343,36 @@ impl Renderer {
             DeleteObject(bmp);
             DeleteDC(mem);
         }
+    }
+
+    /// 画像を領域に描く。縮小は自前の面積平均、拡大（とドットの縦横比）は最近傍でドットを崩さない
+    unsafe fn draw_picture(&self, dc: HDC, pa: &grid::PicArea) {
+        let pic = &pa.pic;
+        let (al, at) = (pa.x as i32 * self.cell_w, pa.y as i32 * self.cell_h);
+        let (aw, ah) = (pa.w as i32 * self.cell_w, pa.h as i32 * self.cell_h);
+        if aw <= 0 || ah <= 0 {
+            return;
+        }
+        // 表示上の大きさ（縦横比を反映）
+        let (iw, ih) = (pic.w as f64, pic.h as f64 * pic.aspect as f64);
+        let scale = if pa.actual { 1.0 } else { (aw as f64 / iw).min(ah as f64 / ih) };
+        let dw = ((iw * scale).round() as i32).max(1);
+        let dh = ((ih * scale).round() as i32).max(1);
+        let place = |d: i32, a: i32, pan: f32| if d <= a { (a - d) / 2 } else { -(((d - a) as f32 * pan.clamp(0.0, 1.0)).round() as i32) };
+        let dl = al + place(dw, aw, pa.pan.0);
+        let dt = at + place(dh, ah, pa.pan.1);
+        let (sw, sh, bits) = pic.scaled(dw as u32, dh as u32);
+        let mut bi: BITMAPINFO = std::mem::zeroed();
+        bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        bi.bmiHeader.biWidth = sw as i32;
+        bi.bmiHeader.biHeight = -(sh as i32);
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        let saved = SaveDC(dc);
+        IntersectClipRect(dc, al, at, al + aw, at + ah);
+        SetStretchBltMode(dc, COLORONCOLOR);
+        StretchDIBits(dc, dl, dt, dw, dh, 0, 0, sw as i32, sh as i32, bits.as_ptr() as *const _, &bi, DIB_RGB_COLORS, SRCCOPY);
+        RestoreDC(dc, saved);
     }
 
     unsafe fn draw_box(&self, dc: HDC, x: usize, y: usize, ch: char, color: COLORREF) {
