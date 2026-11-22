@@ -451,6 +451,34 @@ pub mod tests {
         assert!(Picture::decode("a.png", &buf.get_ref()[..40]).is_err());
     }
 
+    /// 実物の画像：$env:FDMODOKI_SAMPLE_IMAGES のフォルダ（下の階層も）の画像をすべて読み込めるか
+    #[test]
+    fn sample_images_decode() {
+        let Some(dir) = std::env::var_os("FDMODOKI_SAMPLE_IMAGES") else { return };
+        fn walk(p: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for e in std::fs::read_dir(p).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    walk(&p, out);
+                } else if is_image(&p.to_string_lossy()) {
+                    out.push(p);
+                }
+            }
+        }
+        let mut files = Vec::new();
+        walk(std::path::Path::new(&dir), &mut files);
+        assert!(!files.is_empty(), "画像がありません");
+        let mut bad = Vec::new();
+        for f in &files {
+            let data = std::fs::read(f).unwrap();
+            match Picture::decode(&f.to_string_lossy(), &data) {
+                Ok(p) => eprintln!("{}: {} x {} {}", f.display(), p.w, p.h, p.format),
+                Err(e) => bad.push(format!("{}: {}", f.display(), e)),
+            }
+        }
+        assert!(bad.is_empty(), "{:#?}", bad);
+    }
+
     #[test]
     fn shrink_averages_areas() {
         // 4×2 → 2×1：左右それぞれ 2×2 の平均

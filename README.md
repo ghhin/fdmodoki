@@ -59,6 +59,7 @@ cargo test --release
 - シンボリックリンク：作成権限（開発者モードなど）が必要
 - 別ボリューム移動：`\\localhost\C$` に接続できる必要がある
 - 実物の書庫の解凍：$env:FDMODOKI_SAMPLE_ARCHIVES='書庫を置いたフォルダ'（中の zip / lzh などをすべて解凍し、エラーが無いか確かめる）
+- 実物の画像の読み込み：$env:FDMODOKI_SAMPLE_IMAGES='画像を置いたフォルダ'（下の階層も含め、画像をすべて読み込めるか確かめる）
 
 ## キー操作（WinFD 互換）
 
