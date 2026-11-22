@@ -9,6 +9,7 @@ encoding_rs = "0.8"
 unicode-width = "0.2"
 unicode-normalization = "0.1"
 zip = { version = "9.8.1", default-features = false, features = ["deflate"] }
+delharc = "0.8"
 
 [dependencies.windows-sys]
 version = "0.61"

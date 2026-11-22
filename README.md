@@ -27,7 +27,10 @@ WinFD が長く更新されていないため、現在の Windows で安定し�
   - 結果画面で成功・失敗・スキップを分けて表示し、列挙エラーや残った移動元フォルダも報告
 - 圧縮・解凍
   - ZIP は自前で処理：作成時のファイル名は UTF-8（UTF-8 フラグ付き）、解凍時は UTF-8 でなければ Shift_JIS として読む（古い日本語 ZIP も化けない）
-  - 7z / rar / lzh / tar.gz などは Windows 標準の `tar.exe` で展開（解凍先の中の作業フォルダに展開してから配置）
+  - LHA（.lzh / .lha）も自前で処理
+    - 作成は MS-DOS の LHA でも読める形式（lh5 方式・ヘッダーレベル 1・ファイル名は Shift_JIS）。小さくならないファイルは無圧縮（lh0）で格納。Shift_JIS で表せない名前のファイルと 4GB 以上のファイルは入れずに報告
+    - 展開は lh0〜lh7 などに対応（delharc を使用）。名前は Shift_JIS として読む
+  - 7z / rar / tar.gz などは Windows 標準の `tar.exe` で展開（解凍先の中の作業フォルダに展開してから配置）
   - 既存ファイルの扱いはコピーと同じ（上書き確認・一時ファイル経由の置き換え。壊れた書庫で既存ファイルを壊さない）
   - 書庫内の危険な名前（絶対パス・`..`・ドライブ指定・`CON` などの予約名）は展開せずに報告。パスワード付き ZIP は未対応
 - 64bit ファイルサイズ、高 DPI（モニタごとの DPI）対応
@@ -69,8 +72,8 @@ cargo test --release
 | Shift+D / Shift+F4 | ディレクトリ削除 |
 | R / F5 | 名前変更（マークしてあれば連続して変更） |
 | K / Shift+F5 | ディレクトリ作成 |
-| P / Shift+F10 | 圧縮（ZIP。マークがあればマークしたものを） |
-| U / F10 | 解凍（zip 7z rar lzh lha tar tgz tar.gz tar.bz2 tar.xz cab iso など） |
+| P / Shift+F10 | 圧縮（.zip / .lzh。マークがあればマークしたものを。既定の拡張子は前回作った形式） |
+| U / F10 | 解凍（zip lzh lha 7z rar tar tgz tar.gz tar.bz2 tar.xz cab iso など） |
 | N | 新しい空のファイル |
 | E / Shift+F8 / Shift+Enter | エディタで編集 |
 | V / Shift+F9 | テキスト表示 |

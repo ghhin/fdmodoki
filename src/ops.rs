@@ -1315,6 +1315,7 @@ impl Worker {
 }
 
 mod archive;
+mod lha;
 pub use archive::{archive_format, ArchiveFormat};
 
 // ---------------------------------------------------------------------------
@@ -2254,5 +2255,239 @@ mod tests {
         // 保存できれば成功として数える
         let p = run_job(JobKind::Pack, vec![d.path("a.txt")], Some(zp.clone()), overwrite);
         assert_eq!((p.ok_files, p.ok_bytes, p.failed), (1, 1, 0), "{:?}", p.errors);
+    }
+
+    // ------------------------------------------------------------ LHA
+
+    /// 疑似乱数（再現できるように固定の種）
+    fn noise(n: usize, seed: u32) -> Vec<u8> {
+        let mut x = seed | 1;
+        (0..n)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                (x >> 24) as u8
+            })
+            .collect()
+    }
+
+    /// 書庫の全項目を delharc で読む: (生の名前, 方式, ヘッダーレベル, OS, 中身)
+    fn lha_entries(p: &Path) -> Vec<(Vec<u8>, String, u8, u8, Vec<u8>)> {
+        use std::io::Read as _;
+        let mut rd = delharc::parse_file(p).unwrap();
+        let mut v = Vec::new();
+        loop {
+            let h = rd.header().clone();
+            let mut data = Vec::new();
+            if rd.is_decoder_supported() {
+                rd.read_to_end(&mut data).unwrap();
+                assert!(rd.crc_is_ok(), "CRC {:?}", String::from_utf8_lossy(&h.filename));
+            }
+            v.push((h.filename.to_vec(), String::from_utf8_lossy(&h.compression).to_string(), h.level, h.os_type, data));
+            if !rd.next_file().unwrap() {
+                break;
+            }
+        }
+        v
+    }
+
+    #[test]
+    fn lh5_encoder_roundtrip() {
+        let d = TempDir::new("lh5");
+        let text: Vec<u8> = (0..60000).flat_map(|i| format!("行 {} の内容。The quick brown fox {}\r\n", i, i % 97).into_bytes()).collect();
+        let mut periodic = Vec::new();
+        for period in [8191usize, 8192, 8193, 300] {
+            let unit = noise(period, period as u32);
+            for _ in 0..4 {
+                periodic.extend_from_slice(&unit);
+            }
+        }
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            ("empty", vec![]),
+            ("one", b"A".to_vec()),
+            ("abc", b"abcabcabc".to_vec()),
+            ("zeros", vec![0u8; 1 << 20]),
+            ("noise", noise(300_000, 7)),
+            ("text", text),
+            ("periodic", periodic),
+            ("b8191", noise(8191, 3).repeat(2)),
+            ("b16700", vec![b'x'; 16700]),
+            ("mixed", [noise(5000, 9), vec![7u8; 70000], noise(20000, 11), b"abc".repeat(30000)].concat()),
+        ];
+        let zp = d.path("t.lzh");
+        let mut a = lha::LhaArchive::new(File::create(&zp).unwrap());
+        for (name, data) in &cases {
+            write_bytes(&d.path(name), data);
+            let mut f = File::open(d.path(name)).unwrap();
+            let n = match a.add_file(&[name.as_bytes().to_vec()], lha::dos_time(None), &mut f, &mut |_| true) {
+                Ok(n) => n,
+                Err(_) => panic!("add_file {}", name),
+            };
+            assert_eq!(n, data.len() as u64);
+        }
+        a.finish().unwrap();
+        let entries = lha_entries(&zp);
+        assert_eq!(entries.len(), cases.len());
+        for ((name, data), (raw, method, level, os, got)) in cases.iter().zip(entries) {
+            assert_eq!(raw, name.as_bytes());
+            assert_eq!(level, 1);
+            assert_eq!(os, b'M');
+            assert!(&got == data, "{}: 中身が一致しない ({} / {})", name, got.len(), data.len());
+            let compressible = matches!(*name, "zeros" | "text" | "periodic" | "b8191" | "b16700" | "mixed");
+            assert_eq!(method, if compressible { "-lh5-" } else { "-lh0-" }, "{}", name);
+        }
+        // 圧縮率の目安（テキストは 1/4 以下）
+        let (v, _) = lha::compress_to_vec(&cases[5].1);
+        assert!(v.len() * 4 < cases[5].1.len(), "{} / {}", v.len(), cases[5].1.len());
+    }
+
+    fn write_bytes(p: &Path, b: &[u8]) {
+        std::fs::write(p, b).unwrap();
+    }
+
+    #[test]
+    fn lha_pack_unpack_sjis_and_other_tools() {
+        let d = TempDir::new("lzh");
+        let src = d.path("src");
+        std::fs::create_dir_all(src.join("ソフト").join("空")).unwrap();
+        write(&src.join("表示.txt"), "表示の中身");
+        write(&src.join("ソフト").join("readme.txt"), &"README ".repeat(1000));
+        write_bytes(&src.join("ソフト").join("zero.bin"), b"");
+        write(&src.join("emoji😀.txt"), "E");
+        let old = SystemTime::now() - Duration::from_secs(86400 * 400);
+        OpenOptions::new().write(true).open(src.join("表示.txt")).unwrap().set_modified(old).unwrap();
+        let zp = d.path("古い.lzh");
+        let p = run_job(JobKind::Pack, vec![src.join("表示.txt"), src.join("ソフト"), src.join("emoji😀.txt")], Some(zp.clone()), overwrite);
+        // 絵文字は Shift_JIS で表せないので入れない（失敗として報告）
+        assert_eq!((p.ok_files, p.failed), (3, 1), "{:?}", p.errors);
+        assert!(p.errors.iter().any(|e| e.contains("Shift_JIS")), "{:?}", p.errors);
+        // 名前は Shift_JIS・区切りは「\」、空のディレクトリだけ -lhd-
+        let entries = lha_entries(&zp);
+        let sj = |s: &str| encoding_rs::SHIFT_JIS.encode(s).0.into_owned();
+        let names: Vec<&Vec<u8>> = entries.iter().map(|e| &e.0).collect();
+        for n in ["表示.txt", "ソフト\\readme.txt", "ソフト\\zero.bin", "ソフト\\空\\"] {
+            assert!(names.contains(&&sj(n)), "{} がない", n);
+        }
+        assert_eq!(entries.len(), 4);
+        assert!(entries.iter().any(|e| e.1 == "-lhd-" && e.0 == sj("ソフト\\空\\")));
+        // 自分で解凍
+        let out = d.path("out");
+        let p = run_job(JobKind::Unpack, vec![zp.clone()], Some(out.clone()), overwrite);
+        assert_eq!((p.ok_files, p.failed), (3, 0), "{:?}", p.errors);
+        assert!(p.errors.is_empty(), "{:?}", p.errors);
+        assert_eq!(read(&out.join("表示.txt")), "表示の中身");
+        assert_eq!(read(&out.join("ソフト").join("readme.txt")), "README ".repeat(1000));
+        assert_eq!(std::fs::read(out.join("ソフト").join("zero.bin")).unwrap().len(), 0);
+        assert!(out.join("ソフト").join("空").is_dir());
+        let m = std::fs::metadata(out.join("表示.txt")).unwrap().modified().unwrap();
+        let diff = m.duration_since(old).unwrap_or_else(|e| e.duration());
+        assert!(diff <= Duration::from_secs(2), "{:?}", diff);
+        // Windows 標準の tar.exe でも読める
+        let chk = d.path("tar");
+        std::fs::create_dir(&chk).unwrap();
+        let st = std::process::Command::new(tar_exe())
+            .args(["-xf", "-"])
+            .current_dir(&chk)
+            .stdin(File::open(&zp).unwrap())
+            .status()
+            .unwrap();
+        assert!(st.success());
+        assert_eq!(read(&chk.join("ソフト").join("readme.txt")), "README ".repeat(1000));
+        assert_eq!(read(&chk.join("表示.txt")), "表示の中身");
+        // 7-Zip があれば 7-Zip でも
+        if let Ok(st) = std::process::Command::new("7z")
+            .arg("x")
+            .arg("-y")
+            .arg(format!("-o{}", disp_path(&d.path("7z"))))
+            .arg(&zp)
+            .stdout(std::process::Stdio::null())
+            .status()
+        {
+            assert!(st.success());
+            assert_eq!(read(&d.path("7z").join("ソフト").join("readme.txt")), "README ".repeat(1000));
+            assert_eq!(read(&d.path("7z").join("表示.txt")), "表示の中身");
+        } else {
+            eprintln!("省略: 7z がありません");
+        }
+        assert!(d.leftovers().is_empty(), "{:?}", d.leftovers());
+    }
+
+    #[test]
+    fn lha_unpack_refuses_unsafe_names_and_broken_data() {
+        let d = TempDir::new("lzhbad");
+        write(&d.path("data.txt"), "NEWDATA!");
+        let zp = d.path("bad.lzh");
+        let mut a = lha::LhaArchive::new(File::create(&zp).unwrap());
+        for parts in [vec![b"..".to_vec(), b"evil1.txt".to_vec()], vec![b"C:".to_vec(), b"evil2.txt".to_vec()], vec![b"ok.txt".to_vec()]] {
+            let mut f = File::open(d.path("data.txt")).unwrap();
+            assert!(a.add_file(&parts, lha::dos_time(None), &mut f, &mut |_| true).is_ok());
+        }
+        a.finish().unwrap();
+        let out = d.path("a").join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let p = run_job(JobKind::Unpack, vec![zp.clone()], Some(out.clone()), overwrite);
+        assert_eq!((p.ok_files, p.failed), (1, 2), "{:?}", p.errors);
+        assert_eq!(read(&out.join("ok.txt")), "NEWDATA!");
+        assert!(walk(&d.0).iter().all(|x| !x.to_string_lossy().contains("evil")));
+        // 中身が壊れていれば（CRC 不一致）既存のファイルは置き換えない
+        write(&out.join("ok.txt"), "OLD");
+        let mut bytes = std::fs::read(&zp).unwrap();
+        let at = bytes.windows(8).rposition(|w| w == b"NEWDATA!").unwrap();
+        bytes[at] = b'X';
+        std::fs::write(d.path("broken.lzh"), bytes).unwrap();
+        let p = run_job(JobKind::Unpack, vec![d.path("broken.lzh")], Some(out.clone()), overwrite);
+        assert_eq!((p.ok_files, p.failed), (0, 3), "{:?}", p.errors);
+        assert!(p.errors.iter().any(|e| e.contains("CRC")), "{:?}", p.errors);
+        assert_eq!(read(&out.join("ok.txt")), "OLD");
+        assert!(d.leftovers().is_empty(), "{:?}", d.leftovers());
+    }
+
+    #[test]
+    fn lh5_encoder_fuzz() {
+        let d = TempDir::new("lh5f");
+        let zp = d.path("f.lzh");
+        let mut a = lha::LhaArchive::new(File::create(&zp).unwrap());
+        let mut cases = Vec::new();
+        for i in 0..60u32 {
+            // 乱数・繰り返し・連続を混ぜた、大きさもまちまちのデータ
+            let r = noise(64, i + 100);
+            let mut v = Vec::new();
+            let target = (r[0] as usize * 977 + r[1] as usize * 13) % 150_000;
+            let mut k = 2;
+            while v.len() < target {
+                let kind = r[k % 64] % 4;
+                let n = 1 + (r[(k + 1) % 64] as usize * 37 + k * 11) % 3000;
+                match kind {
+                    0 => v.extend(noise(n, i * 1000 + k as u32)),
+                    1 => v.extend(std::iter::repeat(r[(k + 2) % 64]).take(n)),
+                    2 if v.len() > 10 => {
+                        let from = (r[(k + 3) % 64] as usize * 131) % v.len();
+                        let len = n.min(v.len() - from);
+                        let copy = v[from..from + len].to_vec();
+                        v.extend(copy);
+                    }
+                    _ => v.extend(b"0123456789abcdef".iter().cycle().take(n)),
+                }
+                k += 1;
+            }
+            v.truncate(target);
+            let name = format!("c{}", i);
+            write_bytes(&d.path(&name), &v);
+            let mut f = File::open(d.path(&name)).unwrap();
+            assert!(a.add_file(&[name.clone().into_bytes()], 0x0021_0000, &mut f, &mut |_| true).is_ok());
+            cases.push(v);
+        }
+        a.finish().unwrap();
+        let entries = lha_entries(&zp);
+        assert_eq!(entries.len(), cases.len());
+        for (i, (e, v)) in entries.iter().zip(&cases).enumerate() {
+            assert!(&e.4 == v, "c{}: 一致しない（{} バイト, {}）", i, v.len(), e.1);
+        }
+        // 別の実装（7-Zip）でも CRC まで確かめる
+        match std::process::Command::new("7z").arg("t").arg(&zp).stdout(std::process::Stdio::null()).status() {
+            Ok(st) => assert!(st.success(), "7z t で失敗"),
+            Err(_) => eprintln!("省略: 7z がありません"),
+        }
     }
 }

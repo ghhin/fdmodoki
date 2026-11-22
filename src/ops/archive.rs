@@ -3,7 +3,9 @@
 //! - ZIP は自前で読み書きする（ファイル名の文字コードと上書き保護を自分で制御するため）。
 //!   - 圧縮：ファイル名は UTF-8（非 ASCII なら UTF-8 フラグ付き）、Deflate。
 //!   - 解凍：UTF-8 として正しい名前は UTF-8、そうでなければ Shift_JIS（CP932）として読む。
-//! - それ以外の形式（7z / rar / lzh / tar.* / cab / iso）は Windows 標準の tar.exe（bsdtar）で
+//! - LHA（.lzh / .lha）も自前で扱う。展開は delharc、作成は lh5・ヘッダーレベル 1（ops/lha.rs）。
+//!   名前は Shift_JIS（展開時は UTF-8 として正しければ UTF-8）。
+//! - それ以外の形式（7z / rar / tar.* / cab / iso）は Windows 標準の tar.exe（bsdtar）で
 //!   解凍先の中の作業フォルダへ展開してから、通常の移動と同じ手順（上書き確認・保護）で配置する。
 //!
 //! どちらも既存ファイルの扱いはコピーと同じ：一時ファイルへ書き出し、確認してから置き換える。
@@ -22,6 +24,86 @@ use zip::{CompressionMethod, DateTime, ZipArchive, ZipWriter};
 
 use crate::fsutil::{filetime_to_system, from_local_time, local_time, LocalTime};
 
+use super::lha::{self, LhaArchive, LhaErr};
+
+/// 作成中の書庫
+enum Out {
+    Zip(ZipWriter<BufWriter<File>>),
+    Lha(LhaArchive),
+}
+
+impl Out {
+    fn finish(self) -> io::Result<File> {
+        match self {
+            Out::Zip(zw) => zw.finish().map_err(zip_err).and_then(|w| w.into_inner().map_err(|e| e.into_error())),
+            Out::Lha(a) => a.finish(),
+        }
+    }
+}
+
+/// 書庫の項目を一時ファイルへ書き出す処理（ZIP / LHA で共通の展開手順に渡す）
+type Fill<'a> = dyn FnMut(&Worker, &mut File, u64) -> Result<(), CopyErr> + 'a;
+
+fn pump_err(e: PumpErr) -> CopyErr {
+    match e {
+        PumpErr::Cancelled => CopyErr::Cancelled,
+        PumpErr::Read(e) | PumpErr::Write(e) => CopyErr::Io(e),
+    }
+}
+
+/// MS-DOS 形式の日時（現地時刻）→ SystemTime
+fn dos_to_system(ts: u32) -> Option<SystemTime> {
+    let (date, time) = ((ts >> 16) as u16, ts as u16);
+    from_local_time(&LocalTime {
+        year: 1980 + (date >> 9),
+        month: (date >> 5) & 15,
+        day: date & 31,
+        hour: time >> 11,
+        min: (time >> 5) & 63,
+        sec: (time & 31) * 2,
+    })
+}
+
+/// LHA の項目名（生のバイト列を組み立ててから復号する。Shift_JIS の 2 バイト目の「\」を区切りと誤らないため）
+pub(super) fn lha_name(h: &delharc::LhaHeader) -> String {
+    let mut file: Option<Vec<u8>> = None;
+    let mut dir: Vec<u8> = Vec::new();
+    for e in h.iter_extra() {
+        match e {
+            [0x01, d @ ..] => file = Some(d.to_vec()),
+            [0x02, d @ ..] => dir = d.iter().map(|&b| if b == 0xFF { b'/' } else { b }).collect(),
+            _ => {}
+        }
+    }
+    let file = file.unwrap_or_else(|| {
+        let f: &[u8] = &h.filename;
+        // レベル 0 では NUL の後ろに別の情報が続くことがある
+        let f = if h.level == 0 { f.split(|&b| b == 0).next().unwrap_or(&[]) } else { f };
+        f.iter().map(|&b| if b == 0xFF { b'/' } else { b }).collect()
+    });
+    if !dir.is_empty() && !dir.ends_with(b"/") {
+        dir.push(b'/');
+    }
+    dir.extend_from_slice(&file);
+    decode_name(&dir)
+}
+
+fn lha_mtime(h: &delharc::LhaHeader) -> Option<SystemTime> {
+    use delharc::header::TimestampResult;
+    match h.parse_last_modified() {
+        TimestampResult::Utc(t) => {
+            let s = t.timestamp();
+            Some(if s >= 0 {
+                SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(s as u64)
+            } else {
+                SystemTime::UNIX_EPOCH - std::time::Duration::from_secs(s.unsigned_abs())
+            })
+        }
+        TimestampResult::Naive(_) => dos_to_system(h.last_modified),
+        TimestampResult::None => None,
+    }
+}
+
 const CHUNK: usize = 1 << 20;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -29,6 +111,8 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub enum ArchiveFormat {
     /// 自前で読み書き
     Zip,
+    /// 自前で読み書き（作成は MS-DOS の LHA でも読める形式）
+    Lha,
     /// tar.exe で展開
     Tar,
 }
@@ -39,8 +123,11 @@ pub fn archive_format(name: &str) -> Option<ArchiveFormat> {
     if n.ends_with(".zip") {
         return Some(ArchiveFormat::Zip);
     }
+    if n.ends_with(".lzh") || n.ends_with(".lha") {
+        return Some(ArchiveFormat::Lha);
+    }
     const TAR: &[&str] = &[
-        ".7z", ".rar", ".lzh", ".lha", ".tar", ".tgz", ".tar.gz", ".tbz", ".tbz2", ".tar.bz2", ".txz", ".tar.xz", ".tzst",
+        ".7z", ".rar", ".tar", ".tgz", ".tar.gz", ".tbz", ".tbz2", ".tar.bz2", ".txz", ".tar.xz", ".tzst",
         ".tar.zst", ".tar.lzma", ".cab", ".iso", ".cpio", ".xar",
     ];
     TAR.iter().any(|e| n.ends_with(e)).then_some(ArchiveFormat::Tar)
@@ -253,7 +340,10 @@ impl Worker {
         };
         // 書庫へ入れた数。書庫の保存が確定してから成功として数える
         let mut packed = (0u64, 0u64);
-        let mut zw = ZipWriter::new(BufWriter::with_capacity(CHUNK, file)).set_auto_large_file();
+        let mut out = match archive_format(&target.to_string_lossy()) {
+            Some(ArchiveFormat::Lha) => Out::Lha(LhaArchive::new(file)),
+            _ => Out::Zip(ZipWriter::new(BufWriter::with_capacity(CHUNK, file)).set_auto_large_file()),
+        };
         let mut stop = None;
         for s in sources {
             let name = match s.file_name().map(|n| n.to_str()) {
@@ -267,7 +357,7 @@ impl Worker {
                     continue;
                 }
             };
-            if let Err(e) = self.pack_item(&mut zw, s, &name, &exclude, &target, &mut packed) {
+            if let Err(e) = self.pack_item(&mut out, s, &[name], &exclude, &target, &mut packed) {
                 stop = Some(e);
                 break;
             }
@@ -275,17 +365,15 @@ impl Worker {
         let finished = match stop {
             // 一時ファイルを消す前に閉じる（開いたままだと削除できない）
             Some(Stop::Cancelled) => {
-                drop(zw);
+                drop(out);
                 Err(None)
             }
             Some(Stop::Fatal(m)) => {
-                drop(zw);
+                drop(out);
                 Err(Some(m))
             }
-            None => zw
+            None => out
                 .finish()
-                .map_err(zip_err)
-                .and_then(|w| w.into_inner().map_err(|e| e.into_error()))
                 .and_then(|f| f.sync_all())
                 .map_err(|e| Some(format!("{}: 書庫へ書き込めません: {}", disp_path(&target), err_text(&e)))),
         };
@@ -346,11 +434,11 @@ impl Worker {
         }
     }
 
-    fn pack_item<W: Write + io::Seek>(
+    fn pack_item(
         &mut self,
-        zw: &mut ZipWriter<W>,
+        out: &mut Out,
         path: &Path,
-        zname: &str,
+        parts: &[String],
         exclude: &Exclude,
         archive: &Path,
         packed: &mut (u64, u64),
@@ -373,18 +461,43 @@ impl Worker {
                 return Ok(());
             }
         };
+        // LHA の名前は Shift_JIS（MS-DOS の LHA でも読めるように）。表せない文字があれば入れない
+        let sjis: Option<Vec<Vec<u8>>> = match out {
+            Out::Lha(_) => match parts.iter().map(|p| lha::to_sjis(p)).collect::<Option<Vec<_>>>() {
+                Some(v) => Some(v),
+                None => {
+                    self.item_fail(format!("{}: Shift_JIS で表せない文字を含むため LHA に入れられません", disp_path(path)));
+                    return Ok(());
+                }
+            },
+            Out::Zip(_) => None,
+        };
         match kind_of(&md) {
             Kind::FileLink | Kind::DirLink => {
                 self.item_fail(format!("{}: リンク／ジャンクションは圧縮しません", disp_path(path)));
                 Ok(())
             }
             Kind::Dir => {
-                zw.add_directory(format!("{}/", zname), zip_options(md.modified().ok())).map_err(|e| fatal(zip_err(e)))?;
                 let Some((names, _)) = self.list_dir(path) else { return Ok(()) };
+                match out {
+                    Out::Zip(zw) => {
+                        zw.add_directory(format!("{}/", parts.join("/")), zip_options(md.modified().ok()))
+                            .map_err(|e| fatal(zip_err(e)))?;
+                    }
+                    // LHA は空のディレクトリだけ項目にする（中身のあるものはパスで表す）
+                    Out::Lha(a) if names.is_empty() => {
+                        a.add_dir(sjis.as_deref().unwrap_or_default(), lha::dos_time(md.modified().ok())).map_err(fatal)?;
+                    }
+                    Out::Lha(_) => {}
+                }
                 for n in names {
                     let child = path.join(&n);
                     match n.to_str() {
-                        Some(s) => self.pack_item(zw, &child, &format!("{}/{}", zname, s), exclude, archive, packed)?,
+                        Some(s) => {
+                            let mut c = parts.to_vec();
+                            c.push(s.to_string());
+                            self.pack_item(out, &child, &c, exclude, archive, packed)?;
+                        }
                         None => self.item_fail(format!("{}: 名前を UTF-8 に変換できないため圧縮できません", disp_path(&child))),
                     }
                 }
@@ -397,6 +510,10 @@ impl Worker {
                     }
                 }
                 let size = md.len();
+                if matches!(out, Out::Lha(_)) && size > u32::MAX as u64 {
+                    self.item_fail(format!("{}: 4GB 以上のファイルは LHA に入れられません", disp_path(path)));
+                    return Ok(());
+                }
                 let base = self.begin_item(path, size);
                 let mut f = match File::open(path) {
                     Ok(f) => f,
@@ -406,9 +523,35 @@ impl Worker {
                         return Ok(());
                     }
                 };
-                let opts = zip_options(md.modified().ok()).large_file(size >= 0xFFFF_FFFF);
-                zw.start_file(zname, opts).map_err(|e| fatal(zip_err(e)))?;
-                let r = self.pump(&mut f, zw, base);
+                let r = match out {
+                    Out::Zip(zw) => {
+                        let opts = zip_options(md.modified().ok()).large_file(size >= 0xFFFF_FFFF);
+                        zw.start_file(parts.join("/"), opts).map_err(|e| fatal(zip_err(e)))?;
+                        match self.pump(&mut f, zw, base) {
+                            Ok(n) => Ok(n),
+                            Err(PumpErr::Cancelled) => Err(LhaErr::Cancelled),
+                            Err(PumpErr::Write(e)) => Err(LhaErr::Write(e)),
+                            Err(PumpErr::Read(e)) => {
+                                // 読めなかったファイルは書庫から外して続ける
+                                zw.abort_file().map_err(|e| fatal(zip_err(e)))?;
+                                Err(LhaErr::Read(e))
+                            }
+                        }
+                    }
+                    Out::Lha(a) => {
+                        let me: &Worker = self;
+                        let mut progress = |n: u64| {
+                            {
+                                let mut p = me.p();
+                                p.cur_done = n;
+                                p.proc_bytes = base + n;
+                            }
+                            !me.cancelled()
+                        };
+                        // 失敗した項目は LhaArchive が取り除く
+                        a.add_file(sjis.as_deref().unwrap_or_default(), lha::dos_time(md.modified().ok()), &mut f, &mut progress)
+                    }
+                };
                 self.end_item(base, size);
                 match r {
                     Ok(n) => {
@@ -418,11 +561,9 @@ impl Worker {
                         packed.1 += n;
                         Ok(())
                     }
-                    Err(PumpErr::Cancelled) => Err(Stop::Cancelled),
-                    Err(PumpErr::Write(e)) => Err(fatal(e)),
-                    Err(PumpErr::Read(e)) => {
-                        // 読めなかったファイルは書庫から外して続ける
-                        zw.abort_file().map_err(|e| fatal(zip_err(e)))?;
+                    Err(LhaErr::Cancelled) => Err(Stop::Cancelled),
+                    Err(LhaErr::Write(e)) => Err(fatal(e)),
+                    Err(LhaErr::Read(e)) => {
                         self.item_fail(format!("{}: {}", disp_path(path), err_text(&e)));
                         Ok(())
                     }
@@ -430,7 +571,6 @@ impl Worker {
             }
         }
     }
-
     // ================================================================ 解凍
 
     pub(super) fn unpack(&mut self, archive: &Path, dest: &Path) {
@@ -451,6 +591,7 @@ impl Worker {
         let name = archive.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         match archive_format(&name) {
             Some(ArchiveFormat::Zip) => self.unpack_zip(archive, &dest),
+            Some(ArchiveFormat::Lha) => self.unpack_lha(archive, &dest),
             Some(ArchiveFormat::Tar) => self.unpack_tar(archive, &dest),
             None => self.note_error(format!("{}: 対応していない形式です", disp_path(archive))),
         }
@@ -536,14 +677,18 @@ impl Worker {
                 self.item_fail(m);
                 continue;
             }
-            if let Flow::Abort = self.unpack_entry(&mut za, i, archive, &dst, FileInfo { size, modified: mtime }) {
+            let mut fill = |w: &Worker, out: &mut File, base: u64| -> Result<(), CopyErr> {
+                let mut e = za.by_index(i).map_err(|e| CopyErr::Io(zip_err(e)))?;
+                w.pump(&mut e, out, base).map(|_| ()).map_err(pump_err)
+            };
+            if let Flow::Abort = self.unpack_entry(archive, &dst, FileInfo { size, modified: mtime }, &mut fill) {
                 self.cancel.store(true, Ordering::Relaxed);
                 break;
             }
         }
     }
 
-    fn unpack_entry<R: Read + io::Seek>(&mut self, za: &mut ZipArchive<R>, i: usize, archive: &Path, dst: &Path, info: FileInfo) -> Flow {
+    fn unpack_entry(&mut self, archive: &Path, dst: &Path, info: FileInfo, fill: &mut Fill<'_>) -> Flow {
         let base = self.begin_item(dst, info.size);
         let mut dst = dst.to_path_buf();
         let mut tmp: Option<PathBuf> = None;
@@ -561,7 +706,7 @@ impl Worker {
                 if let Some(t) = tmp.take() {
                     self.discard_temp(&t);
                 }
-                match self.extract_to_temp(za, i, &target, info.modified, base) {
+                match self.extract_to_temp(&target, info.modified, base, fill) {
                     Ok(t) => tmp = Some(t),
                     Err(CopyErr::Cancelled) => break Outcome::Aborted,
                     Err(CopyErr::Io(e)) => break Outcome::Failed(format!("{}: {}", disp_path(&target), err_text(&e))),
@@ -592,34 +737,101 @@ impl Worker {
         Flow::Continue
     }
 
-    /// 項目 i を `target` と同じフォルダの一時ファイルへ展開する（壊れていれば CRC エラーで失敗）
-    fn extract_to_temp<R: Read + io::Seek>(
-        &self,
-        za: &mut ZipArchive<R>,
-        i: usize,
-        target: &Path,
-        mtime: Option<SystemTime>,
-        base: u64,
-    ) -> Result<PathBuf, CopyErr> {
+    /// 項目を `target` と同じフォルダの一時ファイルへ展開する（壊れていれば CRC エラーで失敗）
+    fn extract_to_temp(&self, target: &Path, mtime: Option<SystemTime>, base: u64, fill: &mut Fill<'_>) -> Result<PathBuf, CopyErr> {
         let dir = target.parent().unwrap_or(Path::new("."));
         let (tmp, mut out) = create_temp(dir).map_err(CopyErr::Io)?;
-        let r = match za.by_index(i) {
-            Ok(mut e) => match self.pump(&mut e, &mut out, base) {
-                Ok(_) => match mtime {
-                    Some(t) => out.set_modified(t).map_err(CopyErr::Io),
-                    None => Ok(()),
-                },
-                Err(PumpErr::Cancelled) => Err(CopyErr::Cancelled),
-                Err(PumpErr::Read(e)) | Err(PumpErr::Write(e)) => Err(CopyErr::Io(e)),
-            },
-            Err(e) => Err(CopyErr::Io(zip_err(e))),
-        };
+        let r = fill(self, &mut out, base).and_then(|_| match mtime {
+            Some(t) => out.set_modified(t).map_err(CopyErr::Io),
+            None => Ok(()),
+        });
         drop(out);
         match r {
             Ok(()) => Ok(tmp),
             Err(e) => {
                 self.discard_temp(&tmp);
                 Err(e)
+            }
+        }
+    }
+
+    fn unpack_lha(&mut self, archive: &Path, dest: &Path) {
+        let open = || -> Result<delharc::LhaDecodeReader<BufReader<File>>, String> {
+            let f = File::open(archive).map_err(|e| format!("{}: {}", disp_path(archive), err_text(&e)))?;
+            delharc::LhaDecodeReader::new(BufReader::new(f)).map_err(|e| format!("{}: LHA として読めません: {}", disp_path(archive), e))
+        };
+        // 集計（見出しだけを読み飛ばす）
+        let (mut files, mut bytes) = (0u64, 0u64);
+        if let Ok(mut rd) = open() {
+            loop {
+                let h = rd.header();
+                if !h.is_directory() {
+                    files += 1;
+                    bytes += h.original_size;
+                }
+                match rd.seek_next_file() {
+                    Ok(true) => {}
+                    _ => break,
+                }
+            }
+        }
+        {
+            let mut p = self.p();
+            p.total_files = files;
+            p.total_bytes = bytes;
+            p.phase = "解凍中".into();
+        }
+        let mut rd = match open() {
+            Ok(r) => r,
+            Err(m) => return self.note_error(m),
+        };
+        let mut held = HashMap::new();
+        loop {
+            if self.cancelled() {
+                break;
+            }
+            let h = rd.header().clone();
+            let name = lha_name(&h);
+            let is_dir = h.is_directory();
+            match safe_parts(&name) {
+                Ok(p) if p.is_empty() => {}
+                Err(m) => self.item_fail(format!("{}: {}: {}", disp_path(archive), name, m)),
+                // LHa for UNIX はシンボリックリンクを「名前|リンク先」のディレクトリ項目で表す
+                Ok(_) if is_dir && name.contains('|') => {
+                    self.item_fail(format!("{}: {}: シンボリックリンクは展開しません", disp_path(archive), name))
+                }
+                Ok(parts) if is_dir => {
+                    if let Err(m) = self.ensure_dirs(dest, &parts, &mut held) {
+                        self.note_error(m);
+                    }
+                }
+                Ok(parts) => {
+                    let dst = parts.iter().fold(dest.to_path_buf(), |p, c| p.join(c));
+                    if !rd.is_decoder_supported() {
+                        let method = String::from_utf8_lossy(&h.compression).to_string();
+                        self.item_fail(format!("{}: 対応していない圧縮方式です（{}）", disp_path(&dst), method));
+                    } else if let Err(m) = self.ensure_dirs(dest, &parts[..parts.len() - 1], &mut held) {
+                        self.item_fail(m);
+                    } else {
+                        let info = FileInfo { size: h.original_size, modified: lha_mtime(&h) };
+                        let mut fill = |w: &Worker, out: &mut File, base: u64| -> Result<(), CopyErr> {
+                            w.pump(&mut rd, out, base).map_err(pump_err)?;
+                            rd.crc_check().map(|_| ()).map_err(|_| CopyErr::Io(io::Error::other("CRC が一致しません（書庫が壊れています）")))
+                        };
+                        if let Flow::Abort = self.unpack_entry(archive, &dst, info, &mut fill) {
+                            self.cancel.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                    }
+                }
+            }
+            match rd.seek_next_file() {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(e) => {
+                    self.note_error(format!("{}: 以降の項目を読めません（書庫が壊れています）: {}", disp_path(archive), e));
+                    break;
+                }
             }
         }
     }

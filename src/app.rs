@@ -1244,7 +1244,7 @@ impl App {
         });
     }
 
-    /// P: マークしたもの（なければカーソル位置）を ZIP に圧縮する
+    /// P: マークしたもの（なければカーソル位置）を ZIP / LHA に圧縮する（既定は前回作った形式）
     fn start_pack(&mut self) {
         let t = self.targets();
         if t.is_empty() {
@@ -1260,12 +1260,21 @@ impl App {
             self.cwd.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "archive".into())
         };
         let what = if t.len() == 1 { t[0].file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default() } else { format!("{} 項目", t.len()) };
-        let name = format!("{}.zip", base);
+        let ext = self
+            .hist(Hist::Name)
+            .iter()
+            .rev()
+            .find_map(|h| match archive_format(h) {
+                Some(ArchiveFormat::Zip) | Some(ArchiveFormat::Lha) => h.rsplit_once('.').map(|(_, e)| e.to_string()),
+                _ => None,
+            })
+            .unwrap_or_else(|| "zip".into());
+        let name = format!("{}.{}", base, ext);
         let pos = base.chars().count();
         let edit = LineEdit::new(&name, self.hist(Hist::Name)).with_pos(pos);
         self.modal = Some(Modal::Input {
             title: "圧縮".into(),
-            hint: format!("{} を圧縮する書庫の名前（ZIP）:", what),
+            hint: format!("{} を圧縮する書庫の名前（.zip / .lzh）:", what),
             edit,
             purpose: InputPurpose::PackName,
             hist: Hist::Name,
@@ -1432,8 +1441,8 @@ impl App {
                     return;
                 }
                 match archive_format(&name) {
-                    Some(ArchiveFormat::Zip) => {}
-                    Some(ArchiveFormat::Tar) => return self.set_error("作成できるのは ZIP 形式だけです".to_string()),
+                    Some(ArchiveFormat::Zip) | Some(ArchiveFormat::Lha) => {}
+                    Some(ArchiveFormat::Tar) => return self.set_error("作成できるのは ZIP と LHA（.lzh）だけです".to_string()),
                     None => name.push_str(".zip"),
                 }
                 let dest = fsutil::resolve(&self.cwd, &name);
@@ -2169,7 +2178,7 @@ D  F4         ファイル削除（マークしたディレクトリも）
 Shift+D  Shift+F4   ディレクトリ削除
 R  F5         名前変更（マークしてあれば連続して変更）
 K  Shift+F5   ディレクトリ作成       N  新しい空のファイル
-P  Shift+F10  圧縮（ZIP）            U  F10  解凍（zip 7z rar lzh tar cab iso など）
+P  Shift+F10  圧縮（.zip / .lzh）     U  F10  解凍（zip lzh 7z rar tar cab iso など）
 E  Shift+F8   エディタで編集         Shift+Enter  同じ
 V  Shift+F9   テキスト表示           Enter  閲覧（画像・音声・圧縮は関連付け）
 Z  Shift+X    関連付けで開く         Alt+Enter  プロパティ
