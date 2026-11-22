@@ -739,8 +739,20 @@ impl Worker {
         match archive_format(&name) {
             Some(ArchiveFormat::Zip) => self.unpack_zip(archive, &dest),
             Some(ArchiveFormat::Lha) => self.unpack_lha(archive, &dest),
+            Some(ArchiveFormat::Tar) if self.sel.is_some() => {
+                self.note_error(format!("{}: 一部だけの解凍は zip と lzh だけです", disp_path(archive)))
+            }
             Some(ArchiveFormat::Tar) => self.unpack_tar(archive, &dest),
             None => self.note_error(format!("{}: 対応していない形式です", disp_path(archive))),
+        }
+    }
+
+    /// 項目名を解凍先での相対パスにする。Ok(None) は選ばれていない項目（一部だけの解凍のとき）。
+    /// 一部だけの解凍では、危険な名前の項目は一覧に出ず選べないので、報告せずに飛ばす。
+    fn entry_parts(&self, name: &str) -> Result<Option<Vec<String>>, &'static str> {
+        match &self.sel {
+            None => safe_parts(name).map(Some),
+            Some(s) => Ok(safe_parts(name).ok().and_then(|p| s.place(&p))),
         }
     }
 
@@ -771,7 +783,9 @@ impl Worker {
         let (mut files, mut bytes) = (0u64, 0u64);
         for i in 0..za.len() {
             if let Ok(e) = za.by_index_raw(i) {
-                if !e.name_raw().ends_with(b"/") {
+                let name = decode_name(e.name_raw());
+                let chosen = matches!(self.entry_parts(&name), Ok(Some(p)) if !p.is_empty());
+                if !name.ends_with(['/', '\\']) && (self.sel.is_none() || chosen) {
                     files += 1;
                     bytes += e.size();
                 }
@@ -797,9 +811,10 @@ impl Worker {
             };
             // ディレクトリかどうかは復号後の名前で判断する（Shift_JIS の 2 バイト目が「\」のことがある）
             let is_dir = name.ends_with(['/', '\\']);
-            let parts = match safe_parts(&name) {
-                Ok(p) if p.is_empty() => continue,
-                Ok(p) => p,
+            let parts = match self.entry_parts(&name) {
+                Ok(None) => continue,
+                Ok(Some(p)) if p.is_empty() => continue,
+                Ok(Some(p)) => p,
                 Err(m) => {
                     self.item_fail(format!("{}: {}: {}", disp_path(archive), name, m));
                     continue;
@@ -909,7 +924,8 @@ impl Worker {
         if let Ok(mut rd) = open() {
             loop {
                 let h = rd.header();
-                if !h.is_directory() {
+                let chosen = self.sel.is_none() || matches!(self.entry_parts(&lha_name(h)), Ok(Some(p)) if !p.is_empty());
+                if !h.is_directory() && chosen {
                     files += 1;
                     bytes += h.original_size;
                 }
@@ -937,19 +953,20 @@ impl Worker {
             let h = rd.header().clone();
             let name = lha_name(&h);
             let is_dir = h.is_directory();
-            match safe_parts(&name) {
-                Ok(p) if p.is_empty() => {}
+            match self.entry_parts(&name) {
+                Ok(None) => {}
+                Ok(Some(p)) if p.is_empty() => {}
                 Err(m) => self.item_fail(format!("{}: {}: {}", disp_path(archive), name, m)),
                 // LHa for UNIX はシンボリックリンクを「名前|リンク先」のディレクトリ項目で表す
-                Ok(_) if is_dir && name.contains('|') => {
+                Ok(Some(_)) if is_dir && name.contains('|') => {
                     self.item_fail(format!("{}: {}: シンボリックリンクは展開しません", disp_path(archive), name))
                 }
-                Ok(parts) if is_dir => {
+                Ok(Some(parts)) if is_dir => {
                     if let Err(m) = self.ensure_dirs(dest, &parts, &mut held) {
                         self.note_error(m);
                     }
                 }
-                Ok(parts) => {
+                Ok(Some(parts)) => {
                     let dst = parts.iter().fold(dest.to_path_buf(), |p, c| p.join(c));
                     if !rd.is_decoder_supported() {
                         let method = String::from_utf8_lossy(&h.compression).to_string();

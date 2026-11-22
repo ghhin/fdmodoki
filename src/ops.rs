@@ -137,12 +137,34 @@ pub struct Job {
     pub dest: Option<PathBuf>,
 }
 
+/// 書庫の一部だけを解凍するときの指定
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnpackSel {
+    /// 書庫の中の基準のフォルダ。解凍先にはこれより下の部分だけを作る
+    pub base: Vec<String>,
+    /// 選んだ項目（書庫の中のパス）。フォルダなら中身すべて
+    pub picks: Vec<Vec<String>>,
+}
+
+impl UnpackSel {
+    /// 項目が選ばれていれば、解凍先での相対パスを返す
+    fn place(&self, parts: &[String]) -> Option<Vec<String>> {
+        let hit = self.picks.iter().any(|p| parts.len() >= p.len() && parts[..p.len()] == p[..]);
+        (hit && parts.len() > self.base.len() && parts[..self.base.len()] == self.base[..]).then(|| parts[self.base.len()..].to_vec())
+    }
+}
+
 impl Job {
     pub fn start(kind: JobKind, sources: Vec<PathBuf>, dest: Option<PathBuf>) -> Job {
+        Job::start_with(kind, sources, dest, None)
+    }
+
+    /// `sel` があれば書庫（zip / lzh）の選んだ項目だけを解凍する
+    pub fn start_with(kind: JobKind, sources: Vec<PathBuf>, dest: Option<PathBuf>, sel: Option<UnpackSel>) -> Job {
         let progress = Arc::new(Mutex::new(Progress { phase: "集計中".into(), ..Default::default() }));
         let cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = channel();
-        let mut w = Worker { kind, progress: progress.clone(), cancel: cancel.clone(), answers: rx, policy: None };
+        let mut w = Worker { kind, progress: progress.clone(), cancel: cancel.clone(), answers: rx, policy: None, sel };
         let d = dest.clone();
         std::thread::spawn(move || {
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| w.run(sources, d)));
@@ -551,6 +573,8 @@ struct Worker {
     answers: Receiver<Answer>,
     /// 「以降すべてに適用」で決まった方針
     policy: Option<Resolution>,
+    /// 解凍する項目の指定（なければすべて）
+    sel: Option<UnpackSel>,
 }
 
 enum Flow {
@@ -1317,7 +1341,6 @@ impl Worker {
 mod archive;
 mod lha;
 pub use archive::{archive_format, list_archive, read_archive_entry, ArcItem, ArchiveFormat};
-
 // ---------------------------------------------------------------------------
 // テスト（実ファイルで確認する。%TEMP% 配下に作業フォルダを作って片付ける）
 
@@ -1398,6 +1421,7 @@ mod tests {
             cancel: Arc::new(AtomicBool::new(false)),
             answers: rx,
             policy: None,
+            sel: None,
         };
         (w, tx)
     }
@@ -1409,7 +1433,11 @@ mod tests {
 
     /// ジョブを最後まで動かす。問い合わせには `answer` で答える。
     fn run_job(kind: JobKind, src: Vec<PathBuf>, dest: Option<PathBuf>, answer: impl Fn(&Question) -> Answer) -> Progress {
-        let job = Job::start(kind, src, dest);
+        run_job_sel(kind, src, dest, None, answer)
+    }
+
+    fn run_job_sel(kind: JobKind, src: Vec<PathBuf>, dest: Option<PathBuf>, sel: Option<UnpackSel>, answer: impl Fn(&Question) -> Answer) -> Progress {
+        let job = Job::start_with(kind, src, dest, sel);
         let t0 = Instant::now();
         loop {
             let q = {
@@ -1932,6 +1960,77 @@ mod tests {
             zw.write_all(data).unwrap();
         }
         zw.finish().unwrap();
+    }
+
+    #[test]
+    fn unpack_selected_entries_only() {
+        let d = TempDir::new("unpsel");
+        let sel = || UnpackSel {
+            base: vec!["docs".into()],
+            picks: vec![vec!["docs".into(), "deep".into()], vec!["docs".into(), "empty".into()], vec!["docs".into(), "a.txt".into()]],
+        };
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<String>>();
+        // 一致の判定：選んだフォルダの中身すべて、名前の途中までの一致（deeper）は含めない
+        assert_eq!(sel().place(&s(&["docs", "deep", "x", "y.txt"])), Some(s(&["deep", "x", "y.txt"])));
+        assert_eq!(sel().place(&s(&["docs", "deeper.txt"])), None);
+        assert_eq!(sel().place(&s(&["top.txt"])), None);
+
+        // ZIP
+        let zp = d.path("s.zip");
+        make_zip(
+            &zp,
+            &[
+                (b"docs/a.txt", b"A"),
+                (b"docs/b.txt", b"B"),
+                (b"docs/deep/x.txt", b"X"),
+                (b"docs/deeper.txt", b"D"),
+                (b"docs/empty/", b""),
+                (b"top.txt", b"T"),
+                (b"../evil.txt", b"E"),
+            ],
+        );
+        let out = d.path("zout");
+        let p = run_job_sel(JobKind::Unpack, vec![zp.clone()], Some(out.clone()), Some(sel()), overwrite);
+        assert!(p.errors.is_empty(), "{:?}", p.errors);
+        assert_eq!((p.ok_files, p.failed, p.total_files), (2, 0, 2));
+        assert_eq!(read(&out.join("a.txt")), "A");
+        assert_eq!(read(&out.join("deep").join("x.txt")), "X");
+        assert!(out.join("empty").is_dir());
+        let mut got: Vec<String> = walk(&out).iter().map(|x| x.strip_prefix(&out).unwrap().to_string_lossy().to_string()).collect();
+        got.sort();
+        assert_eq!(got, ["a.txt", "deep", r"deep\x.txt", "empty"]);
+        assert!(walk(&d.0).iter().all(|x| !x.to_string_lossy().contains("evil")));
+
+        // LHA
+        let lp = d.path("s.lzh");
+        let mut a = lha::LhaArchive::new(File::create(&lp).unwrap());
+        write(&d.path("data"), "DATA");
+        for parts in [&["docs", "a.txt"][..], &["docs", "b.txt"], &["docs", "deep", "x.txt"], &["top.txt"], &["..", "evil.txt"]] {
+            let parts: Vec<Vec<u8>> = parts.iter().map(|x| x.as_bytes().to_vec()).collect();
+            assert!(a.add_file(&parts, lha::dos_time(None), &mut File::open(d.path("data")).unwrap(), &mut |_| true).is_ok());
+        }
+        a.add_dir(&[b"docs".to_vec(), b"empty".to_vec()], lha::dos_time(None)).unwrap();
+        a.finish().unwrap();
+        let out = d.path("lout");
+        let p = run_job_sel(JobKind::Unpack, vec![lp.clone()], Some(out.clone()), Some(sel()), overwrite);
+        assert!(p.errors.is_empty(), "{:?}", p.errors);
+        assert_eq!((p.ok_files, p.failed, p.total_files), (2, 0, 2));
+        let mut got: Vec<String> = walk(&out).iter().map(|x| x.strip_prefix(&out).unwrap().to_string_lossy().to_string()).collect();
+        got.sort();
+        assert_eq!(got, ["a.txt", "deep", r"deep\x.txt", "empty"]);
+
+        // 書庫の一番上から選ぶ（base が空）と、フォルダごと作る
+        let top = UnpackSel { base: vec![], picks: vec![vec!["docs".into()]] };
+        let p = run_job_sel(JobKind::Unpack, vec![zp.clone()], Some(d.path("zout2")), Some(top), overwrite);
+        assert_eq!(p.ok_files, 4);
+        assert_eq!(read(&d.path("zout2").join("docs").join("deep").join("x.txt")), "X");
+        assert!(!d.path("zout2").join("top.txt").exists());
+
+        // tar.exe で扱う形式は一部だけの解凍に対応しない
+        write(&d.path("x.7z"), "not");
+        let p = run_job_sel(JobKind::Unpack, vec![d.path("x.7z")], Some(d.path("o7")), Some(sel()), overwrite);
+        assert!(p.errors.iter().any(|e| e.contains("zip と lzh だけ")), "{:?}", p.errors);
+        assert!(d.leftovers().is_empty(), "{:?}", d.leftovers());
     }
 
     fn zip_names(p: &Path) -> Vec<String> {

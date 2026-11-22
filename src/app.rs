@@ -12,7 +12,7 @@ use crate::config::Config;
 use crate::fsutil::{self, disp_path, Entry, SortKey};
 use crate::grid::{attr, fit_name, str_width, truncate, truncate_left, Grid};
 use crate::lineedit::{EditResult, LineEdit};
-use crate::ops::{archive_format, Answer, ArcItem, ArchiveFormat, Job, JobKind, Question, Resolution};
+use crate::ops::{archive_format, Answer, ArcItem, ArchiveFormat, Job, JobKind, Question, Resolution, UnpackSel};
 use crate::viewer::Viewer;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -32,6 +32,8 @@ enum InputPurpose {
     PackName,
     /// 解凍先（書庫）
     UnpackDest(PathBuf),
+    /// 書庫の中で選んだ項目の解凍先
+    ArcExtract(PathBuf, UnpackSel),
     Rename(OsString),
     Mkdir,
     ChangeDir,
@@ -46,7 +48,7 @@ enum InputPurpose {
 enum ConfirmPurpose {
     Delete(Vec<PathBuf>),
     Quit,
-    CreateDest { kind: JobKind, sources: Vec<PathBuf>, dest: PathBuf },
+    CreateDest { kind: JobKind, sources: Vec<PathBuf>, dest: PathBuf, sel: Option<UnpackSel> },
     CancelJob,
 }
 
@@ -355,7 +357,7 @@ impl App {
         } else if skipped > 0 {
             self.set_error(format!("展開できない名前やリンクの項目 {} 個は表示していません", skipped));
         } else {
-            self.set_info("書庫の中です（読むだけ。V / Enter で表示、BS で戻る）".into());
+            self.set_info("書庫の中です（V / Enter で表示、C / U で選んだものを解凍、BS で戻る）".into());
         }
     }
 
@@ -465,7 +467,7 @@ impl App {
     /// 書庫の中では使えない操作なら true（メッセージを出す）
     fn arc_blocked(&mut self) -> bool {
         if self.arc.is_some() {
-            self.set_error("書庫の中では使えません（読むだけです。U で解凍してください）".into());
+            self.set_error("書庫の中では使えません（表示と解凍だけです。C / U で選んだものを解凍できます）".into());
             true
         } else {
             false
@@ -922,7 +924,7 @@ impl App {
     /// 文字キー（WinFD の割り当て。英字は大文字小文字を区別しない）
     fn normal_char(&mut self, c: char) -> Outcome {
         // 書庫の中では、移動・マーク・表示・ソート・絞り込み・ドライブ変更・終了だけ
-        if self.arc.is_some() && c.is_ascii_alphabetic() && !"fjlqsv".contains(c.to_ascii_lowercase()) {
+        if self.arc.is_some() && c.is_ascii_alphabetic() && !"cfjlqsuv".contains(c.to_ascii_lowercase()) {
             self.arc_blocked();
             return Outcome::None;
         }
@@ -945,6 +947,7 @@ impl App {
             _ => match c.to_ascii_lowercase() {
                 'a' => self.cmd_attr(),
                 'b' => self.not_yet("背景画像"),
+                'c' if self.arc.is_some() => self.start_arc_extract(),
                 'c' => self.start_dest_input(JobKind::Copy),
                 'd' => self.cmd_delete(),
                 'e' => self.cmd_editor(),
@@ -994,6 +997,7 @@ impl App {
                     self.modal = Some(Modal::Menu { title: "ソート".into(), items, sel, purpose: MenuPurpose::Sort });
                 }
                 't' => self.not_yet("ツリー表示"),
+                'u' if self.arc.is_some() => self.start_arc_extract(),
                 'u' => self.start_unpack(),
                 'v' => self.cmd_view(),
                 'w' => self.not_yet("再配置書込（NTFS では効果がありません）"),
@@ -1518,6 +1522,39 @@ impl App {
         });
     }
 
+    /// 書庫の中で C / U: マークした項目（なければカーソル位置）を解凍する。
+    /// 解凍先には今いる書庫の中のフォルダより下の部分だけを作る。
+    fn start_arc_extract(&mut self) {
+        let Some(a) = self.arc.as_ref() else { return };
+        let mut names: Vec<&Entry> = self.entries.iter().filter(|e| !e.is_parent && self.marks.contains(&e.name)).collect();
+        if names.is_empty() {
+            match self.cur() {
+                Some(e) if !e.is_parent => names.push(e),
+                _ => return self.set_error("解凍する項目にカーソルを合わせるか、マークしてください".into()),
+            }
+        }
+        let what = if names.len() == 1 { names[0].disp.clone() } else { format!("{} 項目", names.len()) };
+        let picks: Vec<Vec<String>> = names
+            .iter()
+            .map(|e| {
+                let mut p = a.dir.clone();
+                p.push(e.disp.clone());
+                p
+            })
+            .collect();
+        let sel = UnpackSel { base: a.dir.clone(), picks };
+        let archive = a.path.clone();
+        let init = self.hist(Hist::Dest).last().cloned().unwrap_or_else(|| disp_path(&self.cwd));
+        let edit = LineEdit::new(&init, self.hist(Hist::Dest)).selected();
+        self.modal = Some(Modal::Input {
+            title: "解凍".into(),
+            hint: format!("{} の解凍先:", what),
+            edit,
+            purpose: InputPurpose::ArcExtract(archive, sel),
+            hist: Hist::Dest,
+        });
+    }
+
     /// U: カーソル位置の書庫を解凍する
     fn start_unpack(&mut self) {
         let Some(e) = self.cur() else { return };
@@ -1699,7 +1736,14 @@ impl App {
                     return;
                 }
                 let dest = fsutil::resolve(&self.cwd, &text);
-                self.start_dest_job(JobKind::Unpack, vec![archive], dest);
+                self.start_dest_job(JobKind::Unpack, vec![archive], dest, None);
+            }
+            InputPurpose::ArcExtract(archive, sel) => {
+                if text.trim().is_empty() {
+                    return;
+                }
+                let dest = fsutil::resolve(&self.cwd, &text);
+                self.start_dest_job(JobKind::Unpack, vec![archive], dest, Some(sel));
             }
             InputPurpose::CopyDest | InputPurpose::MoveDest => {
                 let kind = if matches!(purpose, InputPurpose::CopyDest) { JobKind::Copy } else { JobKind::Move };
@@ -1708,7 +1752,7 @@ impl App {
                 }
                 let dest = fsutil::resolve(&self.cwd, &text);
                 let sources = self.targets();
-                self.start_dest_job(kind, sources, dest);
+                self.start_dest_job(kind, sources, dest, None);
             }
             InputPurpose::Rename(old) => {
                 self.do_rename(old, text);
@@ -1859,9 +1903,9 @@ impl App {
     fn confirm_done(&mut self, purpose: ConfirmPurpose) -> Outcome {
         match purpose {
             ConfirmPurpose::Quit => return Outcome::Quit,
-            ConfirmPurpose::Delete(t) => self.start_job(JobKind::Delete, t, None),
-            ConfirmPurpose::CreateDest { kind, sources, dest } => match std::fs::create_dir_all(&dest) {
-                Ok(()) => self.start_job(kind, sources, Some(dest)),
+            ConfirmPurpose::Delete(t) => self.start_job(JobKind::Delete, t, None, None),
+            ConfirmPurpose::CreateDest { kind, sources, dest, sel } => match std::fs::create_dir_all(&dest) {
+                Ok(()) => self.start_job(kind, sources, Some(dest), sel),
                 Err(e) => self.set_error(format!("{}: {}", disp_path(&dest), e)),
             },
             ConfirmPurpose::CancelJob => {
@@ -1927,9 +1971,9 @@ impl App {
     }
 
     /// コピー・移動・解凍：コピー先ディレクトリを確かめて開始（無ければ作成を確認）
-    fn start_dest_job(&mut self, kind: JobKind, sources: Vec<PathBuf>, dest: PathBuf) {
+    fn start_dest_job(&mut self, kind: JobKind, sources: Vec<PathBuf>, dest: PathBuf, sel: Option<UnpackSel>) {
         match std::fs::metadata(&dest) {
-            Ok(m) if m.is_dir() => self.start_job(kind, sources, Some(dest)),
+            Ok(m) if m.is_dir() => self.start_job(kind, sources, Some(dest), sel),
             Ok(_) => self.set_error(format!("{} はディレクトリではありません", disp_path(&dest))),
             // 「存在しない」と確定できたときだけ作成を提案する
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => self.set_error(format!("{}: 確認できません: {}", disp_path(&dest), e)),
@@ -1942,20 +1986,20 @@ impl App {
                         String::new(),
                         "[Y] はい   [N] いいえ".into(),
                     ],
-                    purpose: ConfirmPurpose::CreateDest { kind, sources, dest },
+                    purpose: ConfirmPurpose::CreateDest { kind, sources, dest, sel },
                 });
             }
         }
     }
 
-    fn start_job(&mut self, kind: JobKind, sources: Vec<PathBuf>, dest: Option<PathBuf>) {
+    fn start_job(&mut self, kind: JobKind, sources: Vec<PathBuf>, dest: Option<PathBuf>, sel: Option<UnpackSel>) {
         if sources.is_empty() {
             return;
         }
         if let Some(d) = &dest {
             self.push_hist(Hist::Dest, &disp_path(d));
         }
-        self.job = Some(Job::start(kind, sources, dest));
+        self.job = Some(Job::start_with(kind, sources, dest, sel));
         crate::start_timer(self.hwnd);
     }
 
@@ -2421,7 +2465,7 @@ K  Shift+F5   ディレクトリ作成       N  新しい空のファイル
 P  Shift+F10  圧縮（.zip / .lzh）     U  F10  解凍（zip lzh 7z rar tar cab iso など）
 E  Shift+F8   エディタで編集         Shift+Enter  同じ
 V  Shift+F9   テキスト表示           Enter  閲覧（画像・音声などは関連付け）
-Enter（zip / lzh の上で）  書庫の中を一覧（読むだけ。V / Enter で表示、BS で戻る）
+Enter（zip / lzh の上で）  書庫の中を一覧（V / Enter で表示、C / U でマークしたものを解凍、BS で戻る）
 Z  Shift+X    関連付けで開く         Alt+Enter  プロパティ
 X  F2         引数付きコマンドライン実行
 H  Shift+F6   コマンドライン実行（空 Enter でコマンドプロンプト）
@@ -2903,7 +2947,7 @@ mod tests {
         press(&mut app, VK_F4, false, false, None);
         press(&mut app, VK_F4, false, true, None);
         key(&mut app, 'r');
-        key(&mut app, 'c');
+        key(&mut app, 'm');
         key(&mut app, 'k');
         assert!(app.modal.is_none() && app.job.is_none());
         assert_eq!(std::fs::read_to_string(t.0.join("a.txt")).unwrap(), "hello\nworld\n");
@@ -2970,6 +3014,34 @@ mod tests {
         key(&mut app, 'v');
         assert!(screen(&mut app).contains("サブの中身"));
         press(&mut app, VK_ESCAPE, false, false, Some('\x1b'));
+        // 書庫の中で C: 今いるフォルダを基準に、カーソル位置の項目だけを解凍（解凍後も書庫の中のまま）
+        key(&mut app, 'c');
+        let sc = screen(&mut app);
+        assert!(sc.contains("中身.txt の解凍先"), "{}", sc);
+        typed(&mut app, "\x15part\r");
+        key(&mut app, 'y');
+        wait_job(&mut app);
+        assert_eq!(std::fs::read_to_string(t.0.join("part").join("中身.txt")).unwrap(), "サブの中身");
+        assert_eq!(std::fs::read_dir(t.0.join("part")).unwrap().count(), 1);
+        assert!(app.arc.is_some());
+        assert!(app.status.as_ref().unwrap().0.contains("解凍"), "{:?}", app.status);
+        // 一番上へ戻り、マークした 2 つを U で解凍（フォルダは中身ごと）
+        key(&mut app, '\x08');
+        goto(&mut app, "sub");
+        press(&mut app, VK_SPACE, false, false, Some(' '));
+        goto(&mut app, "a.txt");
+        press(&mut app, VK_SPACE, false, false, Some(' '));
+        key(&mut app, 'u');
+        assert!(screen(&mut app).contains("2 項目 の解凍先"));
+        typed(&mut app, "\x15part2\r");
+        key(&mut app, 'y');
+        wait_job(&mut app);
+        assert_eq!(std::fs::read_to_string(t.0.join("part2").join("a.txt")).unwrap(), "hello\nworld\n");
+        assert_eq!(std::fs::read_to_string(t.0.join("part2").join("sub").join("中身.txt")).unwrap(), "サブの中身");
+        assert!(app.marks.is_empty());
+        goto(&mut app, "sub");
+        key(&mut app, '\r');
+        goto(&mut app, "中身.txt");
         // F7 / Shift+R で読み直しても書庫の中のまま
         key(&mut app, 'R');
         assert!(app.arc.is_some());
