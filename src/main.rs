@@ -471,7 +471,44 @@ fn change_font_size(hwnd: HWND, delta: i32) {
         let (c, r) = grid_size(hwnd, &st.r);
         st.grid.resize(c, r);
     });
+    ensure_min_width(hwnd);
     invalidate(hwnd);
+}
+
+/// Shift の状態をファンクションキー欄に反映する（変わったときだけ描き直す）
+fn sync_shift(hwnd: HWND, force: Option<bool>) {
+    let down = force.unwrap_or_else(|| unsafe { GetKeyState(VK_SHIFT as i32) } < 0);
+    let changed = with_state(|st| std::mem::replace(&mut st.app.shift_down, down) != down).unwrap_or(false);
+    if changed {
+        invalidate(hwnd);
+    }
+}
+
+/// ファンクションキー欄が収まるウィンドウの幅（作業領域の幅まで）
+fn min_window_width(hwnd: HWND, r: &Renderer) -> i32 {
+    unsafe {
+        let mut rc = RECT { left: 0, top: 0, right: app::FKEY_BAR_WIDTH as i32 * r.cell_w, bottom: r.cell_h };
+        AdjustWindowRectExForDpi(&mut rc, WS_OVERLAPPEDWINDOW, 0, 0, r.dpi);
+        let mut mi: MONITORINFO = std::mem::zeroed();
+        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi);
+        (rc.right - rc.left).min(mi.rcWork.right - mi.rcWork.left)
+    }
+}
+
+/// 文字を大きくしたなどで最小幅より狭くなっていれば広げる
+fn ensure_min_width(hwnd: HWND) {
+    let Some(min) = with_state(|st| min_window_width(hwnd, &st.r)) else { return };
+    unsafe {
+        if IsZoomed(hwnd) != 0 || IsIconic(hwnd) != 0 {
+            return;
+        }
+        let mut wr: RECT = std::mem::zeroed();
+        GetWindowRect(hwnd, &mut wr);
+        if wr.right - wr.left < min {
+            SetWindowPos(hwnd, null_mut(), 0, 0, min, wr.bottom - wr.top, SWP_NOZORDER | SWP_NOMOVE | SWP_NOACTIVATE);
+        }
+    }
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -504,8 +541,29 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             invalidate(hwnd);
             0
         }
+        WM_KEYUP | WM_SYSKEYUP => {
+            sync_shift(hwnd, None);
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
+        WM_KILLFOCUS => {
+            sync_shift(hwnd, Some(false));
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
+        WM_GETMINMAXINFO => {
+            // ファンクションキー欄が収まる幅より狭くしない（画面より広くはしない）
+            if let Some(w) = with_state(|st| min_window_width(hwnd, &st.r)) {
+                let mmi = &mut *(lp as *mut MINMAXINFO);
+                mmi.ptMinTrackSize.x = mmi.ptMinTrackSize.x.max(w);
+            }
+            0
+        }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             let vk = wp as u16;
+            sync_shift(hwnd, None);
+            // Shift / Ctrl を押しただけではコマンドにしない（ステータス行のメッセージも消さない）
+            if matches!(vk, VK_SHIFT | VK_CONTROL) {
+                return 0;
+            }
             let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
             let shift = GetKeyState(VK_SHIFT as i32) < 0;
             let alt = msg == WM_SYSKEYDOWN && (lp >> 29) & 1 != 0;
@@ -590,15 +648,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             // 一覧は戻ってきても読み直さない（明示 Shift+R）。設定ファイルだけは、
             // Alt+F5 のエディタで書き換えられていれば読み直して反映する
             if (wp & 0xFFFF) as u32 != WA_INACTIVE {
-                with_state(|st| {
-                    if st.app.reload_config_if_changed() {
+                let font_changed = with_state(|st| {
+                    let changed = st.app.reload_config_if_changed();
+                    if changed {
                         let face = st.app.cfg.font.clone();
                         let size = st.app.cfg.font_size;
                         st.r.set_font(&face, size);
                         let (c, r) = grid_size(hwnd, &st.r);
                         st.grid.resize(c, r);
                     }
+                    changed
                 });
+                if font_changed == Some(true) {
+                    ensure_min_width(hwnd);
+                }
+                sync_shift(hwnd, None);
                 invalidate(hwnd);
             }
             DefWindowProcW(hwnd, msg, wp, lp)
@@ -613,6 +677,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 st.r.set_font(&face, size);
             });
             SetWindowPos(hwnd, null_mut(), rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, SWP_NOZORDER | SWP_NOACTIVATE);
+            ensure_min_width(hwnd);
             invalidate(hwnd);
             0
         }
@@ -717,6 +782,8 @@ fn main() {
         STATE.with(|s| {
             *s.borrow_mut() = Some(State { app, grid: Grid::new(c, rows), r, ime_on: true, title: String::new() });
         });
+        // 保存してあった大きさが、ファンクションキー欄の入る幅より狭ければ広げる
+        ensure_min_width(hwnd);
         ShowWindow(hwnd, SW_SHOWDEFAULT);
         UpdateWindow(hwnd);
 

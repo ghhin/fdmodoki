@@ -29,10 +29,14 @@ pub mod attr {
     pub const INFO: Attr = 15;
     pub const LINK: Attr = 16;
     pub const DIM: Attr = 17;
+    /// ファンクションキー欄のラベル
+    pub const FKEY: Attr = 18;
+    /// ファンクションキー欄の、対応する英字キーの文字
+    pub const FKEY_KEY: Attr = 19;
 }
 
 /// (前景色, 背景色) を 0xRRGGBB で
-pub const PALETTE: [(u32, u32); 18] = [
+pub const PALETTE: [(u32, u32); 20] = [
     (0xC0C0C0, 0x000000), // NORMAL
     (0x40E0FF, 0x000000), // DIR
     (0x707070, 0x000000), // HIDDEN
@@ -51,6 +55,8 @@ pub const PALETTE: [(u32, u32); 18] = [
     (0xE0E0E0, 0x202020), // INFO
     (0xFF80FF, 0x000000), // LINK
     (0x808080, 0x0030A0), // DIM (dialog)
+    (0x000000, 0x00E0E0), // FKEY
+    (0x000000, 0xFFFF00), // FKEY_KEY
 ];
 
 #[derive(Clone, Copy, PartialEq)]

@@ -164,6 +164,8 @@ pub struct App {
     // レイアウト（マウス用に保持）
     list_y: usize,
     list_h: usize,
+    /// Shift を押しているか（ファンクションキー欄を Shift+F1〜F12 の表示にする）
+    pub shift_down: bool,
     col_w: usize,
 }
 
@@ -221,6 +223,7 @@ impl App {
             cfg_path: crate::config::config_path(),
             list_y: LIST_Y,
             list_h: 1,
+            shift_down: false,
             col_w: 1,
         };
         if let Err(e) = app.chdir(&cwd, None) {
@@ -2833,7 +2836,9 @@ impl App {
 
     fn draw_footer(&self, g: &mut Grid) {
         let cols = g.cols;
-        let y = g.rows - 2;
+        self.draw_fkeys(g, g.rows - 2);
+        // 最下行はステータス（メッセージが無ければカーソル位置の情報）
+        let y = g.rows - 1;
         g.fill(0, y, cols, ' ', attr::INFO);
         if let Some((s, err)) = &self.status {
             g.put(0, y, &format!(" {}", s), if *err { attr::ERROR } else { attr::INFO }, cols);
@@ -2850,9 +2855,28 @@ impl App {
                 g.put(cols.saturating_sub(iw), y, &info, attr::INFO, iw);
             }
         }
-        let y = g.rows - 1;
-        g.fill(0, y, cols, ' ', attr::HELP);
-        g.put(0, y, HELP_LINE, attr::HELP, cols);
+    }
+
+    /// ファンクションキー欄（WinFD と同じく F1〜F12 を 4 つずつ 3 組。Shift を押している間は Shift+F1〜F12）
+    fn draw_fkeys(&self, g: &mut Grid, y: usize) {
+        let cols = g.cols;
+        g.fill(0, y, cols, ' ', attr::NORMAL);
+        let keys = if self.shift_down { &SHIFT_FKEYS } else { &FKEYS };
+        let x0 = cols.saturating_sub(FKEY_BAR_WIDTH) / 2;
+        for (i, (label, key)) in keys.iter().enumerate() {
+            let x = x0 + fkey_x(i);
+            if x >= cols {
+                break;
+            }
+            let w = FKEY_W.min(cols - x);
+            g.fill(x, y, w, ' ', attr::FKEY);
+            g.put(x, y, label, attr::FKEY, w);
+            // Q は設定 q_key=quick ならクイックアクセスなので、Shift+F11（終了）の Q は強調しない
+            let key = if self.shift_down && i == 10 && self.cfg.q_key == "quick" { None } else { *key };
+            if let Some(k) = key.filter(|&k| k < w) {
+                g.put(x + k, y, &label[k..k + 1], attr::FKEY_KEY, 1);
+            }
+        }
     }
 
     fn draw_progress(&self, g: &mut Grid) {
@@ -3092,7 +3116,48 @@ fn open_kind(name: &str) -> OpenKind {
     }
 }
 
-const HELP_LINE: &str = " A:属性 C:複写 D:削除 E:編集 F:検索 H:shell I:情報 K:mkdir L:drive M:移動 N:新規 R:改名 S:sort V:閲覧 X:実行 Z:関連付け Q:終了 ?:help";
+/// ファンクションキー欄の F1〜F12（ラベル, 同じ働きの英字キーの位置）。WinFD と同じ並び
+const FKEYS: [(&str, Option<usize>); 12] = [
+    ("help", None),
+    ("eXec", Some(1)),
+    ("Copy", Some(0)),
+    ("Delet", Some(0)),
+    ("Renam", Some(0)),
+    ("Sort", Some(0)),
+    ("Find", Some(0)),
+    ("Tree", Some(0)),
+    ("Logds", Some(0)),
+    ("Unpac", Some(0)),
+    ("top", None),
+    ("botto", None),
+];
+
+/// Shift+F1〜F12
+const SHIFT_FKEYS: [(&str, Option<usize>); 12] = [
+    ("Attr", Some(0)),
+    ("Info", Some(0)),
+    ("Move", Some(0)),
+    ("rmDir", Some(2)),
+    ("mKdir", Some(1)),
+    ("sHell", Some(1)),
+    ("Refrs", Some(0)),
+    ("Edito", Some(0)),
+    ("View", Some(0)),
+    ("Pack", Some(0)),
+    ("Quit", Some(0)),
+    ("", None),
+];
+
+/// ラベル 1 つの幅
+const FKEY_W: usize = 5;
+
+/// i 番目（0 = F1）のラベルの左端。ラベルの間は 1 文字、4 つごとの組の間は 3 文字あける
+fn fkey_x(i: usize) -> usize {
+    i * (FKEY_W + 1) + (i / 4) * 2
+}
+
+/// ファンクションキー欄の幅（ウィンドウはこれより狭くしない）
+pub const FKEY_BAR_WIDTH: usize = 11 * (FKEY_W + 1) + 2 * 2 + FKEY_W;
 
 const HELP: &str = "\
 WinFD 互換のキー割り当てです（英字は大文字小文字を区別しません）。
@@ -3863,6 +3928,52 @@ mod tests {
         press(&mut app, 'C' as u16, true, true, Some('\x03'));
         let Some(Modal::Menu { items, .. }) = &app.modal else { panic!() };
         assert!(items.iter().any(|i| i.key == 'N' && i.label.contains("ほか 1 個")), "{:?}", items.iter().map(|i| &i.label).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn function_key_bar_and_status_line() {
+        let (_t, mut app) = setup("fkeys");
+        let row = |g: &Grid, y: usize| -> (String, Vec<crate::grid::Attr>) {
+            let cells = &g.cells[y * g.cols..(y + 1) * g.cols];
+            (cells.iter().filter(|c| !c.cont).map(|c| c.ch).collect(), cells.iter().map(|c| c.attr).collect())
+        };
+        let mut g = Grid::new(FKEY_BAR_WIDTH, 25);
+        app.draw(&mut g);
+        // 下から 2 行目がファンクションキー欄（最小幅ちょうどで全部入る）
+        let (text, attrs) = row(&g, 23);
+        assert_eq!(text, "help  eXec  Copy  Delet   Renam Sort  Find  Tree    Logds Unpac top   botto");
+        // ラベルは水色、対応する英字キーだけ黄色
+        let x = text.find("eXec").unwrap();
+        assert_eq!(&attrs[x..x + 5], [attr::FKEY, attr::FKEY_KEY, attr::FKEY, attr::FKEY, attr::FKEY]);
+        assert_eq!(attrs[text.find("help").unwrap()], attr::FKEY, "help は英字キーなし");
+        assert_eq!(attrs[x + 5], attr::NORMAL, "ラベルの間はあける");
+        // Shift を押している間は Shift+F1〜F12
+        app.shift_down = true;
+        app.draw(&mut g);
+        let (text, attrs) = row(&g, 23);
+        assert_eq!(text, "Attr  Info  Move  rmDir   mKdir sHell Refrs Edito   View  Pack  Quit       ");
+        let x = text.find("rmDir").unwrap();
+        assert_eq!(attrs[x + 2], attr::FKEY_KEY);
+        assert_eq!(attrs[70], attr::FKEY, "Shift+F12 は空の枠");
+        let q = text.find("Quit").unwrap();
+        assert_eq!(attrs[q], attr::FKEY_KEY);
+        // q_key=quick なら Q はクイックアクセスなので、終了の Q は強調しない
+        app.cfg.q_key = "quick".into();
+        app.draw(&mut g);
+        assert_eq!(row(&g, 23).1[q], attr::FKEY);
+        app.shift_down = false;
+        // 最下行はステータス（メッセージ、無ければカーソル位置の情報）
+        app.set_info("テストのメッセージ".into());
+        app.draw(&mut g);
+        assert!(row(&g, 24).0.contains("テストのメッセージ"));
+        app.status = None;
+        goto(&mut app, "a.txt");
+        app.draw(&mut g);
+        assert!(row(&g, 24).0.contains("a.txt") && row(&g, 24).0.contains("バイト"));
+        // 広いウィンドウでは中央に置く
+        let mut g = Grid::new(FKEY_BAR_WIDTH + 20, 25);
+        app.draw(&mut g);
+        assert!(row(&g, 23).0.starts_with(&format!("{}help", " ".repeat(10))));
     }
 
     #[test]
