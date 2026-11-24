@@ -200,7 +200,10 @@ pub enum Done {
 pub fn play_audio(path: &Path, notify: isize) -> Result<(), String> {
     stop_audio();
     let (player, flags) = new_player(path, notify).map_err(err_text)?;
-    player.Play().map_err(err_text)?;
+    if let Err(e) = player.Play() {
+        let _ = player.Close();
+        return Err(err_text(e));
+    }
     AUDIO.with(|a| *a.borrow_mut() = Some(Audio { player, path: path.to_path_buf(), flags, retried: false }));
     Ok(())
 }
@@ -412,7 +415,11 @@ pub fn open_video(path: &Path, notify: isize) -> Result<(), String> {
         ShowWindow(hwnd, SW_SHOWNORMAL);
         SetForegroundWindow(hwnd);
     }
-    player.Play().map_err(err_text)?;
+    if let Err(e) = player.Play() {
+        // ウィンドウを閉じる（WM_DESTROY で VIDEO から外してプレイヤーも閉じる）。呼び出し側は関連付けで開く
+        unsafe { DestroyWindow(hwnd) };
+        return Err(err_text(e));
+    }
     Ok(())
 }
 
@@ -641,6 +648,24 @@ pub mod tests {
         p.Play().unwrap();
         assert!(wait(|| f.failed.lock().unwrap().is_some()));
         p.Close().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 動画ウィンドウを閉じると（再生開始に失敗したときの後始末も同じ）、登録もプレイヤーも片付く
+    #[test]
+    fn video_window_cleans_up_on_destroy() {
+        let dir = std::env::temp_dir().join(format!("fdmodoki_video_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("v.wav");
+        write_silent_wav(&p, 2000);
+        open_video(&p, 0).unwrap();
+        let (hwnd, player) = VIDEO.with(|v| v.borrow().as_ref().map(|x| (x.hwnd, x.player.clone()))).expect("登録される");
+        assert!(unsafe { IsWindow(hwnd as HWND) } != 0);
+        unsafe { DestroyWindow(hwnd as HWND) };
+        assert!(VIDEO.with(|v| v.borrow().is_none()), "閉じたら登録が外れる");
+        assert!(unsafe { IsWindow(hwnd as HWND) } == 0);
+        // プレイヤーは閉じられている（閉じた後の操作はエラーになる）
+        assert!(player.Play().is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
