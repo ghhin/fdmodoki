@@ -129,6 +129,12 @@ fn parse_num<T: std::str::FromStr>(v: &str) -> Result<T, String> {
     v.trim().parse().map_err(|_| "数値ではありません".to_string())
 }
 
+/// 範囲内の数値。範囲外なら（丸めずに）おかしな値として扱う
+fn parse_range<T: std::str::FromStr + PartialOrd + std::fmt::Display>(v: &str, min: T, max: T) -> Result<T, String> {
+    let n: T = parse_num(v)?;
+    if n < min || n > max { Err(format!("{}〜{} の範囲で書いてください", min, max)) } else { Ok(n) }
+}
+
 fn one_of(v: &str, allowed: &[&str]) -> Result<String, String> {
     let v = v.trim().to_ascii_lowercase();
     if allowed.contains(&v.as_str()) { Ok(v) } else { Err(format!("{} のどれかを書いてください", allowed.join(" / "))) }
@@ -194,9 +200,9 @@ impl Config {
     fn apply(&mut self, k: &str, v: &str) -> Result<(), String> {
         match k {
             "font" => self.font = v.to_string(),
-            "font_size" => self.font_size = parse_num::<i32>(v)?.clamp(8, 72),
+            "font_size" => self.font_size = parse_range(v, 8, 72)?,
             "editor" => self.editor = v.to_string(),
-            "columns" => self.columns = parse_num::<usize>(v)?.clamp(1, 9),
+            "columns" => self.columns = parse_range(v, 1, 9)?,
             "sort" => self.sort = one_of(v, &["name", "ext", "size", "date", "none"])?,
             "sort_reverse" => self.sort_reverse = parse_bool(v)?,
             "show_hidden" => self.show_hidden = parse_bool(v)?,
@@ -206,7 +212,7 @@ impl Config {
             "win_w" => self.win_w = if v.is_empty() { 0 } else { parse_num(v)? },
             "win_h" => self.win_h = if v.is_empty() { 0 } else { parse_num(v)? },
             "image_enlarge" => self.image_enlarge = parse_bool(v)?,
-            "view_limit_mb" => self.view_limit_mb = parse_num::<u64>(v)?.clamp(1, 2048),
+            "view_limit_mb" => self.view_limit_mb = parse_range(v, 1, 2048)?,
             "view_large" => self.view_large = one_of(v, &["head", "ask", "editor", "assoc"])?,
             "q_key" => self.q_key = one_of(v, &["quit", "quick"])?,
             "home_dir" => self.home_dir = v.to_string(),
@@ -467,6 +473,15 @@ mod tests {
         assert!(text.contains("font_size=16") && text.contains("sort=name"));
         // 書き間違いの無いファイルなら知らせない
         assert!(Config::default().warning_text().is_none());
+        // 範囲外の数値も知らせて既定値を使う（丸めない）
+        std::fs::write(&p, "font_size=999\r\ncolumns=0\r\nview_limit_mb=99999\r\nview_limit_mb=2048\r\nfont_size=8\r\n").unwrap();
+        let c = Config::load_from(&p);
+        assert_eq!(c.columns, 2);
+        assert_eq!((c.view_limit_mb, c.font_size), (2048, 8), "範囲の端は使える");
+        assert_eq!(c.warnings.len(), 3, "{:?}", c.warnings);
+        assert!(c.warnings[0].starts_with("1 行目: font_size: 8〜72 の範囲"), "{:?}", c.warnings);
+        assert!(c.warnings[1].starts_with("2 行目: columns: 1〜9 の範囲"), "{:?}", c.warnings);
+        assert!(c.warnings[2].starts_with("3 行目: view_limit_mb: 1〜2048 の範囲"), "{:?}", c.warnings);
         // 同じ設定が 2 回あれば知らせる（後ろの値が使われる）
         std::fs::write(&p, "home_dir=C:\\a\r\nhome_dir=C:\\b\r\nQUICK_X=C:\\x\r\nquick_x=C:\\y\r\n").unwrap();
         let c = Config::load_from(&p);
