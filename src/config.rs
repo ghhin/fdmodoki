@@ -1,6 +1,11 @@
 //! 設定ファイル (%APPDATA%\fdmodoki\fdmodoki.ini)
 //! `key=value` 形式の単純なテキスト。UTF-8 で読み書きする。
+//!
+//! 保存するときは今のファイルを読み、値の意味が変わった行だけを書き換える
+//! （ユーザーが書いたコメント・行の順番・知らない行はそのまま残す）。
+//! ファイルに無い設定は、説明のコメントと一緒に末尾へ足す。
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone)]
@@ -33,6 +38,8 @@ pub struct Config {
     pub start_in_home: bool,
     /// Enter で音声・動画を fdmodoki で再生する（false なら関連付けで開く）
     pub media_play: bool,
+    /// 読み込みで見つかった書き間違い（「12 行目: 不明な設定 xxx」など。保存はしない）
+    pub warnings: Vec<String>,
 }
 
 impl Default for Config {
@@ -58,9 +65,38 @@ impl Default for Config {
             home_dir: String::new(),
             start_in_home: false,
             media_play: true,
+            warnings: Vec::new(),
         }
     }
 }
+
+/// 保存する設定と、その前に書く説明（新しく書くとき・足すときに使う）
+const ITEMS: &[(&str, &str)] = &[
+    ("font", ""),
+    ("font_size", ""),
+    ("editor", ""),
+    ("columns", ""),
+    ("sort", "; name / ext / size / date / none"),
+    ("sort_reverse", ""),
+    ("show_hidden", ""),
+    ("show_system", ""),
+    ("confirm_quit", ""),
+    ("last_dir", ""),
+    ("win_w", ""),
+    ("win_h", ""),
+    ("image_enlarge", "; 画像ビューアの全体表示で、ウィンドウより小さい画像を拡大する (true / false)"),
+    ("view_limit_mb", "; テキストビューアで読む上限 (MB、1〜2048)"),
+    (
+        "view_large",
+        "; 上限より大きいファイルを Enter / V で開いたとき\r\n;   head = 先頭だけ表示 / ask = その都度選ぶ / editor = エディタで開く / assoc = 関連付けで開く",
+    ),
+    ("q_key", "; Q キーの動作：quit = 終了 / quick = クイックアクセス（終了は Ctrl+Q）"),
+    ("home_dir", "; ホームディレクトリ（Ctrl+Home で移動。空ならルートへ）"),
+    ("start_in_home", "; 起動時にホームディレクトリから始める (true / false。false なら前回終了時の場所)"),
+    ("media_play", "; Enter で音声・動画を fdmodoki で再生する (true / false。false なら関連付けで開く)"),
+];
+
+const QUICK_NOTE: &str = "; クイックアクセス：quick_キー=ディレクトリ（キーは英数字 1 文字）";
 
 pub fn config_path() -> PathBuf {
     let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
@@ -81,8 +117,26 @@ pub fn quick_key(name: &str) -> Option<char> {
     if cs.next().is_none() && c.is_ascii_alphanumeric() { Some(c.to_ascii_uppercase()) } else { None }
 }
 
-fn parse_bool(v: &str) -> bool {
-    matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
+fn parse_bool(v: &str) -> Result<bool, String> {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        _ => Err("true か false を書いてください".into()),
+    }
+}
+
+fn parse_num<T: std::str::FromStr>(v: &str) -> Result<T, String> {
+    v.trim().parse().map_err(|_| "数値ではありません".to_string())
+}
+
+fn one_of(v: &str, allowed: &[&str]) -> Result<String, String> {
+    let v = v.trim().to_ascii_lowercase();
+    if allowed.contains(&v.as_str()) { Ok(v) } else { Err(format!("{} のどれかを書いてください", allowed.join(" / "))) }
+}
+
+/// コメント・空行・セクション見出しか
+fn is_comment(t: &str) -> bool {
+    t.is_empty() || t.starts_with(';') || t.starts_with('#') || t.starts_with('[')
 }
 
 impl Config {
@@ -103,41 +157,25 @@ impl Config {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(c),
             Err(e) => return Err(e),
         };
-        for line in text.lines() {
-            let line = line.trim().trim_start_matches('\u{feff}');
-            if line.is_empty() || line.starts_with(';') || line.starts_with('#') || line.starts_with('[') {
+        let mut first_line: std::collections::HashMap<String, usize> = Default::default();
+        for (i, line) in text.lines().enumerate() {
+            let t = line.trim_start_matches('\u{feff}').trim();
+            if is_comment(t) {
                 continue;
             }
-            let Some((k, v)) = line.split_once('=') else { continue };
-            let (k, v) = (k.trim().to_ascii_lowercase(), v.trim().to_string());
-            match k.as_str() {
-                "font" => c.font = v,
-                "font_size" => c.font_size = v.parse().unwrap_or(c.font_size).clamp(8, 72),
-                "editor" => c.editor = v,
-                "columns" => c.columns = v.parse().unwrap_or(c.columns).clamp(1, 9),
-                "sort" => c.sort = v,
-                "sort_reverse" => c.sort_reverse = parse_bool(&v),
-                "show_hidden" => c.show_hidden = parse_bool(&v),
-                "show_system" => c.show_system = parse_bool(&v),
-                "last_dir" => c.last_dir = v,
-                "confirm_quit" => c.confirm_quit = parse_bool(&v),
-                "win_w" => c.win_w = v.parse().unwrap_or(0),
-                "win_h" => c.win_h = v.parse().unwrap_or(0),
-                "image_enlarge" => c.image_enlarge = parse_bool(&v),
-                "view_limit_mb" => c.view_limit_mb = v.parse().unwrap_or(c.view_limit_mb).clamp(1, 2048),
-                "view_large" => c.view_large = v.to_ascii_lowercase(),
-                "q_key" => c.q_key = v.to_ascii_lowercase(),
-                "home_dir" => c.home_dir = v,
-                "start_in_home" => c.start_in_home = parse_bool(&v),
-                "media_play" => c.media_play = parse_bool(&v),
-                k => {
-                    // quick_a=C:\work のように、キー 1 文字ごとに 1 行
-                    if let Some(key) = quick_key(k) {
-                        if v.is_empty() {
-                            c.quick.remove(&key);
-                        } else {
-                            c.quick.insert(key, v);
-                        }
+            let Some((k, v)) = t.split_once('=') else {
+                c.warnings.push(format!("{} 行目: 「キー=値」の形ではありません（{}）", i + 1, t));
+                continue;
+            };
+            let k = k.trim().to_ascii_lowercase();
+            match c.apply(&k, v.trim()) {
+                Err(m) => c.warnings.push(format!("{} 行目: {}: {}", i + 1, k, m)),
+                Ok(()) => {
+                    // 同じ設定が 2 回あると後ろが使われる（保存するとどちらもその値になる）
+                    if let Some(n) = first_line.get(&k) {
+                        c.warnings.push(format!("{} 行目: {}: {} 行目にもあります（後ろの行が使われます）", i + 1, k, n));
+                    } else {
+                        first_line.insert(k, i + 1);
                     }
                 }
             }
@@ -145,70 +183,306 @@ impl Config {
         Ok(c)
     }
 
+    /// 書き間違いの知らせ（最初の 1 件と件数）
+    pub fn warning_text(&self) -> Option<String> {
+        let first = self.warnings.first()?;
+        let more = if self.warnings.len() > 1 { format!("（ほか {} 件）", self.warnings.len() - 1) } else { String::new() };
+        Some(format!("設定ファイル {}{}　Alt+F5 で開いて直せます", first, more))
+    }
+
+    /// 設定 1 つを反映する。おかしな値なら今の値のままにして説明を返す
+    fn apply(&mut self, k: &str, v: &str) -> Result<(), String> {
+        match k {
+            "font" => self.font = v.to_string(),
+            "font_size" => self.font_size = parse_num::<i32>(v)?.clamp(8, 72),
+            "editor" => self.editor = v.to_string(),
+            "columns" => self.columns = parse_num::<usize>(v)?.clamp(1, 9),
+            "sort" => self.sort = one_of(v, &["name", "ext", "size", "date", "none"])?,
+            "sort_reverse" => self.sort_reverse = parse_bool(v)?,
+            "show_hidden" => self.show_hidden = parse_bool(v)?,
+            "show_system" => self.show_system = parse_bool(v)?,
+            "last_dir" => self.last_dir = v.to_string(),
+            "confirm_quit" => self.confirm_quit = parse_bool(v)?,
+            "win_w" => self.win_w = if v.is_empty() { 0 } else { parse_num(v)? },
+            "win_h" => self.win_h = if v.is_empty() { 0 } else { parse_num(v)? },
+            "image_enlarge" => self.image_enlarge = parse_bool(v)?,
+            "view_limit_mb" => self.view_limit_mb = parse_num::<u64>(v)?.clamp(1, 2048),
+            "view_large" => self.view_large = one_of(v, &["head", "ask", "editor", "assoc"])?,
+            "q_key" => self.q_key = one_of(v, &["quit", "quick"])?,
+            "home_dir" => self.home_dir = v.to_string(),
+            "start_in_home" => self.start_in_home = parse_bool(v)?,
+            "media_play" => self.media_play = parse_bool(v)?,
+            k => {
+                // quick_a=C:\work のように、キー 1 文字ごとに 1 行。値が空なら登録なし
+                let Some(key) = quick_key(k) else {
+                    return Err(if k.starts_with("quick_") {
+                        "quick_ の後ろは英数字 1 文字にしてください".into()
+                    } else {
+                        "不明な設定です".into()
+                    });
+                };
+                if v.is_empty() {
+                    self.quick.remove(&key);
+                } else {
+                    self.quick.insert(key, v.to_string());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// 保存する形の値。知らない設定や、登録の無い quick_x は None
+    fn value_of(&self, k: &str) -> Option<String> {
+        let b = |x: bool| x.to_string();
+        Some(match k {
+            "font" => self.font.clone(),
+            "font_size" => self.font_size.to_string(),
+            "editor" => self.editor.clone(),
+            "columns" => self.columns.to_string(),
+            "sort" => self.sort.clone(),
+            "sort_reverse" => b(self.sort_reverse),
+            "show_hidden" => b(self.show_hidden),
+            "show_system" => b(self.show_system),
+            "last_dir" => self.last_dir.clone(),
+            "confirm_quit" => b(self.confirm_quit),
+            "win_w" => self.win_w.to_string(),
+            "win_h" => self.win_h.to_string(),
+            "image_enlarge" => b(self.image_enlarge),
+            "view_limit_mb" => self.view_limit_mb.to_string(),
+            "view_large" => self.view_large.clone(),
+            "q_key" => self.q_key.clone(),
+            "home_dir" => self.home_dir.clone(),
+            "start_in_home" => b(self.start_in_home),
+            "media_play" => b(self.media_play),
+            k => return self.quick.get(&quick_key(k)?).cloned(),
+        })
+    }
+
+    /// ファイルが無いときに書く内容
+    fn template(&self) -> String {
+        let mut s = String::from("; fdmodoki 設定ファイル\r\n[fdmodoki]\r\n");
+        for (k, note) in ITEMS {
+            push_item(&mut s, note, k, &self.value_of(k).unwrap_or_default());
+        }
+        s.push_str(QUICK_NOTE);
+        s.push_str("\r\n");
+        for (k, v) in &self.quick {
+            s.push_str(&format!("quick_{}={}\r\n", k.to_ascii_lowercase(), v));
+        }
+        s
+    }
+
+    /// 今のファイルに今の設定を書き込んだ内容。コメント・順番・知らない行は残し、
+    /// 値の意味が変わった行だけ書き換える（`1` と `true` のような書き方の違いはそのまま）
+    fn merged(&self, old: &str) -> String {
+        let mut out = String::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for line in old.lines() {
+            let t = line.trim_start_matches('\u{feff}').trim();
+            let eq = line.find('=');
+            let (false, Some(eq)) = (is_comment(t), eq) else {
+                out.push_str(line);
+                out.push_str("\r\n");
+                continue;
+            };
+            let k = line[..eq].trim_start_matches('\u{feff}').trim().to_ascii_lowercase();
+            let raw = &line[eq + 1..];
+            let is_quick = quick_key(&k).is_some();
+            if is_quick {
+                seen.insert(format!("quick_{}", quick_key(&k).unwrap_or(' ').to_ascii_lowercase()));
+            } else {
+                seen.insert(k.clone());
+            }
+            match self.value_of(&k) {
+                // 登録をやめたクイックアクセスは行ごと消す
+                None if is_quick => continue,
+                // 知らない設定（書き間違いなど）は直せるようにそのまま残す
+                None => out.push_str(line),
+                Some(new) => {
+                    let mut probe = Config::default();
+                    let same = probe.apply(&k, raw.trim()).is_ok() && probe.value_of(&k).as_deref() == Some(new.as_str());
+                    if same {
+                        out.push_str(line);
+                    } else {
+                        // 「=」の後ろの空白は書いたまま残す
+                        let lead = &raw[..raw.len() - raw.trim_start().len()];
+                        out.push_str(&line[..=eq]);
+                        out.push_str(lead);
+                        out.push_str(&new);
+                    }
+                }
+            }
+            out.push_str("\r\n");
+        }
+        // ファイルに無い設定を足す
+        for (k, note) in ITEMS {
+            if !seen.contains(*k) {
+                push_item(&mut out, note, k, &self.value_of(k).unwrap_or_default());
+            }
+        }
+        let new_quick: Vec<_> = self.quick.iter().filter(|(k, _)| !seen.contains(&format!("quick_{}", k.to_ascii_lowercase()))).collect();
+        if !new_quick.is_empty() && !old.contains(QUICK_NOTE) {
+            out.push_str(QUICK_NOTE);
+            out.push_str("\r\n");
+        }
+        for (k, v) in new_quick {
+            out.push_str(&format!("quick_{}={}\r\n", k.to_ascii_lowercase(), v));
+        }
+        out
+    }
+
+    /// 保存する。今のファイルを読めなかったら（消えた・押さえられているなど）書かない
     pub fn save_to(&self, p: &Path) {
         if let Some(d) = p.parent() {
             let _ = std::fs::create_dir_all(d);
         }
-        let s = format!(
-            "; fdmodoki 設定ファイル\r\n\
-             [fdmodoki]\r\n\
-             font={}\r\n\
-             font_size={}\r\n\
-             editor={}\r\n\
-             columns={}\r\n\
-             ; name / ext / size / date / none\r\n\
-             sort={}\r\n\
-             sort_reverse={}\r\n\
-             show_hidden={}\r\n\
-             show_system={}\r\n\
-             confirm_quit={}\r\n\
-             last_dir={}\r\n\
-             win_w={}\r\n\
-             win_h={}\r\n\
-             ; 画像ビューアの全体表示で、ウィンドウより小さい画像を拡大する (true / false)\r\n\
-             image_enlarge={}\r\n\
-             ; テキストビューアで読む上限 (MB、1〜2048)\r\n\
-             view_limit_mb={}\r\n\
-             ; 上限より大きいファイルを Enter / V で開いたとき\r\n\
-             ;   head = 先頭だけ表示 / ask = その都度選ぶ / editor = エディタで開く / assoc = 関連付けで開く\r\n\
-             view_large={}\r\n\
-             ; Q キーの動作：quit = 終了 / quick = クイックアクセス（終了は Ctrl+Q）\r\n\
-             q_key={}\r\n\
-             ; ホームディレクトリ（Ctrl+Home で移動。空ならルートへ）\r\n\
-             home_dir={}\r\n\
-             ; 起動時にホームディレクトリから始める (true / false。false なら前回終了時の場所)\r\n\
-             start_in_home={}\r\n\
-             ; Enter で音声・動画を fdmodoki で再生する (true / false。false なら関連付けで開く)\r\n\
-             media_play={}\r\n\
-             ; クイックアクセス：quick_キー=ディレクトリ（キーは英数字 1 文字）\r\n",
-            self.font,
-            self.font_size,
-            self.editor,
-            self.columns,
-            self.sort,
-            self.sort_reverse,
-            self.show_hidden,
-            self.show_system,
-            self.confirm_quit,
-            self.last_dir,
-            self.win_w,
-            self.win_h,
-            self.image_enlarge,
-            self.view_limit_mb,
-            self.view_large,
-            self.q_key,
-            self.home_dir,
-            self.start_in_home,
-            self.media_play
-        );
-        let mut s = s;
-        for (k, v) in &self.quick {
-            s.push_str(&format!("quick_{}={}\r\n", k.to_ascii_lowercase(), v));
-        }
+        let s = match std::fs::read(p) {
+            Ok(b) if !b.is_empty() => self.merged(&String::from_utf8_lossy(&b)),
+            Ok(_) => self.template(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => self.template(),
+            Err(_) => return,
+        };
         // 一時ファイルに書いてから置き換え（書き込み途中で壊れないように）
         let tmp = p.with_extension("ini.tmp");
         if std::fs::write(&tmp, s.as_bytes()).is_ok() {
             let _ = std::fs::rename(&tmp, p);
         }
+    }
+}
+
+fn push_item(s: &mut String, note: &str, k: &str, v: &str) {
+    if !note.is_empty() {
+        s.push_str(note);
+        s.push_str("\r\n");
+    }
+    s.push_str(&format!("{}={}\r\n", k, v));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("fdmodoki_cfg_{}_{}", name, std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d.join("fdmodoki.ini")
+    }
+
+    #[test]
+    fn new_file_round_trips() {
+        let p = tmp("new");
+        let mut c = Config::default();
+        c.home_dir = r"C:\work".into();
+        c.quick.insert('W', r"C:\work".into());
+        c.media_play = false;
+        c.save_to(&p);
+        let r = Config::load_from(&p);
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+        assert_eq!(r.home_dir, r"C:\work");
+        assert_eq!(r.quick.get(&'W').map(String::as_str), Some(r"C:\work"));
+        assert!(!r.media_play);
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(text.contains("; Q キーの動作") && text.contains("quick_w=C:\\work"));
+    }
+
+    #[test]
+    fn save_keeps_user_comments_order_and_spelling() {
+        let p = tmp("keep");
+        let user = "\u{feff}; わたしのメモ\r\n\
+                    [fdmodoki]\r\n\
+                    # 文字は大きめ\r\n\
+                    font_size = 20\r\n\
+                    show_hidden=0\r\n\
+                    editor=C:\\Tools\\ed.exe\r\n\
+                    fnot=xyz\r\n\
+                    quick_a=C:\\a\r\n\
+                    quick_b=C:\\b\r\n";
+        std::fs::write(&p, user).unwrap();
+        let mut c = Config::load_from(&p);
+        assert_eq!(c.font_size, 20);
+        assert!(!c.show_hidden);
+        // 変更：文字サイズ・最後の場所、クイックアクセスの b を消して c を足す
+        c.font_size = 18;
+        c.last_dir = r"D:\x".into();
+        c.quick.remove(&'B');
+        c.quick.insert('C', r"C:\c".into());
+        c.save_to(&p);
+        let text = std::fs::read_to_string(&p).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        // 先頭からユーザーの書いたとおり（コメント・順番・「0」の書き方・不明な行）
+        assert_eq!(
+            &lines[..8],
+            [
+                "\u{feff}; わたしのメモ",
+                "[fdmodoki]",
+                "# 文字は大きめ",
+                "font_size = 18",
+                "show_hidden=0",
+                "editor=C:\\Tools\\ed.exe",
+                "fnot=xyz",
+                "quick_a=C:\\a",
+            ]
+        );
+        assert!(!text.contains("quick_b"), "消したクイックアクセスは行ごと消える");
+        // 無かった設定は説明つきで末尾に足される
+        assert!(text.contains("last_dir=D:\\x") && text.contains("; Q キーの動作") && text.contains("quick_c=C:\\c"));
+        assert_eq!(text.matches("font_size").count(), 1);
+        // もう一度保存しても内容は変わらない
+        let again = Config::load_from(&p);
+        again.save_to(&p);
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), text);
+        assert_eq!(again.font_size, 18);
+        assert_eq!(again.quick.len(), 2);
+    }
+
+    #[test]
+    fn mistakes_are_reported_and_ignored() {
+        let p = tmp("warn");
+        let user = "font_size=abc\r\n\
+                    fnot=xyz\r\n\
+                    sort=sise\r\n\
+                    show_hidden=maybe\r\n\
+                    これはおかしい行\r\n\
+                    quick_ab=C:\\x\r\n\
+                    columns=4\r\n";
+        std::fs::write(&p, user).unwrap();
+        let c = Config::load_from(&p);
+        // おかしな値は既定のまま、正しい行は反映
+        assert_eq!(c.font_size, 16);
+        assert_eq!(c.sort, "name");
+        assert!(c.show_hidden);
+        assert_eq!(c.columns, 4);
+        assert_eq!(c.warnings.len(), 6, "{:?}", c.warnings);
+        assert!(c.warnings[0].starts_with("1 行目: font_size: 数値ではありません"));
+        assert!(c.warnings[1].contains("2 行目: fnot: 不明な設定"));
+        assert!(c.warnings[2].contains("name / ext / size / date / none"));
+        assert!(c.warnings[4].contains("5 行目") && c.warnings[4].contains("これはおかしい行"));
+        let w = c.warning_text().unwrap();
+        assert!(w.contains("1 行目") && w.contains("ほか 5 件"), "{}", w);
+        // 保存しても、おかしな行は直せるように残る（値の行だけは今の値で書き直す）
+        c.save_to(&p);
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(text.contains("fnot=xyz") && text.contains("これはおかしい行") && text.contains("quick_ab=C:\\x"));
+        assert!(text.contains("font_size=16") && text.contains("sort=name"));
+        // 書き間違いの無いファイルなら知らせない
+        assert!(Config::default().warning_text().is_none());
+        // 同じ設定が 2 回あれば知らせる（後ろの値が使われる）
+        std::fs::write(&p, "home_dir=C:\\a\r\nhome_dir=C:\\b\r\nQUICK_X=C:\\x\r\nquick_x=C:\\y\r\n").unwrap();
+        let c = Config::load_from(&p);
+        assert_eq!(c.home_dir, "C:\\b");
+        assert_eq!(c.quick.get(&'X').map(String::as_str), Some("C:\\y"));
+        assert_eq!(c.warnings.len(), 2, "{:?}", c.warnings);
+        assert!(c.warnings[0].starts_with("2 行目: home_dir: 1 行目にもあります"), "{:?}", c.warnings);
+        assert!(c.warnings[1].starts_with("4 行目: quick_x: 3 行目にもあります"), "{:?}", c.warnings);
+    }
+
+    #[test]
+    fn unreadable_file_is_not_overwritten() {
+        // 読めない（ここではディレクトリになっている）ときは書かない
+        let p = tmp("dir");
+        std::fs::create_dir_all(&p).unwrap();
+        Config::default().save_to(&p);
+        assert!(p.is_dir());
     }
 }

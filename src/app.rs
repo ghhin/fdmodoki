@@ -225,6 +225,8 @@ impl App {
         };
         if let Err(e) = app.chdir(&cwd, None) {
             app.set_error(format!("{}: {}", disp_path(&cwd), e));
+        } else if let Some(w) = app.cfg.warning_text() {
+            app.set_error(w);
         }
         app
     }
@@ -292,7 +294,10 @@ impl App {
         self.columns = new.columns.clamp(1, 9);
         self.cfg = new;
         self.reload();
-        self.set_info("設定ファイルの変更を反映しました".into());
+        match self.cfg.warning_text() {
+            Some(w) => self.set_error(w),
+            None => self.set_info("設定ファイルの変更を反映しました".into()),
+        }
         Ok(font_changed)
     }
 
@@ -3972,8 +3977,15 @@ mod tests {
         assert!(after.contains("columns=5"), "{}", after);
         assert!(after.contains("show_hidden=false"), "{}", after);
         assert!(after.contains("win_w=1234"), "{}", after);
+        // 手で足したコメントは保存しても残る
+        assert!(after.contains("; 手で足した行"), "{}", after);
         // 変更が無ければ読み直さない
         assert!(!app.reload_config_if_changed());
+        assert_eq!(app.columns, 5);
+        // 書き間違いがあれば、読み直したときにステータス行で知らせる
+        std::fs::write(&p, after.clone() + "colums=3\r\n").unwrap();
+        app.reload_config_if_changed();
+        assert!(matches!(&app.status, Some((s, true)) if s.contains("colums") && s.contains("不明な設定")), "{:?}", app.status);
         assert_eq!(app.columns, 5);
     }
 
