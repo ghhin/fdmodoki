@@ -42,6 +42,10 @@ pub struct Config {
     pub bg_image: String,
     /// 背景画像の輝度（0〜100%。小さいほど暗くなり、文字が読みやすい）
     pub bg_brightness: u32,
+    /// 背景画像の表示方法：center（中央）/ fit（ウィンドウいっぱい、縦横比を保持）/ tile（タイル）
+    pub bg_mode: String,
+    /// 背景画像を表示するか（B で切り替え）
+    pub bg_show: bool,
     /// 読み込みで見つかった書き間違い（「12 行目: 不明な設定 xxx」など。保存はしない）
     pub warnings: Vec<String>,
 }
@@ -71,6 +75,8 @@ impl Default for Config {
             media_play: true,
             bg_image: String::new(),
             bg_brightness: 30,
+            bg_mode: "tile".into(),
+            bg_show: true,
             warnings: Vec::new(),
         }
     }
@@ -100,11 +106,13 @@ const ITEMS: &[(&str, &str)] = &[
     ("home_dir", "; ホームディレクトリ（Ctrl+Home で移動。空ならルートへ）"),
     ("start_in_home", "; 起動時にホームディレクトリから始める (true / false。false なら前回終了時の場所)"),
     ("media_play", "; Enter で音声・動画を fdmodoki で再生する (true / false。false なら関連付けで開く)"),
-    (
-        "bg_image",
-        "; 背景画像（空なら無し。画面より小さい画像はタイル状に並べる。B キーで表示・非表示）\r\n;   PNG / JPEG / GIF / BMP / WebP / TIFF / MAG など",
-    ),
+    ("bg_image", "; 背景画像（空なら無し）。PNG / JPEG / GIF / BMP / WebP / TIFF / MAG など"),
     ("bg_brightness", "; 背景画像の輝度 (0〜100 %。小さいほど暗く、文字が読みやすい)"),
+    (
+        "bg_mode",
+        "; 背景画像の表示方法（Shift+B で切り替え）\r\n;   center = 中央に表示 / fit = ウィンドウいっぱいに表示（縦横比を保持） / tile = タイル状に表示",
+    ),
+    ("bg_show", "; 背景画像を表示する (true / false。B で切り替え)"),
 ];
 
 const QUICK_NOTE: &str = "; クイックアクセス：quick_キー=ディレクトリ（キーは英数字 1 文字）";
@@ -232,6 +240,8 @@ impl Config {
             // エクスプローラの「パスのコピー」で付く前後の " は外す
             "bg_image" => self.bg_image = v.trim_matches('"').to_string(),
             "bg_brightness" => self.bg_brightness = parse_range(v, 0, 100)?,
+            "bg_mode" => self.bg_mode = one_of(v, &["center", "fit", "tile"])?,
+            "bg_show" => self.bg_show = parse_bool(v)?,
             k => {
                 // quick_a=C:\work のように、キー 1 文字ごとに 1 行。値が空なら登録なし
                 let Some(key) = quick_key(k) else {
@@ -276,6 +286,8 @@ impl Config {
             "media_play" => b(self.media_play),
             "bg_image" => self.bg_image.clone(),
             "bg_brightness" => self.bg_brightness.to_string(),
+            "bg_mode" => self.bg_mode.clone(),
+            "bg_show" => b(self.bg_show),
             k => return self.quick.get(&quick_key(k)?).cloned(),
         })
     }

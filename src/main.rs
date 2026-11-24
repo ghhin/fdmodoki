@@ -269,7 +269,7 @@ impl Renderer {
         }
     }
 
-    fn paint(&self, hdc: HDC, g: &Grid, client: &RECT, bg_image: Option<&background::Background>) {
+    fn paint(&self, hdc: HDC, g: &Grid, client: &RECT, bg_image: Option<(&background::Background, background::Mode)>) {
         unsafe {
             let w = client.right - client.left;
             let h = client.bottom - client.top;
@@ -283,8 +283,8 @@ impl Renderer {
             DeleteObject(bg);
             // 背景画像（画像ビューアでは出さない）。背景が黒の文字は透過で重ねる
             let bg_image = bg_image.filter(|_| g.picture.is_none() && w > 0 && h > 0);
-            if let Some(b) = bg_image {
-                let bits = b.render(w as u32, h as u32);
+            if let Some((b, mode)) = bg_image {
+                let bits = b.render(w as u32, h as u32, mode);
                 let mut bi: BITMAPINFO = std::mem::zeroed();
                 bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
                 bi.bmiHeader.biWidth = w;
@@ -567,7 +567,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 st.app.draw(&mut st.grid);
                 let mut rc: RECT = std::mem::zeroed();
                 GetClientRect(hwnd, &mut rc);
-                let bg = if st.app.bg_show { st.bg.as_ref().and_then(|b| b.2.as_ref()) } else { None };
+                let bg = if st.app.cfg.bg_show { st.bg.as_ref().and_then(|b| b.2.as_ref()) } else { None };
+                let bg = bg.map(|b| (b, background::Mode::from_str(&st.app.cfg.bg_mode)));
                 st.r.paint(hdc, &st.grid, &rc, bg);
                 update_ime(hwnd, st);
                 let t = st.app.title();

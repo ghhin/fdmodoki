@@ -166,8 +166,6 @@ pub struct App {
     list_h: usize,
     /// Shift を押しているか（ファンクションキー欄を Shift+F1〜F12 の表示にする）
     pub shift_down: bool,
-    /// 背景画像を表示するか（B で切り替え。画像は設定 bg_image）
-    pub bg_show: bool,
     col_w: usize,
 }
 
@@ -226,7 +224,6 @@ impl App {
             list_y: LIST_Y,
             list_h: 1,
             shift_down: false,
-            bg_show: true,
             col_w: 1,
         };
         if let Err(e) = app.chdir(&cwd, None) {
@@ -1159,7 +1156,7 @@ impl App {
                     Outcome::None
                 }
                 _ if letter('B') => {
-                    self.cmd_background();
+                    self.cmd_bg_mode();
                     Outcome::None
                 }
                 _ => return (false, Outcome::None),
@@ -1350,8 +1347,23 @@ impl App {
             self.set_info("背景画像は設定 bg_image で指定します（Alt+F5 で設定ファイルを開けます）".into());
             return;
         }
-        self.bg_show = !self.bg_show;
-        self.set_info(if self.bg_show { "背景画像を表示します".into() } else { "背景画像を消しました（B でまた表示）".into() });
+        self.cfg.bg_show = !self.cfg.bg_show;
+        self.set_info(if self.cfg.bg_show {
+            format!("背景画像を表示します（{}。Shift+B で表示方法を切り替え）", crate::background::Mode::from_str(&self.cfg.bg_mode).label())
+        } else {
+            "背景画像を消しました（B でまた表示）".into()
+        });
+    }
+
+    /// Shift+B: 背景画像の表示方法を切り替える（タイル → 中央 → いっぱい）。消していれば表示する
+    fn cmd_bg_mode(&mut self) {
+        if self.cfg.bg_image.trim().is_empty() {
+            return self.cmd_background();
+        }
+        let m = crate::background::Mode::from_str(&self.cfg.bg_mode).next();
+        self.cfg.bg_mode = m.as_str().into();
+        self.cfg.bg_show = true;
+        self.set_info(format!("背景画像：{}（Shift+B で切り替え）", m.label()));
     }
 
     fn not_yet(&mut self, what: &str) {
@@ -3233,7 +3245,7 @@ Q  Shift+F11  Ctrl+Q  Esc   終了（設定 q_key=quick なら Q はクイック
 Alt+F1 新しいウィンドウ  Alt+F2 エクスプローラ  Alt+F3 コントロールパネル
 Alt+F5 設定ファイルを開く  Alt+F6 レジストリエディタ
 O  エクスプローラで開く（fdmodoki 独自）
-B  背景画像の表示・非表示（画像は設定 bg_image、明るさは bg_brightness）
+B  背景画像の表示・非表示   Shift+B  表示方法（タイル→中央→いっぱい）   画像は設定 bg_image、明るさは bg_brightness
 Ctrl+ホイール / Ctrl+±  文字サイズ        ? F1  このヘルプ
 
 ■ テキストビューア
@@ -4037,6 +4049,34 @@ mod tests {
             let line: String = g.cells[y * g.cols..(y + 1) * g.cols].iter().filter(|c| !c.cont).map(|c| c.ch).collect();
             assert!(!line.contains(&format!("{}-", year)), "4 桁の年になっている: {}", line);
         }
+    }
+
+    #[test]
+    fn background_keys() {
+        let (_t, mut app) = setup("bgkeys");
+        // 画像の指定が無ければ設定のしかたを知らせるだけ
+        key(&mut app, 'b');
+        assert!(app.cfg.bg_show);
+        assert!(app.status.as_ref().unwrap().0.contains("bg_image"));
+        app.cfg.bg_image = r"C:\bg.png".into();
+        // B は表示・非表示
+        key(&mut app, 'b');
+        assert!(!app.cfg.bg_show);
+        key(&mut app, 'b');
+        assert!(app.cfg.bg_show);
+        // Shift+B は表示方法を タイル → 中央 → いっぱい → タイル
+        assert_eq!(app.cfg.bg_mode, "tile");
+        press(&mut app, 'B' as u16, false, true, Some('B'));
+        assert_eq!(app.cfg.bg_mode, "center");
+        assert!(app.status.as_ref().unwrap().0.contains("中央に表示"));
+        press(&mut app, 'B' as u16, false, true, Some('B'));
+        assert_eq!(app.cfg.bg_mode, "fit");
+        // 消していても Shift+B で表示に戻る
+        key(&mut app, 'b');
+        assert!(!app.cfg.bg_show);
+        press(&mut app, 'B' as u16, false, true, Some('B'));
+        assert_eq!(app.cfg.bg_mode, "tile");
+        assert!(app.cfg.bg_show);
     }
 
     #[test]
