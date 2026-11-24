@@ -811,7 +811,7 @@ impl Worker {
         for c in parts {
             p.push(c);
             if !held.contains_key(&p) {
-                let h = self.prepare_dir(&p)?;
+                let (h, _) = self.prepare_dir(&p)?;
                 held.insert(p.clone(), h);
             }
         }
@@ -1081,7 +1081,7 @@ impl Worker {
         // コマンドライン引数にパスを書かないので、ANSI に無い文字を含むパスでも化けない。
         // 作業フォルダも保持する（展開・配置の間に差し替えられないように）。削除の前に手放す
         let work_held = match self.prepare_dir(&work) {
-            Ok(h) => h,
+            Ok((h, _)) => h,
             Err(m) => {
                 self.note_error(m);
                 if let Err(e) = remove_tree_own(&work) {

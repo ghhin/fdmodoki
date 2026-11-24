@@ -23,6 +23,14 @@ pub struct Config {
     pub view_limit_mb: u64,
     /// 上限より大きいファイルを Enter / V で開いたとき：head（先頭だけ表示）/ ask（選ぶ）/ editor / assoc（関連付け）
     pub view_large: String,
+    /// Q キーの動作：quit（終了）/ quick（クイックアクセス）。終了は Ctrl+Q でもできる
+    pub q_key: String,
+    /// クイックアクセス：キー（英数字 1 文字、大文字）→ ディレクトリ
+    pub quick: std::collections::BTreeMap<char, String>,
+    /// ホームディレクトリ（Ctrl+Home で移動。空ならルートへ）
+    pub home_dir: String,
+    /// 起動時にホームディレクトリから始める（false なら前回終了時の場所）
+    pub start_in_home: bool,
 }
 
 impl Default for Config {
@@ -43,6 +51,10 @@ impl Default for Config {
             image_enlarge: false,
             view_limit_mb: 64,
             view_large: "head".into(),
+            q_key: "quit".into(),
+            quick: Default::default(),
+            home_dir: String::new(),
+            start_in_home: false,
         }
     }
 }
@@ -56,6 +68,14 @@ pub fn config_path() -> PathBuf {
 pub fn stamp(path: &Path) -> Option<(std::time::SystemTime, u64)> {
     let m = std::fs::metadata(path).ok()?;
     Some((m.modified().ok()?, m.len()))
+}
+
+/// quick_a などの設定名からキー（大文字）を取り出す
+pub fn quick_key(name: &str) -> Option<char> {
+    let rest = name.strip_prefix("quick_")?;
+    let mut cs = rest.chars();
+    let c = cs.next()?;
+    if cs.next().is_none() && c.is_ascii_alphanumeric() { Some(c.to_ascii_uppercase()) } else { None }
 }
 
 fn parse_bool(v: &str) -> bool {
@@ -103,7 +123,19 @@ impl Config {
                 "image_enlarge" => c.image_enlarge = parse_bool(&v),
                 "view_limit_mb" => c.view_limit_mb = v.parse().unwrap_or(c.view_limit_mb).clamp(1, 2048),
                 "view_large" => c.view_large = v.to_ascii_lowercase(),
-                _ => {}
+                "q_key" => c.q_key = v.to_ascii_lowercase(),
+                "home_dir" => c.home_dir = v,
+                "start_in_home" => c.start_in_home = parse_bool(&v),
+                k => {
+                    // quick_a=C:\work のように、キー 1 文字ごとに 1 行
+                    if let Some(key) = quick_key(k) {
+                        if v.is_empty() {
+                            c.quick.remove(&key);
+                        } else {
+                            c.quick.insert(key, v);
+                        }
+                    }
+                }
             }
         }
         Ok(c)
@@ -135,7 +167,14 @@ impl Config {
              view_limit_mb={}\r\n\
              ; 上限より大きいファイルを Enter / V で開いたとき\r\n\
              ;   head = 先頭だけ表示 / ask = その都度選ぶ / editor = エディタで開く / assoc = 関連付けで開く\r\n\
-             view_large={}\r\n",
+             view_large={}\r\n\
+             ; Q キーの動作：quit = 終了 / quick = クイックアクセス（終了は Ctrl+Q）\r\n\
+             q_key={}\r\n\
+             ; ホームディレクトリ（Ctrl+Home で移動。空ならルートへ）\r\n\
+             home_dir={}\r\n\
+             ; 起動時にホームディレクトリから始める (true / false。false なら前回終了時の場所)\r\n\
+             start_in_home={}\r\n\
+             ; クイックアクセス：quick_キー=ディレクトリ（キーは英数字 1 文字）\r\n",
             self.font,
             self.font_size,
             self.editor,
@@ -150,8 +189,15 @@ impl Config {
             self.win_h,
             self.image_enlarge,
             self.view_limit_mb,
-            self.view_large
+            self.view_large,
+            self.q_key,
+            self.home_dir,
+            self.start_in_home
         );
+        let mut s = s;
+        for (k, v) in &self.quick {
+            s.push_str(&format!("quick_{}={}\r\n", k.to_ascii_lowercase(), v));
+        }
         // 一時ファイルに書いてから置き換え（書き込み途中で壊れないように）
         let tmp = p.with_extension("ini.tmp");
         if std::fs::write(&tmp, s.as_bytes()).is_ok() {

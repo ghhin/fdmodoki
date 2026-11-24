@@ -765,15 +765,17 @@ impl Worker {
 
     /// コピー先ディレクトリを用意し、保持したハンドルを返す（実ディレクトリでなければ書き込まない）。
     /// ハンドルを持っている間はこのディレクトリをリンクへ差し替えられない。中へ書き終わるまで手放さないこと。
-    fn prepare_dir(&self, dst: &Path) -> Result<File, String> {
-        self.prepare_dir_path(dst)?;
+    /// 戻り値の bool は、ここで新しく作ったか（既にあったディレクトリなら false）
+    fn prepare_dir(&self, dst: &Path) -> Result<(File, bool), String> {
+        let created = self.prepare_dir_path(dst)?;
         // 確認から保持までの間に差し替えられていないか、保持したハンドルで確かめる
-        hold_dir(dst, false).map_err(|e| format!("{}: ディレクトリを確保できません: {}", disp_path(dst), err_text(&e)))
+        let f = hold_dir(dst, false).map_err(|e| format!("{}: ディレクトリを確保できません: {}", disp_path(dst), err_text(&e)))?;
+        Ok((f, created))
     }
 
-    fn prepare_dir_path(&self, dst: &Path) -> Result<(), String> {
+    fn prepare_dir_path(&self, dst: &Path) -> Result<bool, String> {
         let check = |m: &Metadata| match kind_of(m) {
-            Kind::Dir => Ok(()),
+            Kind::Dir => Ok(false),
             Kind::DirLink => Err(format!("{}: リンク／ジャンクションのため中へは書き込みません", disp_path(dst))),
             _ => Err(format!("{}: 同名のファイルがあるためディレクトリを作成できません", disp_path(dst))),
         };
@@ -781,7 +783,7 @@ impl Worker {
             Err(e) => Err(format!("{}: 確認できません: {}", disp_path(dst), err_text(&e))),
             Ok(Some(m)) => check(&m),
             Ok(None) => match std::fs::create_dir(dst) {
-                Ok(()) => Ok(()),
+                Ok(()) => Ok(true),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => match probe(dst) {
                     Ok(Some(m)) => check(&m),
                     _ => Err(format!("{}: {}", disp_path(dst), err_text(&e))),
@@ -1154,7 +1156,7 @@ impl Worker {
                 self.transfer_file(src, dst, k, size, false)
             }
             Kind::Dir => {
-                let _held = match self.prepare_dir(dst) {
+                let (_held, created) = match self.prepare_dir(dst) {
                     Ok(h) => h,
                     Err(m) => {
                         self.item_fail(m);
@@ -1166,6 +1168,11 @@ impl Worker {
                     if let Flow::Abort = self.copy_item(&src.join(&name), &dst.join(&name)) {
                         return Flow::Abort;
                     }
+                }
+                // 新しく作ったディレクトリは、中身を書き終えてからコピー元の日時に合わせる
+                // （中へ書くと更新日時が変わるため最後に。既にあったディレクトリの日時は変えない）
+                if created {
+                    self.copy_dir_times(&md, dst);
                 }
                 Flow::Continue
             }
@@ -1241,8 +1248,34 @@ impl Worker {
         }
     }
 
+    /// ディレクトリの日時（更新・作成・アクセス）をコピー元に合わせる。失敗はコピーの失敗にはせず報告だけ
+    fn copy_dir_times(&self, src_md: &Metadata, dst: &Path) {
+        use std::fs::FileTimes;
+        use std::os::windows::fs::FileTimesExt;
+        let mut t = FileTimes::new();
+        if let Ok(m) = src_md.modified() {
+            t = t.set_modified(m);
+        }
+        if let Ok(a) = src_md.accessed() {
+            t = t.set_accessed(a);
+        }
+        if let Ok(c) = src_md.created() {
+            t = t.set_created(c);
+        }
+        let r = OpenOptions::new()
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(dst)
+            .and_then(|f| f.set_times(t));
+        if let Err(e) = r {
+            self.note_error(format!("{}: ディレクトリの日時を合わせられません: {}", disp_path(dst), err_text(&e)));
+        }
+    }
+
     fn move_dir_merge(&mut self, src: &Path, dst: &Path) -> Flow {
-        let _held = match self.prepare_dir(dst) {
+        let src_md = std::fs::symlink_metadata(src).ok();
+        let (_held, created) = match self.prepare_dir(dst) {
             Ok(h) => h,
             Err(m) => {
                 self.item_fail(m);
@@ -1264,6 +1297,10 @@ impl Worker {
             let p = self.p();
             (p.failed, p.skipped)
         };
+        // 別ボリュームへの移動で新しく作ったディレクトリも、移動元の日時に合わせる
+        if let (true, Some(m)) = (created, src_md.as_ref()) {
+            self.copy_dir_times(m, dst);
+        }
         if !complete || f1 > f0 || s1 > s0 {
             self.note_error(format!("{}: 移動していない項目があるため移動元ディレクトリを残しました", disp_path(src)));
             return Flow::Continue;
@@ -2312,6 +2349,40 @@ mod tests {
         // 解凍が終われば手放している
         std::fs::rename(out.join("sub"), out.join("sub2")).unwrap();
         assert!(d.leftovers().is_empty(), "{:?}", d.leftovers());
+    }
+
+    /// ディレクトリのコピーでは、新しく作ったディレクトリの日時をコピー元に合わせる（既にあったものは変えない）
+    #[test]
+    fn copied_dirs_keep_source_times() {
+        use std::fs::FileTimes;
+        use std::os::windows::fs::FileTimesExt;
+        let d = TempDir::new("dirtime");
+        let src = d.path("tree");
+        std::fs::create_dir_all(src.join("sub")).unwrap();
+        write(&src.join("sub").join("a.txt"), "A");
+        write(&src.join("b.txt"), "B");
+        let old = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000); // 2001 年
+        let created = std::time::UNIX_EPOCH + Duration::from_secs(900_000_000);
+        for p in [src.join("sub"), src.clone()] {
+            let f = OpenOptions::new()
+                .access_mode(FILE_WRITE_ATTRIBUTES)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(&p)
+                .unwrap();
+            f.set_times(FileTimes::new().set_modified(old).set_created(created)).unwrap();
+        }
+        let dst = d.path("dst");
+        std::fs::create_dir(&dst).unwrap();
+        let p = run_job(JobKind::Copy, vec![src.clone()], Some(dst.clone()), overwrite);
+        assert_eq!((p.ok_files, p.failed), (2, 0), "{:?}", p.errors);
+        assert!(p.errors.is_empty(), "{:?}", p.errors);
+        for p in [dst.join("tree"), dst.join("tree").join("sub")] {
+            let m = std::fs::metadata(&p).unwrap();
+            assert_eq!(m.modified().unwrap(), old, "{}", p.display());
+            assert_eq!(m.created().unwrap(), created, "{}", p.display());
+        }
+        // コピー先として指定したディレクトリ（既にあったもの）の日時は変えない
+        assert_ne!(std::fs::metadata(&dst).unwrap().modified().unwrap(), old);
     }
 
     #[test]

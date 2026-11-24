@@ -44,6 +44,10 @@ enum InputPurpose {
     ConflictRename,
     NewFile,
     FindMark,
+    /// クイックアクセスに登録するキー（登録するディレクトリ）
+    QuickAdd(PathBuf),
+    /// 属性変更の更新日時（入力後は属性変更の画面へ戻る）
+    AttrDate { targets: Vec<PathBuf>, state: [Option<bool>; 4], multi: bool, prev: Option<std::time::SystemTime> },
 }
 
 enum ConfirmPurpose {
@@ -59,6 +63,7 @@ enum MenuPurpose {
     Clip,
     /// 上限より大きいファイルの開き方
     Large(PathBuf),
+    Quick,
 }
 
 struct MenuItem {
@@ -73,7 +78,8 @@ enum Modal {
     Message { title: String, lines: Vec<String>, top: usize, error: bool },
     Conflict { q: Question, all: bool },
     /// 属性変更。各属性は Some(ON/OFF) か None（そのまま）
-    Attr { targets: Vec<PathBuf>, state: [Option<bool>; 4], multi: bool },
+    /// date は新しい更新日時（None は変えない）
+    Attr { targets: Vec<PathBuf>, state: [Option<bool>; 4], multi: bool, date: Option<std::time::SystemTime> },
 }
 
 pub enum Outcome {
@@ -169,6 +175,11 @@ impl App {
             .nth(1)
             .map(PathBuf::from)
             .filter(|p| p.is_dir())
+            .or_else(|| {
+                // 設定で「ホームから始める」なら、前回の場所よりホームを優先
+                let h = PathBuf::from(&cfg.home_dir);
+                if cfg.start_in_home && !cfg.home_dir.is_empty() && h.is_dir() { Some(h) } else { None }
+            })
             .or_else(|| {
                 let p = PathBuf::from(&cfg.last_dir);
                 if !cfg.last_dir.is_empty() && p.is_dir() { Some(p) } else { None }
@@ -335,16 +346,13 @@ impl App {
             let m = self.mask.clone();
             list.retain(|e| e.is_dir || fsutil::mask_match(&m, &e.disp));
         }
+        list.push(Entry::current());
         if fsutil::parent_of(&dir).is_some() {
             list.push(Entry::parent());
         }
         fsutil::sort_entries(&mut list, self.sort, self.reverse);
         if self.sort == SortKey::None {
-            // ".." は常に先頭
-            if let Some(i) = list.iter().position(|e| e.is_parent) {
-                let p = list.remove(i);
-                list.insert(0, p);
-            }
+            parents_first(&mut list);
         }
         let prev_name = self.entries.get(self.cursor).map(|e| e.name.clone());
         self.entries = list;
@@ -396,10 +404,7 @@ impl App {
                 self.reorder.clear();
                 self.arc_show(Some(OsString::from(name)), false);
             } else {
-                // 書庫から出て、書庫にカーソルを合わせる
-                let name = a.path.file_name().map(|n| n.to_os_string());
-                let cwd = self.cwd.clone();
-                self.go(cwd, name);
+                self.arc_leave();
             }
             return;
         }
@@ -407,6 +412,14 @@ impl App {
             let name = self.cwd.file_name().map(|n| n.to_os_string());
             self.go(p, name);
         }
+    }
+
+    /// 書庫の一覧から出て、書庫にカーソルを合わせる（BS で一番上から / Esc でどこからでも）
+    fn arc_leave(&mut self) {
+        let Some(a) = self.arc.as_ref() else { return };
+        let name = a.path.file_name().map(|n| n.to_os_string());
+        let cwd = self.cwd.clone();
+        self.go(cwd, name);
     }
 
     fn set_error(&mut self, s: String) {
@@ -441,7 +454,7 @@ impl App {
         } else if skipped > 0 {
             self.set_error(format!("展開できない名前やリンクの項目 {} 個は表示していません", skipped));
         } else {
-            self.set_info("書庫の中です（V / Enter で表示、C / U で選んだものを解凍、BS で戻る）".into());
+            self.set_info("書庫の中です（V / Enter で表示、C / U で選んだものを解凍、BS / Esc で戻る）".into());
         }
     }
 
@@ -495,10 +508,7 @@ impl App {
         list.push(Entry::parent());
         fsutil::sort_entries(&mut list, self.sort, self.reverse);
         if self.sort == SortKey::None {
-            if let Some(i) = list.iter().position(|e| e.is_parent) {
-                let p = list.remove(i);
-                list.insert(0, p);
-            }
+            parents_first(&mut list);
         }
         let prev = if keep { self.entries.get(self.cursor).map(|e| e.name.clone()) } else { None };
         self.entries = list;
@@ -900,6 +910,24 @@ impl App {
             }
             return Outcome::None;
         }
+        // クイックアクセスの一覧で Del: カーソル位置の登録を消す
+        if vk == VK_DELETE {
+            if let Some(Modal::Menu { items, sel, purpose: MenuPurpose::Quick, .. }) = &self.modal {
+                let key = items[*sel].key;
+                if key != '+' {
+                    let sel = *sel;
+                    self.update_cfg(|c| {
+                        c.quick.remove(&key);
+                    });
+                    self.cmd_quick();
+                    if let Some(Modal::Menu { items, sel: s, .. }) = self.modal.as_mut() {
+                        *s = sel.min(items.len() - 1);
+                    }
+                    self.set_info(format!("クイックアクセスの {} を削除しました", key));
+                }
+                return Outcome::None;
+            }
+        }
         if let Some(m) = self.modal.as_mut() {
             match m {
                 Modal::Input { edit, .. } => edit.key_vk(vk),
@@ -935,6 +963,24 @@ impl App {
         let n = self.entries.len();
         if n > 0 {
             self.cursor = i.clamp(0, n as isize - 1) as usize;
+        }
+    }
+
+    /// ↑ / Ctrl+E：先頭では最後へ回る
+    fn cursor_up(&mut self) {
+        if self.cursor == 0 {
+            self.set_cursor(isize::MAX);
+        } else {
+            self.set_cursor(self.cursor as isize - 1);
+        }
+    }
+
+    /// ↓ / Ctrl+X：最後では先頭へ回る
+    fn cursor_down(&mut self) {
+        if self.cursor + 1 >= self.entries.len() {
+            self.set_cursor(0);
+        } else {
+            self.set_cursor(self.cursor as isize + 1);
         }
     }
 
@@ -1007,13 +1053,17 @@ impl App {
         }
         if ctrl {
             match vk {
-                VK_HOME => self.cmd_root(),
+                VK_HOME => self.cmd_home(),
                 VK_BACK => self.hist_back(),
+                _ if letter('Q') => return (true, self.cmd_quit()),
                 0x31..=0x39 => self.cmd_drive((b'A' + (vk - 0x31) as u8) as char),
                 _ if letter('A') || letter('W') => self.cmd_mark_all(),
                 _ if letter('Z') => self.cmd_mark_reverse(),
-                _ if letter('E') => self.set_cursor(c - 1),
-                _ if letter('X') => self.set_cursor(c + 1),
+                _ if letter('E') => self.cursor_up(),
+                _ if letter('X') => self.cursor_down(),
+                // 右・左の列へ（行けなければ最後・先頭へ）
+                _ if letter('D') => self.set_cursor(c + self.list_h.max(1) as isize),
+                _ if letter('S') => self.set_cursor(c - self.list_h.max(1) as isize),
                 _ if letter('R') => self.set_cursor(c - page),
                 _ if letter('C') => self.set_cursor(c + page),
                 _ if letter('T') => self.set_cursor(0),
@@ -1046,7 +1096,7 @@ impl App {
                 VK_F8 => self.normal_char('e'),
                 VK_F9 => self.normal_char('v'),
                 VK_F10 => self.normal_char('p'),
-                VK_F11 => self.normal_char('q'),
+                VK_F11 => self.cmd_quit(),
                 VK_UP => {
                     self.set_cursor(c - page);
                     Outcome::None
@@ -1107,11 +1157,11 @@ impl App {
         }
         let out = match vk {
             VK_UP => {
-                self.set_cursor(c - 1);
+                self.cursor_up();
                 Outcome::None
             }
             VK_DOWN => {
-                self.set_cursor(c + 1);
+                self.cursor_down();
                 Outcome::None
             }
             VK_LEFT => {
@@ -1141,11 +1191,11 @@ impl App {
                 Outcome::None
             }
             VK_HOME => {
-                self.cmd_mark_all();
+                self.cmd_home_mark();
                 Outcome::None
             }
             VK_END => {
-                self.cmd_mark_reverse();
+                self.cmd_end_mark();
                 Outcome::None
             }
             VK_INSERT => {
@@ -1195,6 +1245,7 @@ impl App {
             '\r' => self.cmd_enter(),
             '\x08' => self.go_parent(),
             '\\' | '¥' => self.cmd_root(),
+            '\x1b' if self.arc.is_some() => self.arc_leave(),
             '\x1b' => return self.cmd_quit(),
             '1'..='9' => self.columns = (c as u8 - b'0') as usize,
             '.' => {
@@ -1202,6 +1253,8 @@ impl App {
                 self.set_info(format!("日付表示: {}", DATE_LABEL[self.date_kind as usize]));
             }
             '?' => self.show_help(),
+            '<' => self.set_cursor(0),
+            '>' => self.set_cursor(isize::MAX),
             _ => match c.to_ascii_lowercase() {
                 'a' => self.cmd_attr(),
                 'b' => self.not_yet("背景画像"),
@@ -1241,6 +1294,7 @@ impl App {
                 'n' => self.open_input("新しいファイル", "作成するファイル名（中身は空）:", "", InputPurpose::NewFile, Hist::Name),
                 'o' => self.cmd_explorer(),
                 'p' => self.start_pack(),
+                'q' if self.cfg.q_key == "quick" => self.cmd_quick(),
                 'q' => return self.cmd_quit(),
                 'r' => self.cmd_rename(),
                 's' => {
@@ -1300,6 +1354,38 @@ impl App {
         }
     }
 
+    /// Ctrl+Home: ホームディレクトリへ（設定が無ければルートへ）
+    fn cmd_home(&mut self) {
+        if self.cfg.home_dir.trim().is_empty() {
+            return self.cmd_root();
+        }
+        let p = fsutil::resolve(&self.cwd, self.cfg.home_dir.trim());
+        self.go(p, None);
+    }
+
+    /// Q（設定 q_key=quick）: クイックアクセス。登録したディレクトリをキー 1 つで開く
+    fn cmd_quick(&mut self) {
+        let mut items: Vec<MenuItem> =
+            self.cfg.quick.iter().map(|(k, v)| MenuItem { key: *k, label: v.clone() }).collect();
+        items.push(MenuItem { key: '+', label: "今のディレクトリを登録".into() });
+        // 今いるディレクトリの項目にカーソル
+        let here = disp_path(&self.cwd);
+        let sel = items.iter().position(|i| i.label.eq_ignore_ascii_case(&here)).unwrap_or(0);
+        self.modal = Some(Modal::Menu {
+            title: "クイックアクセス（+:登録 Del:削除）".into(),
+            items,
+            sel,
+            purpose: MenuPurpose::Quick,
+        });
+    }
+
+    /// 設定を変えてすぐ保存する（外で書き換えられていれば、先に読み直してから変える）
+    fn update_cfg(&mut self, f: impl FnOnce(&mut Config)) {
+        self.reload_config_if_changed();
+        f(&mut self.cfg);
+        self.save_config();
+    }
+
     fn cmd_root(&mut self) {
         let root: PathBuf = fsutil::normalize(&self.cwd).ancestors().last().map(|p| p.to_path_buf()).unwrap_or_default();
         let sel = self.cwd.iter().nth(2).map(|s| s.to_os_string());
@@ -1339,7 +1425,30 @@ impl App {
         self.marks.extend(names);
     }
 
-    /// End / Shift+Home: マークの有無を反転（ファイルのみ）
+    /// Home: マークが無ければファイル全部にマーク、あれば（ディレクトリも含め）すべて解除
+    fn cmd_home_mark(&mut self) {
+        if self.marks.is_empty() {
+            self.cmd_mark_all();
+        } else {
+            self.marks.clear();
+        }
+    }
+
+    /// End: マークが無ければディレクトリも含めて全部にマーク、あればディレクトリも含めて反転
+    fn cmd_end_mark(&mut self) {
+        let names: Vec<OsString> = self.entries.iter().filter(|e| !e.is_parent).map(|e| e.name.clone()).collect();
+        if self.marks.is_empty() {
+            self.marks.extend(names);
+        } else {
+            for n in names {
+                if !self.marks.remove(&n) {
+                    self.marks.insert(n);
+                }
+            }
+        }
+    }
+
+    /// Shift+Home / Ctrl+Z / -: マークの有無を反転（ファイルのみ）
     fn cmd_mark_reverse(&mut self) {
         let names: Vec<OsString> = self.entries.iter().filter(|e| !e.is_dir).map(|e| e.name.clone()).collect();
         for n in names {
@@ -1352,7 +1461,9 @@ impl App {
     /// Enter: ディレクトリなら入る。zip / lzh は中の一覧へ、画像は画像ビューアへ。ファイルは閲覧（動画・音声・その他の書庫などは関連付けで開く）
     fn cmd_enter(&mut self) {
         let Some(e) = self.cur().cloned() else { return };
-        if e.is_parent {
+        if e.is_current() {
+            self.cmd_refresh();
+        } else if e.is_parent {
             self.go_parent();
         } else if let Some(a) = self.arc.as_mut() {
             if e.is_dir {
@@ -1447,7 +1558,15 @@ impl App {
             return;
         }
         let Some(e) = self.cur().cloned() else { return };
+        if e.is_current() {
+            // "." は今のディレクトリを、".." は一つ上のディレクトリをエクスプローラで開く
+            return self.cmd_explorer();
+        }
         if e.is_parent {
+            if let Some(p) = fsutil::parent_of(&self.cwd) {
+                let d = format!("\"{}\"", disp_path(&p));
+                self.launch("explorer.exe", Some(&d));
+            }
             return;
         }
         let p = self.cwd.join(&e.name);
@@ -1504,6 +1623,21 @@ impl App {
         if !items.is_empty() {
             self.modal = Some(Modal::Menu { title: "ドライブ変更".into(), items, sel, purpose: MenuPurpose::Drive });
         }
+    }
+
+    /// 入力が "D:"（`letter_only` なら "d" / "D" も）だけのとき、そのドライブで今いる（最後にいた）ディレクトリ。
+    /// まだ行っていないドライブはルート。ドライブが無ければ None（普通のパスとして扱う）
+    fn drive_dir_of(&self, t: &str, letter_only: bool) -> Option<PathBuf> {
+        let mut cs = t.chars();
+        let d = cs.next()?.to_ascii_uppercase();
+        let rest: String = cs.collect();
+        if !d.is_ascii_alphabetic() || !(rest == ":" || (letter_only && rest.is_empty())) {
+            return None;
+        }
+        if !fsutil::drives().contains(&d) {
+            return None;
+        }
+        Some(self.drive_dirs.get(&d).cloned().unwrap_or_else(|| PathBuf::from(format!("{}:\\", d))))
     }
 
     /// Ctrl+1〜9: ドライブ A〜I へ直接移動
@@ -1668,10 +1802,10 @@ impl App {
                 None
             };
         }
-        self.modal = Some(Modal::Attr { targets: t, state, multi });
+        self.modal = Some(Modal::Attr { targets: t, state, multi, date: None });
     }
 
-    fn apply_attr(&mut self, targets: Vec<PathBuf>, state: [Option<bool>; 4]) {
+    fn apply_attr(&mut self, targets: Vec<PathBuf>, state: [Option<bool>; 4], date: Option<std::time::SystemTime>) {
         use windows_sys::Win32::Storage::FileSystem::SetFileAttributesW;
         // 変更できる属性だけを扱う（ディレクトリ属性などは変更しない）
         const SETTABLE: u32 = 0x1 | 0x2 | 0x4 | 0x20 | 0x100 | 0x1000 | 0x2000;
@@ -1685,6 +1819,21 @@ impl App {
                     continue;
                 }
             };
+            let mut done = false;
+            // 更新日時（リンクはリンク自体の日時）。読込専用でも日時は変えられる
+            if let Some(d) = date {
+                use std::os::windows::fs::OpenOptionsExt;
+                let r = std::fs::OpenOptions::new()
+                    .access_mode(0x100) // FILE_WRITE_ATTRIBUTES
+                    .share_mode(0x7)
+                    .custom_flags(0x0200_0000 | 0x0020_0000) // BACKUP_SEMANTICS（ディレクトリ用）| OPEN_REPARSE_POINT
+                    .open(p)
+                    .and_then(|f| f.set_modified(d));
+                match r {
+                    Ok(()) => done = true,
+                    Err(e) => errors.push(format!("{}: 日時を変更できません: {}", disp_path(p), e)),
+                }
+            }
             let mut n = a & SETTABLE;
             for (i, bit) in ATTR_BITS.iter().enumerate() {
                 match state[i] {
@@ -1693,14 +1842,16 @@ impl App {
                     None => {}
                 }
             }
-            if n == a & SETTABLE {
-                continue;
+            if n != a & SETTABLE {
+                let w = fsutil::long_path_w(p);
+                let v = if n == 0 { 0x80 } else { n };
+                if unsafe { SetFileAttributesW(w.as_ptr(), v) } == 0 {
+                    errors.push(format!("{}: {}", disp_path(p), std::io::Error::last_os_error()));
+                } else {
+                    done = true;
+                }
             }
-            let w = fsutil::long_path_w(p);
-            let v = if n == 0 { 0x80 } else { n };
-            if unsafe { SetFileAttributesW(w.as_ptr(), v) } == 0 {
-                errors.push(format!("{}: {}", disp_path(p), std::io::Error::last_os_error()));
-            } else {
+            if done {
                 changed += 1;
             }
         }
@@ -1719,13 +1870,52 @@ impl App {
         if self.arc_blocked() {
             return;
         }
-        let items = vec![
-            MenuItem { key: 'N', label: "ファイル名".into() },
-            MenuItem { key: 'F', label: "フルパス".into() },
-            MenuItem { key: 'B', label: "拡張子を除いたファイル名".into() },
-            MenuItem { key: 'D', label: "現在のディレクトリ".into() },
-        ];
+        // 各項目に、実際にコピーされる内容（複数なら 1 つ目と個数）を添える
+        let n = self.targets().len();
+        let mut items = Vec::new();
+        let mut add = |key: char, label: &str, text: Option<String>| {
+            let Some(text) = text else { return };
+            let first = text.lines().next().unwrap_or("").to_string();
+            let more = if n > 1 && !matches!(key, 'D' | 'V') { format!(" ほか {} 個", n - 1) } else { String::new() };
+            let pad = " ".repeat(18usize.saturating_sub(str_width(label)));
+            items.push(MenuItem { key, label: format!("{}{}{}{}", label, pad, truncate_left(&first, 60), more) });
+        };
+        add('N', "ファイル名", self.clip_text('N'));
+        add('F', "フルパス", self.clip_text('F'));
+        add('B', "拡張子なし", self.clip_text('B'));
+        add('D', "ディレクトリ", self.clip_text('D'));
+        // ネットワークドライブ上なら UNC（\\server\share\...）でも
+        if !disp_path(&self.cwd).starts_with(r"\\") {
+            add('U', "UNC パス", self.clip_text('U'));
+            add('V', "UNC ディレクトリ", self.clip_text('V'));
+        }
         self.modal = Some(Modal::Menu { title: "クリップボードへコピー".into(), items, sel: 0, purpose: MenuPurpose::Clip });
+    }
+
+    /// Shift+Ctrl+C でコピーする文字列。作れなければ None（UNC にできないなど）
+    fn clip_text(&self, key: char) -> Option<String> {
+        let targets = self.targets();
+        let text = match key {
+            'D' => disp_path(&self.cwd),
+            'V' => fsutil::to_unc(&self.cwd)?,
+            _ => {
+                let mut out = Vec::new();
+                for p in &targets {
+                    let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                    out.push(match key {
+                        'F' => disp_path(p),
+                        'U' => fsutil::to_unc(p)?,
+                        'B' => match name.rfind('.') {
+                            Some(i) if i > 0 && !p.is_dir() => name[..i].to_string(),
+                            _ => name,
+                        },
+                        _ => name,
+                    });
+                }
+                out.join("\r\n")
+            }
+        };
+        if text.is_empty() { None } else { Some(text) }
     }
 
     /// DEL: カーソル位置のファイルを再配置バッファへ（最大 5 個）
@@ -1750,8 +1940,8 @@ impl App {
             self.set_error("再配置バッファは空です（DEL で蓄える）".into());
             return;
         };
-        // ".." より前には置かない
-        let min = if self.entries.first().map(|e| e.is_parent).unwrap_or(false) { 1 } else { 0 };
+        // "." ".." より前には置かない
+        let min = self.entries.iter().take_while(|e| e.is_parent).count();
         let at = self.cursor.max(min).min(self.entries.len());
         self.entries.insert(at, e);
         self.cursor = at;
@@ -1907,7 +2097,7 @@ impl App {
     fn modal_char(&mut self, c: char) -> Outcome {
         let modal = self.modal.take().unwrap();
         match modal {
-            Modal::Attr { targets, mut state, multi } => match c.to_ascii_lowercase() {
+            Modal::Attr { targets, mut state, multi, date } => match c.to_ascii_lowercase() {
                 'r' | 'h' | 's' | 'a' => {
                     let i = ATTR_BITS.iter().position(|b| b.1 == c.to_ascii_uppercase()).unwrap();
                     // 単独: ON⇔OFF / 複数: ON→OFF→そのまま→ON
@@ -1917,22 +2107,38 @@ impl App {
                         (Some(false), false) => Some(true),
                         (None, _) => Some(true),
                     };
-                    self.modal = Some(Modal::Attr { targets, state, multi });
+                    self.modal = Some(Modal::Attr { targets, state, multi, date });
                 }
-                '\r' => self.apply_attr(targets, state),
+                'd' | 't' => {
+                    // 更新日時の入力へ（初期値は指定済みの日時、なければ 1 つ目の対象の今の更新日時）
+                    let cur = date.or_else(|| std::fs::symlink_metadata(&targets[0]).ok().and_then(|m| m.modified().ok()));
+                    let init = fsutil::fmt_time_long(cur).trim().to_string();
+                    let edit = LineEdit::new(&init, vec![]);
+                    self.modal = Some(Modal::Input {
+                        title: "更新日時の変更".into(),
+                        hint: "新しい更新日時（例 2024-01-02 03:04:05、空でそのまま）:".into(),
+                        edit,
+                        purpose: InputPurpose::AttrDate { targets, state, multi, prev: date },
+                        hist: Hist::Name,
+                    });
+                }
+                '\r' => self.apply_attr(targets, state, date),
                 '\x1b' => {}
-                _ => self.modal = Some(Modal::Attr { targets, state, multi }),
+                _ => self.modal = Some(Modal::Attr { targets, state, multi, date }),
             },
             Modal::Input { title, hint, mut edit, purpose, hist } => match edit.key_char(c) {
                 EditResult::None => self.modal = Some(Modal::Input { title, hint, edit, purpose, hist }),
-                EditResult::Cancel => {
-                    if matches!(purpose, InputPurpose::Rename(_)) {
-                        self.rename_queue.clear();
+                EditResult::Cancel => match purpose {
+                    InputPurpose::Rename(_) => self.rename_queue.clear(),
+                    // 日時の入力をやめたら属性変更の画面へ戻る
+                    InputPurpose::AttrDate { targets, state, multi, prev } => {
+                        self.modal = Some(Modal::Attr { targets, state, multi, date: prev })
                     }
-                }
+                    _ => {}
+                },
                 EditResult::Enter => {
                     let text = edit.text();
-                    if !matches!(purpose, InputPurpose::ConflictRename) {
+                    if !matches!(purpose, InputPurpose::ConflictRename | InputPurpose::AttrDate { .. } | InputPurpose::QuickAdd(_)) {
                         self.push_hist(hist, &text);
                     }
                     self.input_done(purpose, text);
@@ -2029,14 +2235,14 @@ impl App {
                 if text.trim().is_empty() {
                     return;
                 }
-                let dest = fsutil::resolve(&self.cwd, &text);
+                let dest = self.drive_dir_of(text.trim(), false).unwrap_or_else(|| fsutil::resolve(&self.cwd, &text));
                 self.start_dest_job(JobKind::Unpack, vec![archive], dest, None);
             }
             InputPurpose::ArcExtract(archive, sel) => {
                 if text.trim().is_empty() {
                     return;
                 }
-                let dest = fsutil::resolve(&self.cwd, &text);
+                let dest = self.drive_dir_of(text.trim(), false).unwrap_or_else(|| fsutil::resolve(&self.cwd, &text));
                 self.start_dest_job(JobKind::Unpack, vec![archive], dest, Some(sel));
             }
             InputPurpose::CopyDest | InputPurpose::MoveDest => {
@@ -2044,7 +2250,8 @@ impl App {
                 if text.trim().is_empty() {
                     return;
                 }
-                let dest = fsutil::resolve(&self.cwd, &text);
+                // "D:" だけならそのドライブで今いる（最後にいた）ディレクトリへ
+                let dest = self.drive_dir_of(text.trim(), false).unwrap_or_else(|| fsutil::resolve(&self.cwd, &text));
                 let sources = self.targets();
                 self.start_dest_job(kind, sources, dest, None);
             }
@@ -2109,13 +2316,8 @@ impl App {
                     return;
                 }
                 let t = text.trim();
-                // "D:" だけならそのドライブで最後にいた場所へ
-                let p = if t.len() == 2 && t.ends_with(':') {
-                    let d = t.chars().next().unwrap().to_ascii_uppercase();
-                    self.drive_dirs.get(&d).cloned().unwrap_or_else(|| fsutil::resolve(&self.cwd, t))
-                } else {
-                    fsutil::resolve(&self.cwd, t)
-                };
+                // "D:" だけ（またはドライブ名の 1 文字 "d" / "D"）ならそのドライブで今いる場所へ
+                let p = self.drive_dir_of(t, true).unwrap_or_else(|| fsutil::resolve(&self.cwd, t));
                 match std::fs::metadata(&p) {
                     Ok(m) if m.is_file() => {
                         // ファイル指定ならその親へ移動してカーソルを合わせる
@@ -2125,6 +2327,45 @@ impl App {
                         }
                     }
                     _ => self.go(p, None),
+                }
+            }
+            InputPurpose::AttrDate { targets, state, multi, prev } => {
+                let t = text.trim();
+                let date = if t.is_empty() {
+                    None
+                } else {
+                    match fsutil::parse_local_time(t) {
+                        Some(d) => Some(d),
+                        None => {
+                            // 打ち直せるように入力へ戻す
+                            self.set_error(format!("日時が正しくありません: {}（例 2024-01-02 03:04:05）", t));
+                            let edit = LineEdit::new(t, vec![]);
+                            self.modal = Some(Modal::Input {
+                                title: "更新日時の変更".into(),
+                                hint: "新しい更新日時（例 2024-01-02 03:04:05、空でそのまま）:".into(),
+                                edit,
+                                purpose: InputPurpose::AttrDate { targets, state, multi, prev },
+                                hist: Hist::Name,
+                            });
+                            return;
+                        }
+                    }
+                };
+                self.modal = Some(Modal::Attr { targets, state, multi, date });
+            }
+            InputPurpose::QuickAdd(dir) => {
+                let t = text.trim();
+                let mut cs = t.chars();
+                match (cs.next(), cs.next()) {
+                    (Some(k), None) if k.is_ascii_alphanumeric() => {
+                        let k = k.to_ascii_uppercase();
+                        let d = disp_path(&dir);
+                        self.update_cfg(|c| {
+                            c.quick.insert(k, d.clone());
+                        });
+                        self.set_info(format!("クイックアクセスの {} に登録しました: {}", k, d));
+                    }
+                    _ => self.set_error("キーは英数字 1 文字で指定してください".into()),
                 }
             }
             InputPurpose::Mask => {
@@ -2226,32 +2467,31 @@ impl App {
                 self.reload();
             }
             MenuPurpose::Clip => {
-                let targets = self.targets();
-                let text = if item.key == 'D' {
-                    disp_path(&self.cwd)
-                } else {
-                    targets
-                        .iter()
-                        .map(|p| {
-                            let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-                            match item.key {
-                                'F' => disp_path(p),
-                                'B' => match name.rfind('.') {
-                                    Some(i) if i > 0 && !p.is_dir() => name[..i].to_string(),
-                                    _ => name,
-                                },
-                                _ => name,
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\r\n")
-                };
-                if text.is_empty() {
-                    return;
-                }
+                let Some(text) = self.clip_text(item.key) else { return };
                 match crate::set_clipboard_text(&text) {
-                    Ok(()) => self.set_info(format!("クリップボードへコピーしました: {}", text.lines().next().unwrap_or(""))),
+                    Ok(()) => {
+                        let n = text.lines().count();
+                        let more = if n > 1 { format!(" ほか {} 個", n - 1) } else { String::new() };
+                        self.set_info(format!("クリップボードへコピーしました: {}{}", text.lines().next().unwrap_or(""), more))
+                    }
                     Err(e) => self.set_error(e),
+                }
+            }
+            MenuPurpose::Quick => {
+                if item.key == '+' {
+                    // 空いている最初のキーを初期値に（打ち直せば別のキーへ。登録済みのキーなら置き換え）
+                    let free = ('A'..='Z').chain('0'..='9').find(|k| !self.cfg.quick.contains_key(k)).unwrap_or('A');
+                    let edit = LineEdit::new(&free.to_string(), vec![]).selected();
+                    self.modal = Some(Modal::Input {
+                        title: "クイックアクセスに登録".into(),
+                        hint: format!("{} を登録するキー（英数字 1 文字）:", disp_path(&self.cwd)),
+                        edit,
+                        purpose: InputPurpose::QuickAdd(self.cwd.clone()),
+                        hist: Hist::Name,
+                    });
+                } else if let Some(dir) = self.cfg.quick.get(&item.key).cloned() {
+                    let p = fsutil::resolve(&self.cwd, &dir);
+                    self.go(p, None);
                 }
             }
             MenuPurpose::Large(p) => {
@@ -2489,7 +2729,9 @@ impl App {
         let avail = inner.saturating_sub(1);
         // フィールド構成は列幅で決める
         let size_str = |sw: usize| -> String {
-            if e.is_parent {
+            if e.is_current() {
+                "<CUR>".into()
+            } else if e.is_parent {
                 "<UP>".into()
             } else if e.is_link && e.is_dir {
                 "<LINK>".into()
@@ -2639,7 +2881,7 @@ impl App {
                 let more = if lines.len() > body { "↑↓:スクロール  " } else { "" };
                 g.put(x + 3, y + h - 2, &format!("{}Enter/Esc:閉じる", more), attr::DIM, w - 5);
             }
-            Modal::Attr { targets, state, multi } => {
+            Modal::Attr { targets, state, multi, date } => {
                 let w = (cols - 4).min(60);
                 let h = 11;
                 let x = (cols - w) / 2;
@@ -2661,7 +2903,14 @@ impl App {
                     let pad = " ".repeat(12usize.saturating_sub(str_width(b.2)));
                     g.put(x + 4, y + 3 + i, &format!("[{}] {}{} {}", b.1, b.2, pad, v), attr::DIALOG, iw - 2);
                 }
-                let help = if *multi { "R/H/S/A: ON→OFF→そのまま  Enter:実行  Esc:取消" } else { "R/H/S/A: 切替  Enter:実行  Esc:取消" };
+                let d = match date {
+                    Some(d) => format!("→ {}", fsutil::fmt_time_long(Some(*d))),
+                    None => "－ そのまま".into(),
+                };
+                let pad = " ".repeat(12usize.saturating_sub(str_width("更新日時")));
+                let a = if date.is_some() { attr::DIALOG_HI } else { attr::DIALOG };
+                g.put(x + 4, y + 8, &format!("[D] 更新日時{} {}", pad, d), a, iw - 2);
+                let help = if *multi { "R/H/S/A: ON→OFF→そのまま  D:日時  Enter:実行  Esc:取消" } else { "R/H/S/A: 切替  D:日時  Enter:実行  Esc:取消" };
                 g.put(x + 2, y + h - 2, help, attr::DIM, iw);
             }
             Modal::Conflict { q, all } => {
@@ -2692,6 +2941,21 @@ impl App {
 /// WM_KEYDOWN の後に WM_CHAR が続くキーか（英数字・Space・Tab・Enter・Esc・BS・記号キー）
 fn makes_char(vk: u16) -> bool {
     matches!(vk, 0x30..=0x39 | 0x41..=0x5A | 0x08 | 0x09 | 0x0D | 0x1B | 0x20 | 0x6A..=0x6F | 0xBA..=0xC0 | 0xDB..=0xDF | 0xE2)
+}
+
+/// "." ".." をこの順で先頭へ（並べ替えなしのとき）
+fn parents_first(list: &mut Vec<Entry>) {
+    let mut top: Vec<Entry> = Vec::new();
+    list.retain(|e| {
+        if e.is_parent {
+            top.push(e.clone());
+            false
+        } else {
+            true
+        }
+    });
+    top.sort_by_key(|e| e.name.len());
+    list.splice(0..0, top);
 }
 
 fn drive_letter(p: &Path) -> Option<char> {
@@ -2766,8 +3030,8 @@ const HELP: &str = "\
 WinFD 互換のキー割り当てです（英字は大文字小文字を区別しません）。
 
 ■ ファイル操作
-A  Shift+F1   属性変更（読込専用・隠し・システム・アーカイブ）
-C  F3         コピー（マークがあればマークしたものを）  Shift+C: 同じ
+A  Shift+F1   属性変更（読込専用・隠し・システム・アーカイブ、D で更新日時）
+C  F3         コピー（マークがあればマークしたものを。コピー先 D: はそのドライブで今いる場所）
 M  Shift+F3   移動                                      Shift+M: 同じ
 D  F4         ファイル削除（マークしたディレクトリも）
 Shift+D  Shift+F4   ディレクトリ削除
@@ -2777,19 +3041,19 @@ P  Shift+F10  圧縮（.zip / .lzh）     U  F10  解凍（zip lzh 7z rar tar ca
 E  Shift+F8   エディタで編集         Shift+Enter  同じ
 V  Shift+F9   テキスト表示           Enter  閲覧（動画・音声などは関連付け）
 Enter（画像の上で）  画像ビューア（←→ Space BS:前後  1 / Z:等倍⇔全体  Esc:戻る。MAG にも対応）
-Enter（zip / lzh の上で）  書庫の中を一覧（V / Enter で表示、C / U でマークしたものを解凍、BS で戻る）
-Z  Shift+X    関連付けで開く         Alt+Enter  プロパティ
+Enter（zip / lzh の上で）  書庫の中を一覧（V / Enter で表示、C / U でマークしたものを解凍、BS / Esc で戻る）
+Z  Shift+X    関連付けで開く（. ..  ではエクスプローラ）   Alt+Enter  プロパティ
 X  F2         引数付きコマンドライン実行
 H  Shift+F6   コマンドライン実行（空 Enter でコマンドプロンプト）
-Shift+Ctrl+C  ファイル名をクリップボードへ
+Shift+Ctrl+C  ファイル名・パス（ネットワークドライブなら UNC も）をクリップボードへ
 
 ■ 移動・表示
-↑↓←→ / Ctrl+E Ctrl+X   カーソル移動
+↑↓←→ / Ctrl+E Ctrl+X   カーソル移動（↑↓ は端で反対側へ）   Ctrl+S Ctrl+D  左右の列へ
 PgUp PgDn / Shift+↑↓ / Ctrl+R Ctrl+C   ページ移動
-Shift+PgUp Shift+PgDn / F11 F12 / Ctrl+T Ctrl+B   先頭 / 最後
+Shift+PgUp Shift+PgDn / F11 F12 / Ctrl+T Ctrl+B / < >   先頭 / 最後
 Enter  ディレクトリに入る       BackSpace  親ディレクトリへ
-\\  Ctrl+Home  ルートへ          Ctrl+BS  Alt+←  直前のディレクトリへ   Alt+→  次へ
-L  F9   ドライブ変更（パス入力可）   Shift+L Ctrl+L J  ドライブ一覧
+\\  ルートへ   Ctrl+Home  ホームへ（設定 home_dir）   Ctrl+BS  Alt+←  直前のディレクトリへ   Alt+→  次へ
+L  F9   ドライブ変更（パス入力可、d だけで D:）   Shift+L Ctrl+L J  ドライブ一覧
 Ctrl+1〜9   ドライブ A〜I へ
 F  F7   検索表示（ワイルドカードに合うものだけ表示, 空で解除）
 Ctrl+F   Windows のファイル検索
@@ -2800,12 +3064,13 @@ I  Shift+F2   情報表示
 
 ■ マーク
 Space  マークして次へ     Tab  カーソルを動かさずにマーク
-Home  Ctrl+A  全ファイルにマーク     End  Shift+Home  Ctrl+Z  マーク反転
+Home  全ファイルにマーク（マークがあれば全解除）   End  ディレクトリも含めて全マーク（あれば反転）
+Ctrl+A  全ファイルにマーク   Shift+Home  Ctrl+Z  マーク反転
 *  ワイルドカードに合うファイルにマーク     +  全マーク   -  反転
 DEL  ファイルを再配置バッファへ（最大5個）   INS  カーソル位置へ戻す
 
 ■ その他
-Q  Shift+F11  Esc   終了          Shift+Esc  最小化
+Q  Shift+F11  Ctrl+Q  Esc   終了（設定 q_key=quick なら Q はクイックアクセス）   Shift+Esc  最小化
 Alt+F1 新しいウィンドウ  Alt+F2 エクスプローラ  Alt+F3 コントロールパネル
 Alt+F5 設定ファイルを開く  Alt+F6 レジストリエディタ
 O  エクスプローラで開く（fdmodoki 独自）
@@ -2934,11 +3199,26 @@ mod tests {
     }
 
     #[test]
-    fn home_end_marks_files_only() {
+    fn home_end_marks() {
         let (_t, mut app) = setup("mark");
+        // Home：マークが無ければファイルだけ全部、あれば全解除
         press(&mut app, VK_HOME, false, false, None);
         assert_eq!(marked(&app), ["a.txt", "b.txt", "c.md", "pic.png"]);
+        press(&mut app, VK_HOME, false, false, None);
+        assert!(marked(&app).is_empty());
+        // End：マークが無ければディレクトリも含めて全部、あればディレクトリも含めて反転
         press(&mut app, VK_END, false, false, None);
+        assert_eq!(marked(&app), ["a.txt", "b.txt", "c.md", "pic.png", "sub"]);
+        press(&mut app, VK_END, false, false, None);
+        assert!(marked(&app).is_empty());
+        goto(&mut app, "a.txt");
+        press(&mut app, VK_TAB, false, false, Some('\t'));
+        press(&mut app, VK_END, false, false, None);
+        assert_eq!(marked(&app), ["b.txt", "c.md", "pic.png", "sub"]);
+        // ディレクトリだけマークしていても Home で全解除
+        app.marks.clear();
+        app.marks.insert("sub".into());
+        press(&mut app, VK_HOME, false, false, None);
         assert!(marked(&app).is_empty());
         // Ctrl+A は全マーク。続く WM_CHAR(0x01) は捨てられる
         press(&mut app, 'A' as u16, true, false, Some('\x01'));
@@ -2959,8 +3239,8 @@ mod tests {
         assert_eq!(marked(&app), ["a.txt", "b.txt"]);
         assert_eq!(app.cur().unwrap().disp, "b.txt"); // 動かない
         press(&mut app, VK_END, false, false, None);
-        assert_eq!(marked(&app), ["c.md", "pic.png"]);
-        press(&mut app, VK_END, false, false, None);
+        assert_eq!(marked(&app), ["c.md", "pic.png", "sub"]);
+        press(&mut app, VK_HOME, false, false, None);
         key(&mut app, '*');
         typed(&mut app, "*.txt\r");
         assert_eq!(marked(&app), ["a.txt", "b.txt"]);
@@ -3079,6 +3359,61 @@ mod tests {
         }
         let a = std::os::windows::fs::MetadataExt::file_attributes(&std::fs::metadata(t.0.join("b.txt")).unwrap());
         assert_eq!(a & 2, 2, "隠しはそのまま");
+    }
+
+    #[test]
+    fn attribute_dialog_changes_date() {
+        let (t, mut app) = setup("attrdate");
+        let want = fsutil::parse_local_time("2001-02-03 04:05:06").unwrap();
+        // 読込専用のファイルでも日時を変えられる
+        goto(&mut app, "b.txt");
+        key(&mut app, 'a');
+        typed(&mut app, "r\r");
+        key(&mut app, 'a');
+        typed(&mut app, "d");
+        // 初期値は今の更新日時
+        let Some(Modal::Input { edit, purpose: InputPurpose::AttrDate { .. }, .. }) = &app.modal else { panic!("日時の入力が出ない") };
+        assert_eq!(edit.text(), fsutil::fmt_time_long(std::fs::metadata(t.0.join("b.txt")).unwrap().modified().ok()));
+        // 正しくない日時は打ち直し
+        typed(&mut app, "\x152001-02-30\r");
+        assert!(matches!(app.modal, Some(Modal::Input { purpose: InputPurpose::AttrDate { .. }, .. })));
+        assert!(app.status.as_ref().unwrap().0.contains("正しくありません"));
+        typed(&mut app, "\x152001/2/3 4:05:06\r");
+        assert!(matches!(app.modal, Some(Modal::Attr { date: Some(_), .. })));
+        assert!(screen(&mut app).contains("2001-02-03 04:05:06"));
+        // Esc で入力をやめても指定した日時は残る
+        typed(&mut app, "d\x1b");
+        assert!(matches!(app.modal, Some(Modal::Attr { date: Some(_), .. })));
+        typed(&mut app, "\r");
+        assert!(app.modal.is_none());
+        let m = std::fs::metadata(t.0.join("b.txt")).unwrap();
+        assert_eq!(m.modified().unwrap(), want);
+        assert!(m.permissions().readonly(), "属性はそのまま");
+        // ディレクトリ・複数も
+        press(&mut app, VK_END, false, false, None);
+        key(&mut app, 'a');
+        typed(&mut app, "d\x152010-10-10\r\r");
+        let want = fsutil::parse_local_time("2010-10-10 00:00:00").unwrap();
+        for n in ["sub", "a.txt", "b.txt", "c.md"] {
+            assert_eq!(std::fs::metadata(t.0.join(n)).unwrap().modified().unwrap(), want, "{}", n);
+        }
+        // 片付け（読込専用を外す）
+        let mut p = std::fs::metadata(t.0.join("b.txt")).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        p.set_readonly(false);
+        std::fs::set_permissions(t.0.join("b.txt"), p).unwrap();
+    }
+
+    #[test]
+    fn parse_local_time_formats() {
+        let a = fsutil::parse_local_time("2024-01-02 03:04:05").unwrap();
+        assert_eq!(fsutil::fmt_time_long(Some(a)), "2024-01-02 03:04:05");
+        assert_eq!(fsutil::parse_local_time("2024/1/2 3:04:05"), Some(a));
+        assert_eq!(fsutil::fmt_time_long(fsutil::parse_local_time("2024.1.2 3:04")), "2024-01-02 03:04:00");
+        assert_eq!(fsutil::fmt_time_long(fsutil::parse_local_time("2024-02-29")), "2024-02-29 00:00:00");
+        for bad in ["", "2023-02-29", "2024-13-01", "2024-01-01 24:00", "2024-01-01 10", "abc", "2024-1", "1600-01-01"] {
+            assert_eq!(fsutil::parse_local_time(bad), None, "{}", bad);
+        }
     }
 
     #[test]
@@ -3332,10 +3667,179 @@ mod tests {
         assert!(app.arc.is_none());
         assert_eq!(app.cur().unwrap().disp, "arc.zip");
         assert!(names(&app).contains(&"pic.png".to_string()));
+        // Esc は書庫の中のどこからでも書庫を出る（fdmodoki は終了しない）
+        key(&mut app, '\r');
+        goto(&mut app, "docs");
+        key(&mut app, '\r');
+        assert!(app.arc.is_some());
+        press(&mut app, VK_ESCAPE, false, false, Some('\x1b'));
+        assert!(app.arc.is_none() && app.modal.is_none());
+        assert_eq!(app.cur().unwrap().disp, "arc.zip");
         // 書庫でないファイルは Enter で書庫に入らない
         goto(&mut app, "a.txt");
         key(&mut app, '\r');
         assert!(app.arc.is_none() && app.viewer.is_some());
+    }
+
+    #[test]
+    fn quick_access_and_home_dir() {
+        let (t, mut app) = setup("quick");
+        let root = fsutil::normalize(&t.0);
+        let sub = fsutil::normalize(&t.0.join("sub"));
+        // 既定では Q は終了（確認）、Ctrl+Q も終了
+        key(&mut app, 'q');
+        assert!(matches!(app.modal, Some(Modal::Confirm { purpose: ConfirmPurpose::Quit, .. })));
+        typed(&mut app, "n");
+        press(&mut app, 'Q' as u16, true, false, Some('\x11'));
+        assert!(matches!(app.modal, Some(Modal::Confirm { purpose: ConfirmPurpose::Quit, .. })));
+        typed(&mut app, "n");
+        // q_key=quick なら Q でクイックアクセス
+        app.cfg.q_key = "quick".into();
+        app.go(sub.clone(), None);
+        key(&mut app, 'q');
+        assert!(matches!(app.modal, Some(Modal::Menu { purpose: MenuPurpose::Quick, .. })));
+        // + で今のディレクトリを登録（初期値は空いているキー A。打ち直して W に）
+        typed(&mut app, "+");
+        assert!(matches!(app.modal, Some(Modal::Input { purpose: InputPurpose::QuickAdd(_), .. })));
+        typed(&mut app, "w\r");
+        assert_eq!(app.cfg.quick.get(&'W').map(String::as_str), Some(disp_path(&sub).as_str()));
+        // 保存されている
+        let saved = Config::load_from(&app.cfg_path);
+        assert_eq!(saved.quick.get(&'W'), app.cfg.quick.get(&'W'));
+        assert!(std::fs::read_to_string(&app.cfg_path).unwrap().contains("quick_w="));
+        // 別の場所から Q → W で移動
+        app.go(root.clone(), None);
+        key(&mut app, 'q');
+        typed(&mut app, "w");
+        assert_eq!(app.cwd, sub);
+        // Del で削除
+        key(&mut app, 'q');
+        press(&mut app, VK_DELETE, false, false, None);
+        assert!(app.cfg.quick.is_empty());
+        assert!(matches!(app.modal, Some(Modal::Menu { purpose: MenuPurpose::Quick, .. })), "削除後も一覧のまま");
+        typed(&mut app, "\x1b");
+        assert!(Config::load_from(&app.cfg_path).quick.is_empty());
+        // 設定ファイルに書いたものも使える
+        let mut c = Config::default();
+        c.quick.insert('1', disp_path(&root));
+        c.save_to(&app.cfg_path);
+        assert_eq!(Config::load_from(&app.cfg_path).quick.get(&'1').map(String::as_str), Some(disp_path(&root).as_str()));
+        // Ctrl+Home: ホームが無ければルート、あればホームへ
+        app.cfg.home_dir = String::new();
+        press(&mut app, VK_HOME, true, false, None);
+        assert_eq!(app.cwd.parent(), None);
+        app.cfg.home_dir = disp_path(&sub);
+        press(&mut app, VK_HOME, true, false, None);
+        assert_eq!(app.cwd, sub);
+    }
+
+    /// ネットワークドライブ上では Shift+Ctrl+C で UNC パスも選べる（FDMODOKI_TEST_NETDRIVE='Z:' のときだけ）
+    #[test]
+    fn clip_menu_offers_unc_on_network_drive() {
+        let Ok(drv) = std::env::var("FDMODOKI_TEST_NETDRIVE") else {
+            eprintln!("省略: FDMODOKI_TEST_NETDRIVE が未設定");
+            return;
+        };
+        let (_t, mut app) = setup("unc");
+        app.go(PathBuf::from(format!("{}\\", drv.trim_end_matches('\\'))), None);
+        let v = app.clip_text('V').expect("UNC にできない");
+        assert!(v.starts_with(r"\\"), "{}", v);
+        app.cursor = app.entries.iter().position(|e| !e.is_parent).unwrap_or(0);
+        if !app.cur().unwrap().is_parent {
+            let u = app.clip_text('U').unwrap();
+            assert!(u.starts_with(&v.trim_end_matches('\\').to_string()), "{} / {}", u, v);
+        }
+        press(&mut app, 'C' as u16, true, true, Some('\x03'));
+        let Some(Modal::Menu { items, .. }) = &app.modal else { panic!() };
+        assert!(items.iter().any(|i| i.key == 'V' && i.label.contains(r"\\")));
+        eprintln!("UNC: {}", v);
+    }
+
+    #[test]
+    fn drive_letter_input_and_clip_menu() {
+        let (t, mut app) = setup("drv");
+        let sub = fsutil::normalize(&t.0.join("sub"));
+        // ドライブ変更で "c" / "C" / "c:" は C: ドライブで今いる場所
+        for input in ["c", "C", "c:"] {
+            app.drive_dirs.insert('C', sub.clone());
+            key(&mut app, 'l');
+            // Ctrl+A で全選択してから打つと置き換わる
+            typed(&mut app, "\x01");
+            typed(&mut app, &format!("{}\r", input));
+            assert_eq!(app.cwd, sub, "{}", input);
+            app.go_parent();
+        }
+        // コピー先の "c:" も同じ。"c" だけはパス（今のディレクトリの c）として扱う
+        app.drive_dirs.insert('C', sub.clone());
+        assert_eq!(app.drive_dir_of("c:", false), Some(sub.clone()));
+        assert_eq!(app.drive_dir_of("c", false), None);
+        assert_eq!(app.drive_dir_of("cc", true), None);
+        // Shift+Ctrl+C：コピーされる内容をメニューに表示。ローカルのドライブでは UNC の項目は出さない
+        goto(&mut app, "a.txt");
+        press(&mut app, 'C' as u16, true, true, Some('\x03'));
+        let Some(Modal::Menu { items, .. }) = &app.modal else { panic!("メニューが出ない") };
+        assert!(items.iter().any(|i| i.key == 'N' && i.label.contains("a.txt")));
+        assert!(items.iter().any(|i| i.key == 'F' && i.label.contains(r"\a.txt")));
+        assert!(items.iter().any(|i| i.key == 'B' && i.label.ends_with(" a")));
+        assert!(!items.iter().any(|i| i.key == 'U'));
+        typed(&mut app, "\x1b");
+        assert_eq!(app.clip_text('N').as_deref(), Some("a.txt"));
+        assert_eq!(app.clip_text('U'), None);
+        // 複数マークなら個数も
+        goto(&mut app, "b.txt");
+        key(&mut app, ' ');
+        goto(&mut app, "c.md");
+        key(&mut app, ' ');
+        press(&mut app, 'C' as u16, true, true, Some('\x03'));
+        let Some(Modal::Menu { items, .. }) = &app.modal else { panic!() };
+        assert!(items.iter().any(|i| i.key == 'N' && i.label.contains("ほか 1 個")), "{:?}", items.iter().map(|i| &i.label).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn cursor_wraps_and_dot_entry() {
+        let (t, mut app) = setup("cursor");
+        // "." ".." の順で先頭
+        assert_eq!(&names(&app)[..3], [".", "..", "sub"]);
+        let last = app.entries.len() - 1;
+        app.cursor = 0;
+        press(&mut app, VK_UP, false, false, None);
+        assert_eq!(app.cursor, last, "先頭で ↑ は最後へ");
+        press(&mut app, VK_DOWN, false, false, None);
+        assert_eq!(app.cursor, 0, "最後で ↓ は先頭へ");
+        press(&mut app, 'E' as u16, true, false, Some('\x05'));
+        assert_eq!(app.cursor, last);
+        press(&mut app, 'X' as u16, true, false, Some('\x18'));
+        assert_eq!(app.cursor, 0);
+        key(&mut app, '>');
+        assert_eq!(app.cursor, last);
+        key(&mut app, '<');
+        assert_eq!(app.cursor, 0);
+        // Ctrl+D / Ctrl+S は右・左の列へ。行けなければ最後・先頭
+        app.list_h = 3;
+        press(&mut app, 'D' as u16, true, false, Some('\x04'));
+        assert_eq!(app.cursor, 3);
+        press(&mut app, 'D' as u16, true, false, Some('\x04'));
+        assert_eq!(app.cursor, 6.min(last));
+        press(&mut app, 'D' as u16, true, false, Some('\x04'));
+        assert_eq!(app.cursor, last);
+        press(&mut app, 'S' as u16, true, false, Some('\x13'));
+        assert_eq!(app.cursor, last - 3);
+        app.cursor = 1;
+        press(&mut app, 'S' as u16, true, false, Some('\x13'));
+        assert_eq!(app.cursor, 0);
+        // "." は Enter で読み直すだけ・マークできない
+        key(&mut app, '\r');
+        assert_eq!(app.cwd, fsutil::normalize(&t.0));
+        key(&mut app, ' ');
+        assert!(app.marks.is_empty());
+        // 並べ替えなし・逆順でも "." ".." が先頭
+        app.sort = SortKey::None;
+        app.reload();
+        assert_eq!(&names(&app)[..2], [".", ".."]);
+        app.sort = SortKey::Name;
+        app.reverse = true;
+        app.reload();
+        assert_eq!(&names(&app)[..2], [".", ".."]);
     }
 
     fn png_bytes(w: u32, h: u32) -> Vec<u8> {

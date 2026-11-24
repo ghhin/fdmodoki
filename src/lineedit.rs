@@ -69,7 +69,11 @@ impl LineEdit {
                     }
                 }
             }
-            '\x01' => self.pos = 0,              // Ctrl+A
+            // Ctrl+A: 全選択（続けて打つと置き換え、BS で消去、←→ で解除）
+            '\x01' => {
+                self.pos = self.buf.len();
+                self.fresh = true;
+            }
             '\x05' => self.pos = self.buf.len(), // Ctrl+E
             c if (c as u32) >= 0x20 && c != '\u{7f}' => {
                 if fresh {

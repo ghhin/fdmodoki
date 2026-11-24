@@ -52,6 +52,20 @@ impl Entry {
         }
     }
 
+    /// 今のディレクトリを表す "."（".." と同じく、マーク・コピーなどの対象にはならない）
+    pub fn current() -> Entry {
+        let mut e = Entry::parent();
+        e.name = OsString::from(".");
+        e.disp = ".".into();
+        e.wide = wstr(OsStr::new("."));
+        e
+    }
+
+    /// "." か
+    pub fn is_current(&self) -> bool {
+        self.is_parent && self.name == "."
+    }
+
     pub fn ext(&self) -> String {
         if self.is_dir {
             return String::new();
@@ -100,6 +114,35 @@ pub fn long_path_w(p: &Path) -> Vec<u16> {
 }
 
 /// 表示用のパス文字列（\\?\ を取り除く）
+/// ネットワークドライブ（Z: などに割り当てたもの）上のパスを UNC（\\server\share\...）にする。
+/// 既に UNC のパスはそのまま。ローカルのドライブなど UNC にできなければ None
+pub fn to_unc(p: &Path) -> Option<String> {
+    use windows_sys::Win32::NetworkManagement::WNet::{WNetGetUniversalNameW, UNIVERSAL_NAME_INFOW, UNIVERSAL_NAME_INFO_LEVEL};
+    let s = disp_path(p);
+    if s.starts_with(r"\\") {
+        return Some(s);
+    }
+    let w: Vec<u16> = OsStr::new(&s).encode_wide().chain(Some(0)).collect();
+    // 結果は構造体（文字列へのポインタ）の後ろに文字列が続く。8 バイト境界にそろえた領域を使う
+    // 長いパス（32767 文字）でも収まる大きさ
+    let mut buf: Vec<u64> = vec![0; 8256];
+    let mut size = (buf.len() * 8) as u32;
+    let r = unsafe { WNetGetUniversalNameW(w.as_ptr(), UNIVERSAL_NAME_INFO_LEVEL, buf.as_mut_ptr() as *mut _, &mut size) };
+    if r != 0 {
+        return None;
+    }
+    let info = unsafe { &*(buf.as_ptr() as *const UNIVERSAL_NAME_INFOW) };
+    if info.lpUniversalName.is_null() {
+        return None;
+    }
+    let mut n = 0;
+    while unsafe { *info.lpUniversalName.add(n) } != 0 {
+        n += 1;
+    }
+    let name = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(info.lpUniversalName, n) });
+    if name.starts_with(r"\\") { Some(name) } else { None }
+}
+
 pub fn disp_path(p: &Path) -> String {
     let s = p.to_string_lossy().to_string();
     if let Some(r) = s.strip_prefix(r"\\?\UNC\") {
@@ -289,10 +332,11 @@ pub fn sort_entries(v: &mut [Entry], key: SortKey, reverse: bool) {
         return;
     }
     v.sort_by(|a, b| {
-        // ".." は先頭、ディレクトリはファイルより前
+        // "." ".." の順で先頭、ディレクトリはファイルより前
         match (a.is_parent, b.is_parent) {
             (true, false) => return Ordering::Less,
             (false, true) => return Ordering::Greater,
+            (true, true) => return a.name.len().cmp(&b.name.len()),
             _ => {}
         }
         match (a.is_dir, b.is_dir) {
@@ -472,6 +516,48 @@ pub fn fmt_time_long(t: Option<SystemTime>) -> String {
         Some(l) => format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", l.year, l.month, l.day, l.hour, l.min, l.sec),
         None => "                   ".into(),
     }
+}
+
+/// 日時の入力（現地時刻）を読む。`2024-01-02 03:04:05`、`2024/1/2 3:04`、`2024-01-02`（0 時）など。
+/// 年月日は - / . 区切り、時刻は : 区切り（秒は省略可）。正しくない日時は None
+pub fn parse_local_time(s: &str) -> Option<SystemTime> {
+    let s = s.trim();
+    let (date, time) = match s.split_once(|c: char| c == ' ' || c == 'T') {
+        Some((d, t)) => (d, t.trim()),
+        None => (s, ""),
+    };
+    let num = |p: &str| -> Option<u16> {
+        if p.is_empty() || p.len() > 4 || !p.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        p.parse().ok()
+    };
+    let d: Vec<&str> = date.split(['-', '/', '.']).collect();
+    if d.len() != 3 {
+        return None;
+    }
+    let (year, month, day) = (num(d[0])?, num(d[1])?, num(d[2])?);
+    let (mut hour, mut min, mut sec) = (0, 0, 0);
+    if !time.is_empty() {
+        let t: Vec<&str> = time.split(':').collect();
+        if t.len() < 2 || t.len() > 3 {
+            return None;
+        }
+        hour = num(t[0])?;
+        min = num(t[1])?;
+        sec = if t.len() == 3 { num(t[2])? } else { 0 };
+    }
+    let days_in_month = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if !(1601..=9999).contains(&year) || day == 0 || day > days_in_month || hour > 23 || min > 59 || sec > 59 {
+        return None;
+    }
+    from_local_time(&LocalTime { year, month, day, hour, min, sec })
 }
 
 pub fn fmt_time_mid(t: Option<SystemTime>) -> String {
