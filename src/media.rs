@@ -559,7 +559,7 @@ unsafe extern "system" fn video_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
     #[test]
@@ -583,8 +583,13 @@ mod tests {
 
     /// 0.3 秒の無音 WAV
     fn silent_wav(p: &Path) {
+        write_silent_wav(p, 300);
+    }
+
+    /// ms ミリ秒の無音 WAV（ほかの試験からも使う）
+    pub fn write_silent_wav(p: &Path, ms: u32) {
         let rate = 8000u32;
-        let n = rate * 3 / 10;
+        let n = rate * ms / 1000;
         let mut b = Vec::new();
         b.extend_from_slice(b"RIFF");
         b.extend_from_slice(&(36 + n).to_le_bytes());

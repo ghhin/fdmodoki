@@ -1245,6 +1245,8 @@ impl App {
             '\r' => self.cmd_enter(),
             '\x08' => self.go_parent(),
             '\\' | '¥' => self.cmd_root(),
+            // 音声の再生中は、まず再生を止める（終了・書庫を出るのは次の Esc）
+            '\x1b' if crate::media::audio_path().is_some() => self.stop_audio(),
             '\x1b' if self.arc.is_some() => self.arc_leave(),
             '\x1b' => return self.cmd_quit(),
             '1'..='9' => self.columns = (c as u8 - b'0') as usize,
@@ -1500,18 +1502,24 @@ impl App {
         let r = match k {
             media::Kind::Audio => {
                 if media::audio_path().as_deref() == Some(p.as_path()) {
-                    media::stop_audio();
-                    self.set_info(format!("{} の再生を止めました", e.disp));
-                    return;
+                    return self.stop_audio();
                 }
                 media::play_audio(&p, self.hwnd)
             }
             media::Kind::Video => media::open_video(&p, self.hwnd),
         };
         match r {
-            Ok(()) if k == media::Kind::Audio => self.set_info(format!("♪ {} を再生しています（もう一度 Enter で停止）", e.disp)),
+            Ok(()) if k == media::Kind::Audio => self.set_info(format!("♪ {} を再生しています（Esc かもう一度 Enter で停止）", e.disp)),
             Ok(()) => self.set_info(format!("{} を別ウィンドウで再生しています（Space 一時停止  ←→ 10秒  Esc 閉じる）", e.disp)),
             Err(m) => self.media_fallback(&p, &m),
+        }
+    }
+
+    fn stop_audio(&mut self) {
+        if let Some(p) = crate::media::audio_path() {
+            crate::media::stop_audio();
+            let name = p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            self.set_info(format!("{} の再生を止めました", name));
         }
     }
 
@@ -3095,7 +3103,7 @@ K  Shift+F5   ディレクトリ作成       N  新しい空のファイル
 P  Shift+F10  圧縮（.zip / .lzh）     U  F10  解凍（zip lzh 7z rar tar cab iso など）
 E  Shift+F8   エディタで編集         Shift+Enter  同じ
 V  Shift+F9   テキスト表示           Enter  閲覧
-Enter（音声の上で）  裏で再生（もう一度 Enter で停止。設定 media_play=false なら関連付け）
+Enter（音声の上で）  裏で再生（Esc かもう一度 Enter で停止。設定 media_play=false なら関連付け）
 Enter（動画の上で）  別ウィンドウで再生（Space / クリック 一時停止  ←→ 10秒  Home 先頭  Esc 閉じる）
 Enter（画像の上で）  画像ビューア（←→ Space BS:前後  1 / Z:等倍⇔全体  Esc:戻る。MAG にも対応）
 Enter（zip / lzh の上で）  書庫の中を一覧（V / Enter で表示、C / U でマークしたものを解凍、BS / Esc で戻る）
@@ -3850,6 +3858,26 @@ mod tests {
         press(&mut app, 'C' as u16, true, true, Some('\x03'));
         let Some(Modal::Menu { items, .. }) = &app.modal else { panic!() };
         assert!(items.iter().any(|i| i.key == 'N' && i.label.contains("ほか 1 個")), "{:?}", items.iter().map(|i| &i.label).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn esc_stops_audio_before_quit() {
+        let (_t, mut app) = setup("media_esc");
+        crate::media::tests::write_silent_wav(&app.cwd.join("無音.wav"), 20_000);
+        app.cmd_refresh();
+        goto(&mut app, "無音.wav");
+        press(&mut app, VK_RETURN, false, false, Some('\r'));
+        assert!(crate::media::audio_path().is_some(), "{:?}", app.status);
+        assert!(screen(&mut app).contains("♪無音.wav"));
+        // 再生中の Esc は停止だけ（終了の確認は出さない）
+        press(&mut app, VK_ESCAPE, false, false, Some('\x1b'));
+        assert!(crate::media::audio_path().is_none());
+        assert!(app.modal.is_none());
+        let sc = screen(&mut app);
+        assert!(sc.contains("無音.wav の再生を止めました") && !sc.contains("♪無音.wav"), "{}", sc);
+        // 止まっていれば Esc は従来どおり終了の確認
+        press(&mut app, VK_ESCAPE, false, false, Some('\x1b'));
+        assert!(matches!(app.modal, Some(Modal::Confirm { purpose: ConfirmPurpose::Quit, .. })));
     }
 
     #[test]
