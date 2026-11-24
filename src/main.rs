@@ -6,6 +6,7 @@ mod config;
 mod fsutil;
 mod grid;
 mod lineedit;
+mod media;
 mod ops;
 mod picture;
 mod viewer;
@@ -636,7 +637,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             DestroyWindow(hwnd);
             0
         }
+        media::WM_MEDIA => {
+            if with_state(|st| st.app.on_media()).unwrap_or(false) {
+                invalidate(hwnd);
+            }
+            0
+        }
         WM_DESTROY => {
+            media::shutdown();
             PostQuitMessage(0);
             0
         }

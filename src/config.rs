@@ -31,6 +31,8 @@ pub struct Config {
     pub home_dir: String,
     /// 起動時にホームディレクトリから始める（false なら前回終了時の場所）
     pub start_in_home: bool,
+    /// Enter で音声・動画を fdmodoki で再生する（false なら関連付けで開く）
+    pub media_play: bool,
 }
 
 impl Default for Config {
@@ -55,6 +57,7 @@ impl Default for Config {
             quick: Default::default(),
             home_dir: String::new(),
             start_in_home: false,
+            media_play: true,
         }
     }
 }
@@ -126,6 +129,7 @@ impl Config {
                 "q_key" => c.q_key = v.to_ascii_lowercase(),
                 "home_dir" => c.home_dir = v,
                 "start_in_home" => c.start_in_home = parse_bool(&v),
+                "media_play" => c.media_play = parse_bool(&v),
                 k => {
                     // quick_a=C:\work のように、キー 1 文字ごとに 1 行
                     if let Some(key) = quick_key(k) {
@@ -174,6 +178,8 @@ impl Config {
              home_dir={}\r\n\
              ; 起動時にホームディレクトリから始める (true / false。false なら前回終了時の場所)\r\n\
              start_in_home={}\r\n\
+             ; Enter で音声・動画を fdmodoki で再生する (true / false。false なら関連付けで開く)\r\n\
+             media_play={}\r\n\
              ; クイックアクセス：quick_キー=ディレクトリ（キーは英数字 1 文字）\r\n",
             self.font,
             self.font_size,
@@ -192,7 +198,8 @@ impl Config {
             self.view_large,
             self.q_key,
             self.home_dir,
-            self.start_in_home
+            self.start_in_home,
+            self.media_play
         );
         let mut s = s;
         for (k, v) in &self.quick {

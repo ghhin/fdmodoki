@@ -1458,7 +1458,7 @@ impl App {
         }
     }
 
-    /// Enter: ディレクトリなら入る。zip / lzh は中の一覧へ、画像は画像ビューアへ。ファイルは閲覧（動画・音声・その他の書庫などは関連付けで開く）
+    /// Enter: ディレクトリなら入る。zip / lzh は中の一覧へ、画像は画像ビューアへ。音声・動画は再生。ファイルは閲覧（その他の書庫などは関連付けで開く）
     fn cmd_enter(&mut self) {
         let Some(e) = self.cur().cloned() else { return };
         if e.is_current() {
@@ -1483,10 +1483,61 @@ impl App {
             self.open_image();
         } else if matches!(archive_format(&e.disp), Some(ArchiveFormat::Zip | ArchiveFormat::Lha)) {
             self.enter_archive(&e.name);
+        } else if let Some(k) = crate::media::kind(&e.disp).filter(|_| self.cfg.media_play) {
+            self.play_media(k, &e);
         } else if open_kind(&e.disp) == OpenKind::Text {
             self.cmd_view();
         } else {
             self.cmd_assoc();
+        }
+    }
+
+    /// 音声は裏で再生（同じファイルでもう一度 Enter なら停止）、動画は別ウィンドウで再生。
+    /// 再生できなければ関連付けで開く
+    fn play_media(&mut self, k: crate::media::Kind, e: &Entry) {
+        use crate::media;
+        let p = self.cwd.join(&e.name);
+        let r = match k {
+            media::Kind::Audio => {
+                if media::audio_path().as_deref() == Some(p.as_path()) {
+                    media::stop_audio();
+                    self.set_info(format!("{} の再生を止めました", e.disp));
+                    return;
+                }
+                media::play_audio(&p, self.hwnd)
+            }
+            media::Kind::Video => media::open_video(&p, self.hwnd),
+        };
+        match r {
+            Ok(()) if k == media::Kind::Audio => self.set_info(format!("♪ {} を再生しています（もう一度 Enter で停止）", e.disp)),
+            Ok(()) => self.set_info(format!("{} を別ウィンドウで再生しています（Space 一時停止  ←→ 10秒  Esc 閉じる）", e.disp)),
+            Err(m) => self.media_fallback(&p, &m),
+        }
+    }
+
+    /// MediaPlayer で再生できなかったので関連付けで開く
+    fn media_fallback(&mut self, p: &Path, why: &str) {
+        let name = p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        self.shell_open(p, None);
+        if !matches!(self.status, Some((_, true))) {
+            self.set_info(format!("{}: 再生できないため関連付けで開きました（{}）", name, why));
+        }
+    }
+
+    /// MediaPlayer からの知らせ（WM_MEDIA）。再描画が必要なら true
+    pub fn on_media(&mut self) -> bool {
+        match crate::media::poll() {
+            Some(crate::media::Done::Changed) => {
+                if matches!(&self.status, Some((s, false)) if s.starts_with('♪')) {
+                    self.status = None;
+                }
+                true
+            }
+            Some(crate::media::Done::Failed(p, m)) => {
+                self.media_fallback(&p, &m);
+                true
+            }
+            None => false,
         }
     }
 
@@ -2623,6 +2674,10 @@ impl App {
         if self.arc.is_some() {
             right.push_str("[書庫・読むだけ] ");
         }
+        if let Some(p) = crate::media::audio_path() {
+            let name = p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            right.push_str(&format!("♪{} ", truncate(&name, 24)));
+        }
         if !self.mask.is_empty() {
             right.push_str(&format!("[{}] ", self.mask));
         }
@@ -3039,7 +3094,9 @@ R  F5         名前変更（マークしてあれば連続して変更）
 K  Shift+F5   ディレクトリ作成       N  新しい空のファイル
 P  Shift+F10  圧縮（.zip / .lzh）     U  F10  解凍（zip lzh 7z rar tar cab iso など）
 E  Shift+F8   エディタで編集         Shift+Enter  同じ
-V  Shift+F9   テキスト表示           Enter  閲覧（動画・音声などは関連付け）
+V  Shift+F9   テキスト表示           Enter  閲覧
+Enter（音声の上で）  裏で再生（もう一度 Enter で停止。設定 media_play=false なら関連付け）
+Enter（動画の上で）  別ウィンドウで再生（Space / クリック 一時停止  ←→ 10秒  Home 先頭  Esc 閉じる）
 Enter（画像の上で）  画像ビューア（←→ Space BS:前後  1 / Z:等倍⇔全体  Esc:戻る。MAG にも対応）
 Enter（zip / lzh の上で）  書庫の中を一覧（V / Enter で表示、C / U でマークしたものを解凍、BS / Esc で戻る）
 Z  Shift+X    関連付けで開く（. ..  ではエクスプローラ）   Alt+Enter  プロパティ
