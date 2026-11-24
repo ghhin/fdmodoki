@@ -71,12 +71,21 @@ impl Background {
 
     pub fn from_picture(pic: Picture, brightness: u32) -> Background {
         let b = brightness.min(100);
-        let pic = if b == 100 {
-            pic
-        } else {
-            let dim: Vec<u8> = pic.bgrx.iter().map(|&c| ((c as u32 * b + 50) / 100) as u8).collect();
-            Picture::from_bgrx(pic.w, pic.h, dim)
-        };
+        // ドットの縦の比率（MAG の 200 ライン画像は 2）は、各行を繰り返して普通の比率の画像にしておく
+        // （どの表示方法でも、明るさを変えて作り直しても、縦につぶれない）
+        let rep = pic.aspect.max(1) as usize;
+        if b == 100 && rep == 1 {
+            return Background { pic, cache: RefCell::new(None) };
+        }
+        let row = pic.w as usize * 4;
+        let mut out = Vec::with_capacity(pic.bgrx.len() * rep);
+        for line in pic.bgrx.chunks_exact(row) {
+            let line: Vec<u8> = if b == 100 { line.to_vec() } else { line.iter().map(|&c| ((c as u32 * b + 50) / 100) as u8).collect() };
+            for _ in 0..rep {
+                out.extend_from_slice(&line);
+            }
+        }
+        let pic = Picture::from_bgrx(pic.w, pic.h * rep as u32, out);
         Background { pic, cache: RefCell::new(None) }
     }
 
@@ -263,6 +272,29 @@ mod tests {
         let one = || Picture::from_bgrx(1, 1, vec![200, 100, 50, 0]);
         assert_eq!(px(&Background::from_picture(one(), 0).render(1, 1, Mode::Tile), 1, 0, 0), [0, 0, 0, 0]);
         assert_eq!(px(&Background::from_picture(one(), 150).render(1, 1, Mode::Tile), 1, 0, 0), [200, 100, 50, 0]);
+    }
+
+    #[test]
+    fn line200_mag_is_stretched_vertically() {
+        // 縦 2 倍指定の 8×2 は 8×4 として扱う（どの表示方法でも、明るさを変えても）
+        let tall = |b| {
+            let mut p = pic(8, 2);
+            p.aspect = 2;
+            Background::from_picture(p, b)
+        };
+        for mode in [Mode::Fit, Mode::Tile, Mode::Center] {
+            let d = tall(100).render(8, 4, mode);
+            for y in 0..4 {
+                assert_eq!(px(&d, 8, 5, y), [100, (y / 2) as u8, 5, 0], "{mode:?} y={y}");
+            }
+        }
+        let d = tall(50).render(8, 4, Mode::Fit);
+        assert_eq!(px(&d, 8, 4, 3), [50, 1, 2, 0]);
+        assert_eq!(px(&d, 8, 4, 1), [50, 0, 2, 0]);
+        // タイルは 4 行ごとに繰り返す
+        let d = tall(100).render(8, 8, Mode::Tile);
+        assert_eq!(px(&d, 8, 0, 4), [100, 0, 0, 0]);
+        assert_eq!(px(&d, 8, 0, 7), [100, 1, 0, 0]);
     }
 
     #[test]
