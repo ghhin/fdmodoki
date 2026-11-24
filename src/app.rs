@@ -252,12 +252,24 @@ impl App {
     /// 設定ファイルが外で（Alt+F5 で開いたエディタなどで）書き換えられていれば読み直して反映する。
     /// 戻り値はフォントが変わったか（描画側でフォントを作り直す）。
     pub fn reload_config_if_changed(&mut self) -> bool {
+        match self.try_reload_config() {
+            Ok(font_changed) => font_changed,
+            Err(e) => {
+                self.set_error(format!("設定ファイルを読めません（あとで読み直します）: {}", e));
+                false
+            }
+        }
+    }
+
+    /// 変わっていれば読み直す。読めなかったときは今の設定も「読んだ印」もそのままにして、次の機会に読み直す
+    /// （読めないのを既定の設定として扱うと、終了時にその既定で編集を上書きしてしまう）
+    fn try_reload_config(&mut self) -> std::io::Result<bool> {
         let now = crate::config::stamp(&self.cfg_path);
         if now.is_none() || now == self.cfg_stamp {
-            return false;
+            return Ok(false);
         }
+        let mut new = Config::try_load_from(&self.cfg_path)?;
         self.cfg_stamp = now;
-        let mut new = Config::load_from(&self.cfg_path);
         // ウィンドウの大きさは今の状態を優先（終了時に設定してから保存するため）
         new.win_w = self.cfg.win_w;
         new.win_h = self.cfg.win_h;
@@ -270,12 +282,20 @@ impl App {
         self.cfg = new;
         self.reload();
         self.set_info("設定ファイルの変更を反映しました".into());
-        font_changed
+        Ok(font_changed)
     }
 
     pub fn save_config(&mut self) {
-        // 外での書き換えを先に取り込む（取り込まずに書くと、その変更を消してしまう）
-        self.reload_config_if_changed();
+        // 外での書き換えを先に取り込む（取り込まずに書くと、その変更を消してしまう）。
+        // 他のアプリが一時的に押さえていて読めなければ少し待って読み直し、それでも読めなければ保存しない
+        let mut tries = 0;
+        while self.try_reload_config().is_err() {
+            tries += 1;
+            if tries >= 10 {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
         self.cfg.columns = self.columns;
         self.cfg.sort = self.sort.as_str().into();
         self.cfg.sort_reverse = self.reverse;
@@ -3366,6 +3386,32 @@ mod tests {
         // 変更が無ければ読み直さない
         assert!(!app.reload_config_if_changed());
         assert_eq!(app.columns, 5);
+    }
+
+    /// 書き換えた設定ファイルを他のアプリが押さえていて読めなくても、既定値で上書きしない
+    #[test]
+    fn locked_config_is_retried_not_reset() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (_t, mut app) = setup("cfglock");
+        app.save_config();
+        let p = app.cfg_path.clone();
+        let text = std::fs::read_to_string(&p).unwrap();
+        let edited = text.replace("columns=2", "columns=6") + "; 足した行\r\n";
+        std::fs::write(&p, &edited).unwrap();
+        {
+            // 共有なしで開いて押さえる（読み取りが共有違反になる）
+            let _lock = std::fs::OpenOptions::new().read(true).share_mode(0).open(&p).unwrap();
+            assert!(!app.reload_config_if_changed());
+            assert_eq!(app.columns, 2, "読めないときは今の設定のまま");
+            assert!(app.status.as_ref().unwrap().0.contains("読めません"));
+            // 押さえられたまま終了しても、ファイルは書き換えない
+            app.save_config();
+        }
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), edited);
+        // 押さえが外れたら読み直して反映し、保存しても消えない
+        app.save_config();
+        assert_eq!(app.columns, 6);
+        assert!(std::fs::read_to_string(&p).unwrap().contains("columns=6"));
     }
 
     #[test]

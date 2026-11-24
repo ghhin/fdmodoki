@@ -193,18 +193,19 @@ impl Viewer {
         }
     }
 
-    /// 表示する 1 行（タブは展開済み）
-    fn line(&self, i: usize) -> String {
+    /// 1 行（改行は除く。タブはそのまま：展開は表示するときに見える範囲だけ行う）。
+    /// テキストは本文をそのまま指すので、改行の無い長い行でも写さない
+    fn line(&self, i: usize) -> std::borrow::Cow<'_, str> {
         if self.enc == Enc::Hex {
             let off = i * 16;
             let end = (off + 16).min(self.data.len());
-            return hex_line(off, &self.data[off.min(end)..end]);
+            return hex_line(off, &self.data[off.min(end)..end]).into();
         }
-        let Some(&s) = self.starts.get(i) else { return String::new() };
+        let Some(&s) = self.starts.get(i) else { return "".into() };
         let e = self.starts.get(i + 1).map(|&n| n - 1).unwrap_or(self.text.len());
         let l = &self.text[s..e.max(s)];
         let l = l.strip_suffix('\n').unwrap_or(l);
-        expand_tabs(l.strip_suffix('\r').unwrap_or(l))
+        l.strip_suffix('\r').unwrap_or(l).into()
     }
 
     /// 戻り値 false でビューア終了
@@ -406,29 +407,49 @@ impl Viewer {
 }
 
 fn draw_line_scrolled(g: &mut Grid, y: usize, line: &str, left: usize, cols: usize) {
-    let mut x = 0usize; // 論理位置
-    let mut out = String::new();
-    for ch in display_chars(line) {
-        let w = char_width(ch);
-        if x + w <= left {
-            x += w;
-            continue;
-        }
-        if x < left {
-            // 全角の途中で切れる
-            out.push(' ');
-            x += w;
-            continue;
-        }
-        if x - left + w > cols {
-            break;
-        }
-        out.push(ch);
-        x += w;
-    }
-    g.put(0, y, &out, attr::NORMAL, cols);
+    g.put(0, y, &visible_text(line, left, cols), attr::NORMAL, cols);
 }
 
+/// 行のうち、横位置 `left` から幅 `cols` に見える部分（タブは 8 桁ごとに展開）。
+/// 見える範囲を過ぎたらそこで止めるので、改行の無い長い行でも行全体を写したり展開したりしない
+fn visible_text(line: &str, left: usize, cols: usize) -> String {
+    let end = left + cols;
+    let mut x = 0usize; // 論理位置
+    let mut out = String::new();
+    // 1 文字（幅 w）を置く。見える範囲を過ぎたら false
+    let place = |out: &mut String, x: &mut usize, ch: char, w: usize| -> bool {
+        if *x >= end || *x + w > end {
+            return false;
+        }
+        if *x + w <= left {
+            // まだ左にはみ出している
+        } else if *x < left {
+            out.push(' '); // 全角の途中で切れる
+        } else {
+            out.push(ch);
+        }
+        *x += w;
+        true
+    };
+    for (n, seg) in line.split('\t').enumerate() {
+        if n > 0 {
+            let w = 8 - x % 8;
+            for _ in 0..w {
+                if !place(&mut out, &mut x, ' ', 1) {
+                    return out;
+                }
+            }
+        }
+        for ch in display_chars(seg) {
+            if !place(&mut out, &mut x, ch, char_width(ch)) {
+                return out;
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
 fn expand_tabs(s: &str) -> String {
     if !s.contains('\t') {
         return s.to_string();
@@ -484,7 +505,56 @@ mod tests {
     use super::*;
 
     fn lines(v: &Viewer) -> Vec<String> {
-        (0..v.line_count()).map(|i| v.line(i)).collect()
+        (0..v.line_count()).map(|i| expand_tabs(&v.line(i))).collect()
+    }
+
+    #[test]
+    fn visible_part_with_tabs_and_wide_chars() {
+        assert_eq!(visible_text("ab\tc", 0, 20), "ab      c");
+        assert_eq!(visible_text("ab\tc", 4, 20), "    c");
+        assert_eq!(visible_text("ab\tc", 0, 5), "ab   ");
+        // 全角が左端・右端で切れる
+        assert_eq!(visible_text("あいう", 1, 10), " いう");
+        assert_eq!(visible_text("あいう", 0, 5), "あい");
+        // 描画と同じ結果になる（展開してから切ったものと一致）
+        let s = "x\tあ\t\tz\tいいい\tend";
+        for left in 0..30 {
+            for cols in 1..20 {
+                let full = expand_tabs(s);
+                let mut want = String::new();
+                let mut x = 0;
+                for ch in full.chars() {
+                    let w = char_width(ch);
+                    if x + w > left + cols {
+                        break;
+                    }
+                    if x + w <= left {
+                    } else if x < left {
+                        want.push(' ');
+                    } else {
+                        want.push(ch);
+                    }
+                    x += w;
+                }
+                assert_eq!(visible_text(s, left, cols), want, "left={} cols={}", left, cols);
+            }
+        }
+    }
+
+    /// 改行の無い長い行（8MB のタブだけ）でも描画はすぐ終わる
+    #[test]
+    fn long_line_draws_quickly() {
+        let n = 8 << 20;
+        let mut v = Viewer::from_bytes("tabs.txt".into(), vec![b'\t'; n], n as u64);
+        assert_eq!(v.line_count(), 1);
+        let mut g = Grid::new(100, 30);
+        let t = std::time::Instant::now();
+        for _ in 0..20 {
+            v.draw(&mut g);
+        }
+        v.left = 1000;
+        v.draw(&mut g);
+        assert!(t.elapsed() < std::time::Duration::from_millis(500), "{:?}", t.elapsed());
     }
 
     #[test]

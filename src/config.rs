@@ -67,11 +67,18 @@ impl Config {
         Config::load_from(&config_path())
     }
 
+    /// 読めなければ既定の設定（起動時用）
     pub fn load_from(path: &Path) -> Config {
+        Config::try_load_from(path).unwrap_or_default()
+    }
+
+    /// 読めなかったらエラー（無いときは既定の設定）
+    pub fn try_load_from(path: &Path) -> std::io::Result<Config> {
         let mut c = Config::default();
         let text = match std::fs::read(path) {
             Ok(b) => String::from_utf8_lossy(&b).into_owned(),
-            Err(_) => return c,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(c),
+            Err(e) => return Err(e),
         };
         for line in text.lines() {
             let line = line.trim().trim_start_matches('\u{feff}');
@@ -99,7 +106,7 @@ impl Config {
                 _ => {}
             }
         }
-        c
+        Ok(c)
     }
 
     pub fn save_to(&self, p: &Path) {
