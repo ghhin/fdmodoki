@@ -184,14 +184,18 @@ struct Video {
 thread_local! {
     static AUDIO: RefCell<Option<Audio>> = const { RefCell::new(None) };
     static VIDEO: RefCell<Option<Video>> = const { RefCell::new(None) };
+    /// 動画ウィンドウが閉じられた（「再生しています」の表示を消す）
+    static VIDEO_CLOSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Composition はスレッドに DispatcherQueue が要る。一度作ったら持ち続ける
     static COMP: RefCell<Option<(DispatcherQueueController, Compositor)>> = const { RefCell::new(None) };
 }
 
 /// 再生が終わった・失敗したときの知らせ
 pub enum Done {
-    /// 再生が終わった（または状態が変わった）。表示を描き直す
+    /// 音声の再生が終わった。表示を描き直す
     Changed,
+    /// 動画ウィンドウが閉じられた
+    VideoClosed,
     /// 再生できなかった
     Failed(PathBuf, String),
 }
@@ -248,6 +252,9 @@ pub fn poll() -> Option<Done> {
         });
     }
     // 動画
+    if VIDEO_CLOSED.with(|c| c.replace(false)) {
+        return Some(Done::VideoClosed);
+    }
     enum V {
         Failed(isize, PathBuf, String),
         Size(isize, u32, u32),
@@ -350,6 +357,8 @@ pub fn open_video(path: &Path, notify: isize) -> Result<(), String> {
     let old = VIDEO.with(|v| v.borrow().as_ref().map(|x| x.hwnd));
     if let Some(h) = old {
         unsafe { DestroyWindow(h as HWND) };
+        // 開き直しなので「閉じた」とは扱わない（新しい「再生しています」を消さない）
+        VIDEO_CLOSED.with(|c| c.set(false));
     }
     let comp = compositor().map_err(err_text)?;
     register_class();
@@ -555,6 +564,8 @@ unsafe extern "system" fn video_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             });
             if let Some(v) = v {
                 let _ = v.player.Close();
+                VIDEO_CLOSED.with(|c| c.set(true));
+                post(v.main);
                 if v.main != 0 && unsafe { GetForegroundWindow() } == hwnd {
                     unsafe { SetForegroundWindow(v.main as HWND) };
                 }
@@ -568,6 +579,11 @@ unsafe extern "system" fn video_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
 #[cfg(test)]
 pub mod tests {
     use super::*;
+
+    /// 開いている動画ウィンドウ
+    pub fn video_hwnd() -> Option<isize> {
+        VIDEO.with(|v| v.borrow().as_ref().map(|x| x.hwnd))
+    }
 
     #[test]
     fn kinds() {
@@ -666,6 +682,15 @@ pub mod tests {
         assert!(unsafe { IsWindow(hwnd as HWND) } == 0);
         // プレイヤーは閉じられている（閉じた後の操作はエラーになる）
         assert!(player.Play().is_err());
+        // 閉じたことを知らせる（1 回だけ）
+        assert!(matches!(poll(), Some(Done::VideoClosed)));
+        assert!(poll().is_none());
+        // 別の動画で開き直すのは「閉じた」ではない
+        open_video(&p, 0).unwrap();
+        open_video(&p, 0).unwrap();
+        assert!(!matches!(poll(), Some(Done::VideoClosed)));
+        unsafe { DestroyWindow(video_hwnd().unwrap() as HWND) };
+        assert!(matches!(poll(), Some(Done::VideoClosed)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

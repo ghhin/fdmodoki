@@ -1518,7 +1518,7 @@ impl App {
         };
         match r {
             Ok(()) if k == media::Kind::Audio => self.set_info(format!("♪ {} を再生しています（Esc かもう一度 Enter で停止）", e.disp)),
-            Ok(()) => self.set_info(format!("{} を別ウィンドウで再生しています（Space 一時停止  ←→ 10秒  Esc 閉じる）", e.disp)),
+            Ok(()) => self.set_info(format!("{}{}（Space 一時停止  ←→ 10秒  Esc 閉じる）", e.disp, VIDEO_PLAYING)),
             Err(m) => self.media_fallback(&p, &m),
         }
     }
@@ -1545,6 +1545,12 @@ impl App {
         match crate::media::poll() {
             Some(crate::media::Done::Changed) => {
                 if matches!(&self.status, Some((s, false)) if s.starts_with('♪')) {
+                    self.status = None;
+                }
+                true
+            }
+            Some(crate::media::Done::VideoClosed) => {
+                if matches!(&self.status, Some((s, false)) if s.contains(VIDEO_PLAYING)) {
                     self.status = None;
                 }
                 true
@@ -2798,7 +2804,9 @@ impl App {
         let mark = if marked { "*" } else { " " };
         g.put(x, y, mark, a, 1);
         let avail = inner.saturating_sub(1);
-        // フィールド構成は列幅で決める
+        // フィールド構成は列幅で決める。右端の列は割り切れない余りの分だけ広いことがあるが、
+        // 表示の形は全部の列でそろえる（余りは名前の欄に回す）
+        let tier = if self.columns > 1 { avail.min(self.col_w.saturating_sub(2)) } else { avail };
         let size_str = |sw: usize| -> String {
             if e.is_current() {
                 "<CUR>".into()
@@ -2812,13 +2820,13 @@ impl App {
                 fsutil::size_fit(e.size, sw)
             }
         };
-        let (name_w, tail): (usize, String) = if avail >= 60 {
+        let (name_w, tail): (usize, String) = if tier >= 60 {
             let s = format!(" {:>14} {} {}", size_str(14), fsutil::fmt_time_mid(self.etime(e)), fsutil::fmt_attrs(e.attrs));
             (avail - str_width(&s), s)
-        } else if avail >= 42 {
+        } else if tier >= 42 {
             let s = format!(" {:>11} {}", size_str(11), fsutil::fmt_time_short(self.etime(e)));
             (avail - str_width(&s), s)
-        } else if avail >= 22 {
+        } else if tier >= 22 {
             let s = format!(" {:>6}", size_str(6));
             (avail - str_width(&s), s)
         } else {
@@ -3147,6 +3155,9 @@ const SHIFT_FKEYS: [(&str, Option<usize>); 12] = [
     ("Quit", Some(0)),
     ("", None),
 ];
+
+/// 動画の再生中のメッセージ（ウィンドウを閉じたら消す）
+const VIDEO_PLAYING: &str = " を別ウィンドウで再生しています";
 
 /// ラベル 1 つの幅
 const FKEY_W: usize = 5;
@@ -3974,6 +3985,44 @@ mod tests {
         let mut g = Grid::new(FKEY_BAR_WIDTH + 20, 25);
         app.draw(&mut g);
         assert!(row(&g, 23).0.starts_with(&format!("{}help", " ".repeat(10))));
+    }
+
+    /// 動画ウィンドウを閉じたら「別ウィンドウで再生しています」を消す（ほかのメッセージは消さない）
+    #[test]
+    fn closing_video_clears_playing_message() {
+        let (_t, mut app) = setup("video_msg");
+        let wav = app.cwd.join("v.wav");
+        crate::media::tests::write_silent_wav(&wav, 2000);
+        let close = || unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(crate::media::tests::video_hwnd().unwrap() as _);
+        };
+        crate::media::open_video(&wav, 0).unwrap();
+        app.set_info(format!("v.mp4{}（Space 一時停止）", VIDEO_PLAYING));
+        close();
+        assert!(app.on_media());
+        assert!(app.status.is_none(), "{:?}", app.status);
+        // 閉じる前にほかのメッセージに変わっていれば、それは残す
+        crate::media::open_video(&wav, 0).unwrap();
+        app.set_info("コピーしました".into());
+        close();
+        app.on_media();
+        assert_eq!(app.status.as_ref().map(|s| s.0.as_str()), Some("コピーしました"));
+    }
+
+    /// 右端の列が割り切れない余りで広くても、日時などの表示の形は左の列とそろえる
+    #[test]
+    fn last_column_uses_same_layout() {
+        let (_t, mut app) = setup("colw");
+        app.columns = 2;
+        let year = fsutil::fmt_time_mid(Some(std::time::SystemTime::now()))[..4].to_string();
+        // 121 桁：列幅 60。左の列は 2 桁の年、右の列は 1 桁広いが同じ形にする
+        let mut g = Grid::new(121, 8);
+        app.draw(&mut g);
+        assert!(app.entries.len() > app.list_h, "右の列にも項目が要る");
+        for y in LIST_Y..LIST_Y + app.list_h {
+            let line: String = g.cells[y * g.cols..(y + 1) * g.cols].iter().filter(|c| !c.cont).map(|c| c.ch).collect();
+            assert!(!line.contains(&format!("{}-", year)), "4 桁の年になっている: {}", line);
+        }
     }
 
     #[test]
