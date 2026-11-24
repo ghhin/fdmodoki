@@ -38,6 +38,10 @@ pub struct Config {
     pub start_in_home: bool,
     /// Enter で音声・動画を fdmodoki で再生する（false なら関連付けで開く）
     pub media_play: bool,
+    /// 背景画像のパス（空なら背景画像なし）
+    pub bg_image: String,
+    /// 背景画像の輝度（0〜100%。小さいほど暗くなり、文字が読みやすい）
+    pub bg_brightness: u32,
     /// 読み込みで見つかった書き間違い（「12 行目: 不明な設定 xxx」など。保存はしない）
     pub warnings: Vec<String>,
 }
@@ -65,6 +69,8 @@ impl Default for Config {
             home_dir: String::new(),
             start_in_home: false,
             media_play: true,
+            bg_image: String::new(),
+            bg_brightness: 30,
             warnings: Vec::new(),
         }
     }
@@ -94,6 +100,11 @@ const ITEMS: &[(&str, &str)] = &[
     ("home_dir", "; ホームディレクトリ（Ctrl+Home で移動。空ならルートへ）"),
     ("start_in_home", "; 起動時にホームディレクトリから始める (true / false。false なら前回終了時の場所)"),
     ("media_play", "; Enter で音声・動画を fdmodoki で再生する (true / false。false なら関連付けで開く)"),
+    (
+        "bg_image",
+        "; 背景画像（空なら無し。画面より小さい画像はタイル状に並べる。B キーで表示・非表示）\r\n;   PNG / JPEG / GIF / BMP / WebP / TIFF / MAG など",
+    ),
+    ("bg_brightness", "; 背景画像の輝度 (0〜100 %。小さいほど暗く、文字が読みやすい)"),
 ];
 
 const QUICK_NOTE: &str = "; クイックアクセス：quick_キー=ディレクトリ（キーは英数字 1 文字）";
@@ -218,6 +229,9 @@ impl Config {
             "home_dir" => self.home_dir = v.to_string(),
             "start_in_home" => self.start_in_home = parse_bool(v)?,
             "media_play" => self.media_play = parse_bool(v)?,
+            // エクスプローラの「パスのコピー」で付く前後の " は外す
+            "bg_image" => self.bg_image = v.trim_matches('"').to_string(),
+            "bg_brightness" => self.bg_brightness = parse_range(v, 0, 100)?,
             k => {
                 // quick_a=C:\work のように、キー 1 文字ごとに 1 行。値が空なら登録なし
                 let Some(key) = quick_key(k) else {
@@ -260,6 +274,8 @@ impl Config {
             "home_dir" => self.home_dir.clone(),
             "start_in_home" => b(self.start_in_home),
             "media_play" => b(self.media_play),
+            "bg_image" => self.bg_image.clone(),
+            "bg_brightness" => self.bg_brightness.to_string(),
             k => return self.quick.get(&quick_key(k)?).cloned(),
         })
     }
@@ -490,6 +506,22 @@ mod tests {
         assert_eq!(c.warnings.len(), 2, "{:?}", c.warnings);
         assert!(c.warnings[0].starts_with("2 行目: home_dir: 1 行目にもあります"), "{:?}", c.warnings);
         assert!(c.warnings[1].starts_with("4 行目: quick_x: 3 行目にもあります"), "{:?}", c.warnings);
+    }
+
+    #[test]
+    fn background_settings() {
+        let p = tmp("bg");
+        std::fs::write(&p, "bg_image=\"C:\\壁紙\\bg 1.png\"\r\nbg_brightness=101\r\n").unwrap();
+        let c = Config::load_from(&p);
+        assert_eq!(c.bg_image, "C:\\壁紙\\bg 1.png", "前後の \" は外す");
+        assert_eq!(c.bg_brightness, 30, "範囲外は既定値");
+        assert_eq!(c.warnings.len(), 1);
+        // 保存しても " 付きの書き方は残る（意味は同じなので）
+        let mut c = c;
+        c.bg_brightness = 50;
+        c.save_to(&p);
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(text.contains("bg_image=\"C:\\壁紙\\bg 1.png\"") && text.contains("bg_brightness=50"), "{}", text);
     }
 
     #[test]

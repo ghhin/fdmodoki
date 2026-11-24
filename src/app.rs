@@ -166,6 +166,8 @@ pub struct App {
     list_h: usize,
     /// Shift を押しているか（ファンクションキー欄を Shift+F1〜F12 の表示にする）
     pub shift_down: bool,
+    /// 背景画像を表示するか（B で切り替え。画像は設定 bg_image）
+    pub bg_show: bool,
     col_w: usize,
 }
 
@@ -224,6 +226,7 @@ impl App {
             list_y: LIST_Y,
             list_h: 1,
             shift_down: false,
+            bg_show: true,
             col_w: 1,
         };
         if let Err(e) = app.chdir(&cwd, None) {
@@ -430,7 +433,7 @@ impl App {
         self.go(cwd, name);
     }
 
-    fn set_error(&mut self, s: String) {
+    pub fn set_error(&mut self, s: String) {
         self.status = Some((s, true));
     }
 
@@ -1156,7 +1159,7 @@ impl App {
                     Outcome::None
                 }
                 _ if letter('B') => {
-                    self.not_yet("背景画像");
+                    self.cmd_background();
                     Outcome::None
                 }
                 _ => return (false, Outcome::None),
@@ -1267,7 +1270,7 @@ impl App {
             '>' => self.set_cursor(isize::MAX),
             _ => match c.to_ascii_lowercase() {
                 'a' => self.cmd_attr(),
-                'b' => self.not_yet("背景画像"),
+                'b' => self.cmd_background(),
                 'c' if self.arc.is_some() => self.start_arc_extract(),
                 'c' => self.start_dest_input(JobKind::Copy),
                 'd' => self.cmd_delete(),
@@ -1340,6 +1343,16 @@ impl App {
     }
 
     // ------------------------------------------------------------ commands
+
+    /// B: 背景画像の表示・非表示（設定 bg_image が空なら設定のしかたを知らせる）
+    fn cmd_background(&mut self) {
+        if self.cfg.bg_image.trim().is_empty() {
+            self.set_info("背景画像は設定 bg_image で指定します（Alt+F5 で設定ファイルを開けます）".into());
+            return;
+        }
+        self.bg_show = !self.bg_show;
+        self.set_info(if self.bg_show { "背景画像を表示します".into() } else { "背景画像を消しました（B でまた表示）".into() });
+    }
 
     fn not_yet(&mut self, what: &str) {
         self.set_error(format!("{} は未実装です", what));
@@ -3220,6 +3233,7 @@ Q  Shift+F11  Ctrl+Q  Esc   終了（設定 q_key=quick なら Q はクイック
 Alt+F1 新しいウィンドウ  Alt+F2 エクスプローラ  Alt+F3 コントロールパネル
 Alt+F5 設定ファイルを開く  Alt+F6 レジストリエディタ
 O  エクスプローラで開く（fdmodoki 独自）
+B  背景画像の表示・非表示（画像は設定 bg_image、明るさは bg_brightness）
 Ctrl+ホイール / Ctrl+±  文字サイズ        ? F1  このヘルプ
 
 ■ テキストビューア
@@ -3228,7 +3242,7 @@ Ctrl+T 先頭  Ctrl+B 最後  Ctrl+R/C 前頁/次頁  Ctrl+N 行指定  Ctrl+M �
 Esc  戻る
 
 ■ 未実装
-T ツリー  W 再配置書込  G 大文字小文字  B 背景  Ctrl+K アイコン  Ctrl+P MIEL
+T ツリー  W 再配置書込  G 大文字小文字  Ctrl+K アイコン  Ctrl+P MIEL
 
 マウス: クリック=選択 ダブルクリック=開く 右クリック=マーク
 設定ファイル: %APPDATA%\\fdmodoki\\fdmodoki.ini";

@@ -34,6 +34,11 @@ impl Picture {
         Picture { w, h, bgrx: std::rc::Rc::new(bgrx), aspect, format: format.to_string(), cache: RefCell::new(None) }
     }
 
+    /// BGRX（上から下）から作る
+    pub fn from_bgrx(w: u32, h: u32, bgrx: Vec<u8>) -> Picture {
+        Picture::new(w, h, bgrx, 1, "BGRX")
+    }
+
     /// `name` は形式の判定の手がかり（中身からも判定する）
     pub fn decode(name: &str, data: &[u8]) -> Result<Picture, String> {
         if data.starts_with(b"MAKI02  ") {

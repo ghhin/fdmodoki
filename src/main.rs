@@ -2,6 +2,7 @@
 #![windows_subsystem = "windows"]
 
 mod app;
+mod background;
 mod config;
 mod fsutil;
 mod grid;
@@ -49,6 +50,29 @@ struct State {
     r: Renderer,
     ime_on: bool,
     title: String,
+    /// 読み込んだ背景画像（パス, 輝度, 読めたもの）。読めなかったときも覚えて、毎回読み直さない
+    bg: Option<(String, u32, Option<background::Background>)>,
+}
+
+/// 設定に合わせて背景画像を読み直す（パスか輝度が変わったときだけ）。読めなければステータス行に知らせる
+fn sync_background(st: &mut State) {
+    let path = st.app.cfg.bg_image.trim().to_string();
+    let bright = st.app.cfg.bg_brightness;
+    if path.is_empty() {
+        st.bg = None;
+        return;
+    }
+    if matches!(&st.bg, Some((p, b, _)) if *p == path && *b == bright) {
+        return;
+    }
+    let loaded = match background::Background::load(Path::new(&path), bright) {
+        Ok(b) => Some(b),
+        Err(e) => {
+            st.app.set_error(format!("背景画像 {} を読めません: {}", path, e));
+            None
+        }
+    };
+    st.bg = Some((path, bright, loaded));
 }
 
 thread_local! {
@@ -245,7 +269,7 @@ impl Renderer {
         }
     }
 
-    fn paint(&self, hdc: HDC, g: &Grid, client: &RECT) {
+    fn paint(&self, hdc: HDC, g: &Grid, client: &RECT, bg_image: Option<&background::Background>) {
         unsafe {
             let w = client.right - client.left;
             let h = client.bottom - client.top;
@@ -257,6 +281,18 @@ impl Renderer {
             let bg = CreateSolidBrush(rgb(PALETTE[0].1));
             FillRect(mem, client, bg);
             DeleteObject(bg);
+            // 背景画像（画像ビューアでは出さない）。背景が黒の文字は透過で重ねる
+            let bg_image = bg_image.filter(|_| g.picture.is_none() && w > 0 && h > 0);
+            if let Some(b) = bg_image {
+                let bits = b.render(w as u32, h as u32);
+                let mut bi: BITMAPINFO = std::mem::zeroed();
+                bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+                bi.bmiHeader.biWidth = w;
+                bi.bmiHeader.biHeight = -h;
+                bi.bmiHeader.biPlanes = 1;
+                bi.bmiHeader.biBitCount = 32;
+                SetDIBitsToDevice(mem, 0, 0, w as u32, h as u32, 0, 0, 0, h as u32, bits.as_ptr() as *const _, &bi, DIB_RGB_COLORS);
+            }
             SetBkMode(mem, OPAQUE as _);
 
             let mut text: Vec<u16> = Vec::with_capacity(g.cols * 2);
@@ -303,7 +339,13 @@ impl Renderer {
                         right: x as i32 * self.cell_w,
                         bottom: (y as i32 + 1) * self.cell_h,
                     };
-                    ExtTextOutW(mem, rc.left, rc.top, ETO_OPAQUE | ETO_CLIPPED, &rc, text.as_ptr(), text.len() as u32, dx.as_ptr());
+                    if bg_image.is_some() && bgc == PALETTE[0].1 {
+                        SetBkMode(mem, TRANSPARENT as _);
+                        ExtTextOutW(mem, rc.left, rc.top, ETO_CLIPPED, &rc, text.as_ptr(), text.len() as u32, dx.as_ptr());
+                        SetBkMode(mem, OPAQUE as _);
+                    } else {
+                        ExtTextOutW(mem, rc.left, rc.top, ETO_OPAQUE | ETO_CLIPPED, &rc, text.as_ptr(), text.len() as u32, dx.as_ptr());
+                    }
                     for (sx, ch, wc) in single {
                         let mut b = [0u16; 2];
                         let s = ch.encode_utf16(&mut b);
@@ -521,10 +563,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if c != st.grid.cols || r != st.grid.rows {
                     st.grid.resize(c, r);
                 }
+                sync_background(st);
                 st.app.draw(&mut st.grid);
                 let mut rc: RECT = std::mem::zeroed();
                 GetClientRect(hwnd, &mut rc);
-                st.r.paint(hdc, &st.grid, &rc);
+                let bg = if st.app.bg_show { st.bg.as_ref().and_then(|b| b.2.as_ref()) } else { None };
+                st.r.paint(hdc, &st.grid, &rc, bg);
                 update_ime(hwnd, st);
                 let t = st.app.title();
                 if t != st.title {
@@ -780,7 +824,7 @@ fn main() {
         app.hwnd = hwnd as isize;
         let (c, rows) = grid_size(hwnd, &r);
         STATE.with(|s| {
-            *s.borrow_mut() = Some(State { app, grid: Grid::new(c, rows), r, ime_on: true, title: String::new() });
+            *s.borrow_mut() = Some(State { app, grid: Grid::new(c, rows), r, ime_on: true, title: String::new(), bg: None });
         });
         // 保存してあった大きさが、ファンクションキー欄の入る幅より狭ければ広げる
         ensure_min_width(hwnd);
