@@ -327,7 +327,21 @@ fn cmp_name(a: &Entry, b: &Entry) -> Ordering {
     r.cmp(&0)
 }
 
-pub fn sort_entries(v: &mut [Entry], key: SortKey, reverse: bool) {
+/// 属性で分けて並べるときのまとまり：S → H → R → 属性なし（一覧の色と同じ優先順）
+fn attr_group(e: &Entry) -> u8 {
+    if e.attrs & ATTR_SYSTEM != 0 {
+        0
+    } else if e.attrs & ATTR_HIDDEN != 0 {
+        1
+    } else if e.attrs & ATTR_READONLY != 0 {
+        2
+    } else {
+        3
+    }
+}
+
+/// y_attr なら属性のまとまり（S → H → R → なし）ごとに、その中でディレクトリ → ファイルの順に並べる
+pub fn sort_entries(v: &mut [Entry], key: SortKey, reverse: bool, by_attr: bool) {
     if key == SortKey::None {
         return;
     }
@@ -338,6 +352,12 @@ pub fn sort_entries(v: &mut [Entry], key: SortKey, reverse: bool) {
             (false, true) => return Ordering::Greater,
             (true, true) => return a.name.len().cmp(&b.name.len()),
             _ => {}
+        }
+        if by_attr {
+            match attr_group(a).cmp(&attr_group(b)) {
+                Ordering::Equal => {}
+                o => return o,
+            }
         }
         match (a.is_dir, b.is_dir) {
             (true, false) => return Ordering::Less,

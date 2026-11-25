@@ -404,7 +404,7 @@ impl App {
         if fsutil::parent_of(&dir).is_some() {
             list.push(Entry::parent());
         }
-        fsutil::sort_entries(&mut list, self.sort, self.reverse);
+        fsutil::sort_entries(&mut list, self.sort, self.reverse, self.cfg.sort_attr);
         if self.sort == SortKey::None {
             parents_first(&mut list);
         }
@@ -562,7 +562,7 @@ impl App {
             list.retain(|e| e.is_dir || fsutil::mask_match(&m, &e.disp));
         }
         list.push(Entry::parent());
-        fsutil::sort_entries(&mut list, self.sort, self.reverse);
+        fsutil::sort_entries(&mut list, self.sort, self.reverse, self.cfg.sort_attr);
         if self.sort == SortKey::None {
             parents_first(&mut list);
         }
@@ -4327,6 +4327,36 @@ mod tests {
         assert_eq!(crate::grid::PALETTE[attr::ATTR_S as usize].0, 0xFF00FF);
         assert_eq!(crate::grid::PALETTE[attr::ATTR_H as usize].0, 0x0000FF);
         assert_eq!(crate::grid::PALETTE[attr::ATTR_R as usize].0, 0x00FF00);
+    }
+
+    #[test]
+    fn sort_groups_by_attribute() {
+        let (_t, app) = setup("sortattr");
+        let order = |sub: u32, by_attr: bool, key: SortKey, rev: bool| -> Vec<String> {
+            let mut v = app.entries.clone();
+            for e in v.iter_mut() {
+                let a = match e.disp.as_str() {
+                    "sub" => sub,
+                    "b.txt" => fsutil::ATTR_SYSTEM | fsutil::ATTR_READONLY,
+                    "pic.png" => fsutil::ATTR_HIDDEN,
+                    "a.txt" => fsutil::ATTR_READONLY | fsutil::ATTR_ARCHIVE,
+                    _ => fsutil::ATTR_ARCHIVE,
+                };
+                e.attrs = a | if e.is_dir { fsutil::ATTR_DIRECTORY } else { 0 };
+            }
+            fsutil::sort_entries(&mut v, key, rev, by_attr);
+            v.iter().map(|e| e.disp.clone()).collect()
+        };
+        // S → H → R → 属性なし。属性なしのまとまりでもディレクトリが先
+        assert_eq!(order(0, true, SortKey::Name, false), [".", "..", "b.txt", "pic.png", "a.txt", "sub", "c.md"]);
+        // まとまりの中ではディレクトリ → ファイル
+        assert_eq!(order(fsutil::ATTR_SYSTEM, true, SortKey::Name, false), [".", "..", "sub", "b.txt", "pic.png", "a.txt", "c.md"]);
+        // 逆順でもまとまりの順は変えない
+        let mut both = order(fsutil::ATTR_READONLY, true, SortKey::Name, true);
+        assert_eq!(both, [".", "..", "b.txt", "pic.png", "sub", "a.txt", "c.md"]);
+        // sort_attr=false なら今までどおり（ディレクトリ → ファイル）
+        both = order(fsutil::ATTR_SYSTEM, false, SortKey::Name, false);
+        assert_eq!(both, [".", "..", "sub", "a.txt", "b.txt", "c.md", "pic.png"]);
     }
 
     #[test]
