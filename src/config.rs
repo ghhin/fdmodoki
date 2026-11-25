@@ -38,6 +38,12 @@ pub struct Config {
     pub clock: String,
     /// ディレクトリの移動履歴を覚えておく数（0 なら残さない）
     pub dir_history: usize,
+    /// 一覧の文字色 (0xRRGGBB)：ディレクトリ / ファイル / 属性 S / H / R
+    pub color_dir: u32,
+    pub color_file: u32,
+    pub color_system: u32,
+    pub color_hidden: u32,
+    pub color_readonly: u32,
     /// ホームディレクトリ（Ctrl+Home で移動。空ならルートへ）
     pub home_dir: String,
     /// 起動時にホームディレクトリから始める（false なら前回終了時の場所）
@@ -79,6 +85,11 @@ impl Default for Config {
             quick_dirs: Vec::new(),
             clock: "hh:mm".into(),
             dir_history: 50,
+            color_dir: 0x40E0FF,
+            color_file: 0xC0C0C0,
+            color_system: 0xFF00FF,
+            color_hidden: 0x0000FF,
+            color_readonly: 0x00FF00,
             home_dir: String::new(),
             start_in_home: false,
             media_play: true,
@@ -127,6 +138,14 @@ const ITEMS: &[(&str, &str)] = &[
         "; 右上の時計の書式（空なら表示しない）\r\n;   yyyy = 年 / yy = 年の下 2 桁 / MM = 月 / dd = 日 / hh = 時 / mm = 分 / ss = 秒　例 hh:mm:ss、MM/dd hh:mm",
     ),
     ("dir_history", "; ディレクトリの移動履歴を覚えておく数 (0〜1000。0 なら残さない)。L の ↑↓、Ctrl+BS で使う"),
+    (
+        "color_dir",
+        "; 一覧の文字色 (R,G,B。例 255,0,255。#FF00FF の形でもよい)\r\n;   color_dir = ディレクトリ / color_file = ファイル / color_system・color_hidden・color_readonly = 属性 S・H・R の付いたもの\r\n;   属性がいくつも付いていれば S → H → R の順に優先",
+    ),
+    ("color_file", ""),
+    ("color_system", ""),
+    ("color_hidden", ""),
+    ("color_readonly", ""),
 ];
 
 const QUICK_NOTE: &str = "; クイックアクセス：quick_キー=ディレクトリ（キーは英数字 1 文字）";
@@ -204,6 +223,32 @@ fn parse_num<T: std::str::FromStr>(v: &str) -> Result<T, String> {
 fn parse_range<T: std::str::FromStr + PartialOrd + std::fmt::Display>(v: &str, min: T, max: T) -> Result<T, String> {
     let n: T = parse_num(v)?;
     if n < min || n > max { Err(format!("{}〜{} の範囲で書いてください", min, max)) } else { Ok(n) }
+}
+
+/// 色：R,G,B（各 0〜255）か #RRGGBB。0xRRGGBB にして返す
+fn parse_rgb(v: &str) -> Result<u32, String> {
+    let bad = || "R,G,B（例 255,0,255）か #RRGGBB の形で書いてください".to_string();
+    let v = v.trim();
+    if let Some(h) = v.strip_prefix('#') {
+        if h.len() == 6 {
+            return u32::from_str_radix(h, 16).map_err(|_| bad());
+        }
+        return Err(bad());
+    }
+    let parts: Vec<&str> = v.split(',').map(str::trim).collect();
+    if parts.len() != 3 {
+        return Err(bad());
+    }
+    let mut c = 0u32;
+    for p in parts {
+        let n: u8 = p.parse().map_err(|_| bad())?;
+        c = c << 8 | n as u32;
+    }
+    Ok(c)
+}
+
+fn rgb_text(c: u32) -> String {
+    format!("{},{},{}", c >> 16 & 0xFF, c >> 8 & 0xFF, c & 0xFF)
 }
 
 fn one_of(v: &str, allowed: &[&str]) -> Result<String, String> {
@@ -298,6 +343,11 @@ impl Config {
             "bg_show" => self.bg_show = parse_bool(v)?,
             "clock" => self.clock = v.to_string(),
             "dir_history" => self.dir_history = parse_range(v, 0, 1000)?,
+            "color_dir" => self.color_dir = parse_rgb(v)?,
+            "color_file" => self.color_file = parse_rgb(v)?,
+            "color_system" => self.color_system = parse_rgb(v)?,
+            "color_hidden" => self.color_hidden = parse_rgb(v)?,
+            "color_readonly" => self.color_readonly = parse_rgb(v)?,
             "quick" => {
                 if !v.is_empty() && !self.quick_dirs.iter().any(|d| d.eq_ignore_ascii_case(v)) {
                     self.quick_dirs.push(v.to_string());
@@ -351,6 +401,11 @@ impl Config {
             "bg_show" => b(self.bg_show),
             "clock" => self.clock.clone(),
             "dir_history" => self.dir_history.to_string(),
+            "color_dir" => rgb_text(self.color_dir),
+            "color_file" => rgb_text(self.color_file),
+            "color_system" => rgb_text(self.color_system),
+            "color_hidden" => rgb_text(self.color_hidden),
+            "color_readonly" => rgb_text(self.color_readonly),
             k => return self.quick.get(&quick_key(k)?).cloned(),
         })
     }
@@ -621,6 +676,28 @@ mod tests {
         c.save_to(&p);
         let text = std::fs::read_to_string(&p).unwrap();
         assert!(text.contains("bg_image=\"C:\\壁紙\\bg 1.png\"") && text.contains("bg_brightness=50"), "{}", text);
+    }
+
+    #[test]
+    fn list_colors() {
+        let c = Config::default();
+        assert_eq!((c.color_system, c.color_hidden, c.color_readonly), (0xFF00FF, 0x0000FF, 0x00FF00));
+        let p = tmp("colors");
+        std::fs::write(&p, "color_dir=255, 128 ,0\r\ncolor_file=#a0B0c0\r\ncolor_system=300,0,0\r\ncolor_hidden=1,2\r\n").unwrap();
+        let c = Config::load_from(&p);
+        assert_eq!(c.color_dir, 0xFF8000);
+        assert_eq!(c.color_file, 0xA0B0C0);
+        // おかしな値は既定のまま、知らせる
+        assert_eq!(c.color_system, 0xFF00FF);
+        assert_eq!(c.color_hidden, 0x0000FF);
+        assert_eq!(c.warnings.len(), 2, "{:?}", c.warnings);
+        // 書いた形はそのまま残り、無い設定は R,G,B の形で足す
+        let mut c = c;
+        c.color_readonly = 0x102030;
+        c.save_to(&p);
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(text.contains("color_file=#a0B0c0") && text.contains("color_readonly=16,32,48"), "{text}");
+        assert_eq!(Config::load_from(&p).color_readonly, 0x102030);
     }
 
     #[test]

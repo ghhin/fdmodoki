@@ -39,10 +39,12 @@ pub mod attr {
     pub const ATTR_H: Attr = 21;
     /// 一覧：読み取り専用属性 (R)
     pub const ATTR_R: Attr = 22;
+    /// 一覧：ファイル（属性の付いていない、実行ファイル以外）。他の場所の NORMAL とは別に色を変えられる
+    pub const FILE: Attr = 23;
 }
 
 /// (前景色, 背景色) を 0xRRGGBB で
-pub const PALETTE: [(u32, u32); 23] = [
+pub const PALETTE: [(u32, u32); 24] = [
     (0xC0C0C0, 0x000000), // NORMAL
     (0x40E0FF, 0x000000), // DIR
     (0x707070, 0x000000), // HIDDEN
@@ -66,7 +68,25 @@ pub const PALETTE: [(u32, u32); 23] = [
     (0xFF00FF, 0x000000), // ATTR_S
     (0x0000FF, 0x000000), // ATTR_H
     (0x00FF00, 0x000000), // ATTR_R
+    (0xC0C0C0, 0x000000), // FILE
 ];
+
+/// 設定で変えた文字色（u32::MAX なら PALETTE のまま）
+static FG: [std::sync::atomic::AtomicU32; PALETTE.len()] = [const { std::sync::atomic::AtomicU32::new(u32::MAX) }; PALETTE.len()];
+
+/// 文字色を設定の色に変える
+pub fn set_fg(a: Attr, rgb: u32) {
+    FG[a as usize].store(rgb, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// 表示する (前景色, 背景色)。文字色は設定で変えていればその色
+pub fn color(a: Attr) -> (u32, u32) {
+    let (fg, bg) = PALETTE[a as usize];
+    match FG[a as usize].load(std::sync::atomic::Ordering::Relaxed) {
+        u32::MAX => (fg, bg),
+        c => (c, bg),
+    }
+}
 
 #[derive(Clone, Copy, PartialEq)]
 pub struct Cell {

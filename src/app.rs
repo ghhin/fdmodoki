@@ -2835,6 +2835,16 @@ impl App {
     // ------------------------------------------------------------ drawing
 
     pub fn draw(&mut self, g: &mut Grid) {
+        // 一覧の色は設定から（Alt+F5 で書き換えたらすぐ変わる）
+        for (a, c) in [
+            (attr::DIR, self.cfg.color_dir),
+            (attr::FILE, self.cfg.color_file),
+            (attr::ATTR_S, self.cfg.color_system),
+            (attr::ATTR_H, self.cfg.color_hidden),
+            (attr::ATTR_R, self.cfg.color_readonly),
+        ] {
+            crate::grid::set_fg(a, c);
+        }
         if self.image.is_some() {
             self.draw_image(g);
             return;
@@ -2994,7 +3004,7 @@ impl App {
         } else if e.is_exec() {
             attr::EXEC
         } else {
-            attr::NORMAL
+            attr::FILE
         };
         let a = if is_cur { if marked { attr::CURSOR_MARKED } else { attr::CURSOR } } else { base };
         let inner = w.saturating_sub(if x + w < g.cols { 1 } else { 0 });
@@ -4309,7 +4319,7 @@ mod tests {
         assert_eq!(color(&mut app, i, S | H | R), attr::ATTR_S);
         assert_eq!(color(&mut app, i, H | R | A), attr::ATTR_H);
         assert_eq!(color(&mut app, i, R), attr::ATTR_R);
-        assert_eq!(color(&mut app, i, A), attr::NORMAL);
+        assert_eq!(color(&mut app, i, A), attr::FILE);
         assert_eq!(color(&mut app, d, S), attr::ATTR_S);
         assert_eq!(color(&mut app, d, H), attr::ATTR_H);
         assert_eq!(color(&mut app, d, R), attr::ATTR_R);

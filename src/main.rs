@@ -332,7 +332,7 @@ impl Renderer {
                         }
                         x += wcells;
                     }
-                    let (fg, bgc) = PALETTE[a as usize];
+                    let (fg, bgc) = grid::color(a);
                     SetTextColor(mem, rgb(fg));
                     SetBkColor(mem, rgb(bgc));
                     let rc = RECT {
@@ -365,7 +365,7 @@ impl Renderer {
             }
             // 罫線は線で描く（フォントの全角/半角に左右されない）
             for (x, y, ch, a) in boxes {
-                self.draw_box(mem, x, y, ch, rgb(PALETTE[a as usize].0));
+                self.draw_box(mem, x, y, ch, rgb(grid::color(a).0));
             }
             if let Some(pa) = &g.picture {
                 self.draw_picture(mem, pa);
