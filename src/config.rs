@@ -43,6 +43,7 @@ pub struct Config {
     /// 一覧の文字色 (0xRRGGBB)：ディレクトリ / ファイル / 属性 S / H / R
     pub color_dir: u32,
     pub color_file: u32,
+    pub color_exec: u32,
     pub color_system: u32,
     pub color_hidden: u32,
     pub color_readonly: u32,
@@ -90,6 +91,7 @@ impl Default for Config {
             dir_history: 50,
             color_dir: 0x40E0FF,
             color_file: 0xC0C0C0,
+            color_exec: 0x70FF70,
             color_system: 0xFF00FF,
             color_hidden: 0x0000FF,
             color_readonly: 0x00FF00,
@@ -144,9 +146,10 @@ const ITEMS: &[(&str, &str)] = &[
     ("dir_history", "; ディレクトリの移動履歴を覚えておく数 (0〜1000。0 なら残さない)。L の ↑↓、Ctrl+BS で使う"),
     (
         "color_dir",
-        "; 一覧の文字色 (R,G,B。例 255,0,255。#FF00FF の形でもよい)\r\n;   color_dir = ディレクトリ / color_file = ファイル / color_system・color_hidden・color_readonly = 属性 S・H・R の付いたもの\r\n;   属性がいくつも付いていれば S → H → R の順に優先",
+        "; 一覧の文字色 (R,G,B。例 255,0,255。#FF00FF の形でもよい)\r\n;   color_dir = ディレクトリ / color_file = ファイル / color_exec = 実行ファイル (exe bat など) / color_system・color_hidden・color_readonly = 属性 S・H・R の付いたもの\r\n;   属性がいくつも付いていれば S → H → R の順に優先",
     ),
     ("color_file", ""),
+    ("color_exec", ""),
     ("color_system", ""),
     ("color_hidden", ""),
     ("color_readonly", ""),
@@ -350,6 +353,7 @@ impl Config {
             "dir_history" => self.dir_history = parse_range(v, 0, 1000)?,
             "color_dir" => self.color_dir = parse_rgb(v)?,
             "color_file" => self.color_file = parse_rgb(v)?,
+            "color_exec" => self.color_exec = parse_rgb(v)?,
             "color_system" => self.color_system = parse_rgb(v)?,
             "color_hidden" => self.color_hidden = parse_rgb(v)?,
             "color_readonly" => self.color_readonly = parse_rgb(v)?,
@@ -409,6 +413,7 @@ impl Config {
             "dir_history" => self.dir_history.to_string(),
             "color_dir" => rgb_text(self.color_dir),
             "color_file" => rgb_text(self.color_file),
+            "color_exec" => rgb_text(self.color_exec),
             "color_system" => rgb_text(self.color_system),
             "color_hidden" => rgb_text(self.color_hidden),
             "color_readonly" => rgb_text(self.color_readonly),
@@ -700,9 +705,10 @@ mod tests {
         // 書いた形はそのまま残り、無い設定は R,G,B の形で足す
         let mut c = c;
         c.color_readonly = 0x102030;
+        c.color_exec = 0x405060;
         c.save_to(&p);
         let text = std::fs::read_to_string(&p).unwrap();
-        assert!(text.contains("color_file=#a0B0c0") && text.contains("color_readonly=16,32,48"), "{text}");
+        assert!(text.contains("color_file=#a0B0c0") && text.contains("color_readonly=16,32,48") && text.contains("color_exec=64,80,96"), "{text}");
         assert_eq!(Config::load_from(&p).color_readonly, 0x102030);
     }
 

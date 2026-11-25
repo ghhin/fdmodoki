@@ -2839,6 +2839,7 @@ impl App {
         for (a, c) in [
             (attr::DIR, self.cfg.color_dir),
             (attr::FILE, self.cfg.color_file),
+            (attr::EXEC, self.cfg.color_exec),
             (attr::ATTR_S, self.cfg.color_system),
             (attr::ATTR_H, self.cfg.color_hidden),
             (attr::ATTR_R, self.cfg.color_readonly),
