@@ -823,7 +823,20 @@ impl App {
             let here = disp_path(&self.cwd);
             return self.visited.iter().filter(|v| !v.eq_ignore_ascii_case(&here)).cloned().collect();
         }
-        self.history.get(&h).cloned().unwrap_or_default()
+        let mut list = self.history.get(&h).cloned().unwrap_or_default();
+        // コピー・移動・解凍先の ↑↓ は、入力した行き先（新しい方）の前に行ったことのあるディレクトリも出す
+        if h == Hist::Dest {
+            let here = disp_path(&self.cwd);
+            let mut dirs: Vec<String> = self
+                .visited
+                .iter()
+                .filter(|v| !v.eq_ignore_ascii_case(&here) && !list.iter().any(|d| d.trim_end_matches('\\').eq_ignore_ascii_case(v.trim_end_matches('\\'))))
+                .cloned()
+                .collect();
+            dirs.append(&mut list);
+            list = dirs;
+        }
+        list
     }
 
     fn push_hist(&mut self, h: Hist, s: &str) {
@@ -2129,7 +2142,7 @@ impl App {
         } else {
             format!("{} 項目", t.len())
         };
-        let init = self.hist(Hist::Dest).last().cloned().unwrap_or_else(|| disp_path(&self.cwd));
+        let init = self.history.get(&Hist::Dest).and_then(|v| v.last()).cloned().unwrap_or_else(|| disp_path(&self.cwd));
         let edit = LineEdit::new(&init, self.hist(Hist::Dest)).selected();
         let purpose = if kind == JobKind::Copy { InputPurpose::CopyDest } else { InputPurpose::MoveDest };
         self.modal = Some(Modal::Input {
@@ -2200,7 +2213,7 @@ impl App {
             .collect();
         let sel = UnpackSel { base: a.dir.clone(), picks };
         let archive = a.path.clone();
-        let init = self.hist(Hist::Dest).last().cloned().unwrap_or_else(|| disp_path(&self.cwd));
+        let init = self.history.get(&Hist::Dest).and_then(|v| v.last()).cloned().unwrap_or_else(|| disp_path(&self.cwd));
         let edit = LineEdit::new(&init, self.hist(Hist::Dest)).selected();
         self.modal = Some(Modal::Input {
             title: "解凍".into(),
@@ -4243,6 +4256,35 @@ mod tests {
         crate::config::save_history(&h, &[other.clone()]);
         app.save_config();
         assert_eq!(crate::config::load_history(&h).unwrap(), vec![other.clone(), disp_path(&root)]);
+    }
+
+    #[test]
+    fn dest_input_offers_visited_directories() {
+        let (t, mut app) = setup("desthist");
+        let root = fsutil::normalize(&t.0);
+        let sub = fsutil::normalize(&t.0.join("sub"));
+        app.go(sub.clone(), None);
+        app.go(root.clone(), None);
+        goto(&mut app, "a.txt");
+        // 初めは今いる場所。↑ で行ったことのあるディレクトリ（今いる場所は除く）
+        key(&mut app, 'c');
+        let Some(Modal::Input { edit, .. }) = &app.modal else { panic!() };
+        assert_eq!(edit.text(), disp_path(&root));
+        press(&mut app, VK_UP, false, false, None);
+        let Some(Modal::Input { edit, .. }) = &app.modal else { panic!() };
+        assert_eq!(edit.text(), disp_path(&sub));
+        typed(&mut app, "\x1b");
+        // 入力した行き先の方が新しい（先に出る）。同じ場所は 2 度出さない
+        app.push_hist(Hist::Dest, r"X:\dest");
+        app.push_hist(Hist::Dest, &disp_path(&sub));
+        let h = app.hist(Hist::Dest);
+        assert_eq!(h.iter().filter(|d| d.eq_ignore_ascii_case(&disp_path(&sub))).count(), 1);
+        assert_eq!(h.last().map(String::as_str), Some(disp_path(&sub).as_str()));
+        assert_eq!(h[h.len() - 2], r"X:\dest");
+        // 初期値は、前回入力した行き先
+        key(&mut app, 'm');
+        let Some(Modal::Input { edit, .. }) = &app.modal else { panic!() };
+        assert_eq!(edit.text(), disp_path(&sub));
     }
 
     #[test]
