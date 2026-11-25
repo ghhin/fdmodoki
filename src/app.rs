@@ -155,6 +155,8 @@ pub struct App {
     nav_hist: bool,
     /// 行ったことのあるディレクトリ（古い順・重複なし）。L の ↑↓ で使い、終了時に保存する
     visited: Vec<String>,
+    /// この起動中に行った場所（古い順）。履歴の保存時にファイルの中身と合わせる
+    new_visits: Vec<String>,
     /// 最後に描いた時計（変わったときだけ描き直す）
     clock_shown: String,
     /// 再配置バッファ（DEL で蓄え INS で戻す。表示上の並べ替えのみ）
@@ -223,6 +225,7 @@ impl App {
             fwd: Vec::new(),
             nav_hist: false,
             visited: Vec::new(),
+            new_visits: Vec::new(),
             clock_shown: String::new(),
             reorder: Vec::new(),
             rename_queue: Vec::new(),
@@ -318,6 +321,8 @@ impl App {
     }
 
     pub fn save_config(&mut self) {
+        // 移動履歴は設定ファイルが読めなくても保存する
+        self.save_history();
         // 外での書き換えを先に取り込む（取り込まずに書くと、その変更を消してしまう）。
         // 他のアプリが一時的に押さえていて読めなければ少し待って読み直し、それでも読めなければ保存しない
         let mut tries = 0;
@@ -336,17 +341,29 @@ impl App {
         self.cfg.last_dir = disp_path(&self.cwd);
         self.cfg.save_to(&self.cfg_path);
         self.cfg_stamp = crate::config::stamp(&self.cfg_path);
-        let keep = self.visited.len().saturating_sub(self.cfg.dir_history);
-        crate::config::save_history(&crate::config::history_path(&self.cfg_path), &self.visited[keep..]);
+    }
+
+    /// 移動履歴を保存する。ファイルの今の中身（同時に開いている別の fdmodoki が
+    /// 書いたものを含む）に、前回の保存から後に行った場所を新しい方として足し、
+    /// 設定 dir_history の数だけ残す
+    fn save_history(&mut self) {
+        let h = crate::config::history_path(&self.cfg_path);
+        let mut list = crate::config::load_history(&h);
+        list.retain(|v| !self.new_visits.iter().any(|n| n.eq_ignore_ascii_case(v)));
+        list.append(&mut self.new_visits);
+        let keep = list.len().saturating_sub(self.cfg.dir_history);
+        crate::config::save_history(&h, &list[keep..]);
     }
 
     /// 移動履歴に入れる（同じ場所は古い方を消して一番新しく）
     fn remember_dir(&mut self, dir: &Path) {
         let d = disp_path(dir);
-        self.visited.retain(|v| !v.eq_ignore_ascii_case(&d));
-        self.visited.push(d);
-        if self.visited.len() > 1000 {
-            self.visited.remove(0);
+        for list in [&mut self.visited, &mut self.new_visits] {
+            list.retain(|v| !v.eq_ignore_ascii_case(&d));
+            list.push(d.clone());
+            if list.len() > 1000 {
+                list.remove(0);
+            }
         }
     }
 
@@ -3482,6 +3499,7 @@ mod tests {
         app.cfg_stamp = None;
         // 本物の移動履歴も使わない
         app.visited = vec![disp_path(&app.cwd)];
+        app.new_visits.clear();
         app.back.clear();
         let mut g = Grid::new(100, 30);
         app.draw(&mut g);
@@ -4196,14 +4214,20 @@ mod tests {
         let Some(Modal::Input { edit, .. }) = &app.modal else { panic!() };
         assert_eq!(edit.text(), disp_path(&sub));
         typed(&mut app, "\x1b");
-        // 保存（設定 dir_history の数だけ、古い方を捨てる）
-        app.cfg.dir_history = 1;
+        // 保存
         app.save_config();
         let h = crate::config::history_path(&app.cfg_path);
-        assert_eq!(crate::config::load_history(&h), vec![disp_path(&root)]);
-        app.cfg.dir_history = 50;
-        app.save_config();
         assert_eq!(crate::config::load_history(&h), vec![disp_path(&sub), disp_path(&root)]);
+        // 別の fdmodoki が書いた分は消さずに合わせる（こちらで後から行った場所が新しい方）
+        let other = r"X:\other".to_string();
+        crate::config::save_history(&h, &[disp_path(&sub), other.clone(), disp_path(&root)]);
+        app.go(sub.clone(), None);
+        app.save_config();
+        assert_eq!(crate::config::load_history(&h), vec![other.clone(), disp_path(&root), disp_path(&sub)]);
+        // 設定 dir_history の数だけ、古い方を捨てる
+        app.cfg.dir_history = 2;
+        app.save_config();
+        assert_eq!(crate::config::load_history(&h), vec![disp_path(&root), disp_path(&sub)]);
     }
 
     #[test]
