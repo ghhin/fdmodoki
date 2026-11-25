@@ -69,8 +69,8 @@ impl LineEdit {
             }
             return true;
         }
+        let mut in_q = false;
         let start = if quote {
-            let mut in_q = false;
             let mut start = 0;
             for (i, ch) in self.buf[..self.pos].iter().enumerate() {
                 match ch {
@@ -83,6 +83,8 @@ impl LineEdit {
         } else {
             0
         };
+        // 引用符の内側なら、すぐ後ろの閉じ引用符も置き換える（候補の側で付け直す）
+        let end = if in_q && self.buf.get(self.pos) == Some(&'"') { self.pos + 1 } else { self.pos };
         let word: String = self.buf[start..self.pos].iter().filter(|c| **c != '"').collect();
         let cands = find(&word);
         if cands.is_empty() {
@@ -90,7 +92,6 @@ impl LineEdit {
         }
         let idx = if back { cands.len() - 1 } else { 0 };
         let s = Self::shown(&cands[idx], quote);
-        let end = self.pos;
         self.buf.splice(start..end, s.chars());
         self.pos = start + s.chars().count();
         self.comp = Some(Comp { start, end: self.pos, cands, idx });
@@ -220,5 +221,30 @@ impl LineEdit {
         g.fill(x, y, w, ' ', attr::INPUT);
         g.put(x, y, &s, a, w);
         g.caret = Some((x + caret_x(self.scroll), y));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn completion_inside_quotes_replaces_closing_quote() {
+        let mut e = LineEdit::new(r#"notepad "my dir\a""#, Vec::new());
+        e.pos -= 1; // 閉じ引用符の直前
+        assert!(e.complete(false, true, |w| {
+            assert_eq!(w, r"my dir\a");
+            vec![r"my dir\a.txt".into(), r"my dir\ab.txt".into()]
+        }));
+        assert_eq!(e.text(), r#"notepad "my dir\a.txt""#);
+        assert_eq!(e.pos, e.buf.len());
+        // 続けて Tab で次の候補
+        e.complete(false, true, |_| unreachable!());
+        assert_eq!(e.text(), r#"notepad "my dir\ab.txt""#);
+        // 空白の無い候補は引用符なし
+        let mut e = LineEdit::new(r#"x "a""#, Vec::new());
+        e.pos -= 1;
+        e.complete(false, true, |_| vec!["abc".into()]);
+        assert_eq!(e.text(), "x abc");
     }
 }

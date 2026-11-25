@@ -143,12 +143,19 @@ pub fn history_path(cfg_path: &Path) -> PathBuf {
     cfg_path.with_file_name("history.txt")
 }
 
-pub fn load_history(p: &Path) -> Vec<String> {
-    let Ok(b) = std::fs::read(p) else { return Vec::new() };
-    String::from_utf8_lossy(&b).lines().map(|l| l.trim_start_matches('\u{feff}').trim().to_string()).filter(|l| !l.is_empty()).collect()
+/// 無ければ空。読めないとき（他のアプリが押さえているなど）は Err
+/// （空として扱って保存すると、それまでの履歴を消してしまう）
+pub fn load_history(p: &Path) -> std::io::Result<Vec<String>> {
+    let b = match std::fs::read(p) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    Ok(String::from_utf8_lossy(&b).lines().map(|l| l.trim_start_matches('\u{feff}').trim().to_string()).filter(|l| !l.is_empty()).collect())
 }
 
-pub fn save_history(p: &Path, list: &[String]) {
+/// 書けたら true
+pub fn save_history(p: &Path, list: &[String]) -> bool {
     if let Some(d) = p.parent() {
         let _ = std::fs::create_dir_all(d);
     }
@@ -159,8 +166,12 @@ pub fn save_history(p: &Path, list: &[String]) {
     }
     let tmp = p.with_extension("txt.tmp");
     if std::fs::write(&tmp, s.as_bytes()).is_ok() {
-        let _ = std::fs::rename(&tmp, p);
+        if std::fs::rename(&tmp, p).is_ok() {
+            return true;
+        }
+        let _ = std::fs::remove_file(&tmp);
     }
+    false
 }
 
 /// 設定ファイルの更新日時と大きさ（外で書き換えられたかの判定用）。無ければ None

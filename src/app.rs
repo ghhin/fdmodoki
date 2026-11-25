@@ -239,7 +239,7 @@ impl App {
             col_w: 1,
         };
         // 前回までの移動履歴（Ctrl+BS で前回の場所へも戻れる）
-        app.visited = crate::config::load_history(&crate::config::history_path(&app.cfg_path));
+        app.visited = crate::config::load_history(&crate::config::history_path(&app.cfg_path)).unwrap_or_default();
         app.back = app.visited.iter().map(PathBuf::from).filter(|p| *p != cwd).collect();
         app.remember_dir(&cwd);
         if let Err(e) = app.chdir(&cwd, None) {
@@ -345,14 +345,17 @@ impl App {
 
     /// 移動履歴を保存する。ファイルの今の中身（同時に開いている別の fdmodoki が
     /// 書いたものを含む）に、前回の保存から後に行った場所を新しい方として足し、
-    /// 設定 dir_history の数だけ残す
+    /// 設定 dir_history の数だけ残す。ファイルが読めない・書けないときは保存せず、
+    /// 行った場所は次の保存まで覚えておく
     fn save_history(&mut self) {
         let h = crate::config::history_path(&self.cfg_path);
-        let mut list = crate::config::load_history(&h);
+        let Ok(mut list) = crate::config::load_history(&h) else { return };
         list.retain(|v| !self.new_visits.iter().any(|n| n.eq_ignore_ascii_case(v)));
-        list.append(&mut self.new_visits);
+        list.extend(self.new_visits.iter().cloned());
         let keep = list.len().saturating_sub(self.cfg.dir_history);
-        crate::config::save_history(&h, &list[keep..]);
+        if crate::config::save_history(&h, &list[keep..]) {
+            self.new_visits.clear();
+        }
     }
 
     /// 移動履歴に入れる（同じ場所は古い方を消して一番新しく）
@@ -4117,8 +4120,10 @@ mod tests {
         // 一覧では [ ] で表示し、カーソルを合わせて Enter で開く
         app.go(root.clone(), None);
         key(&mut app, 'q');
-        assert!(screen(&mut app).contains(&format!("[ ] {}", disp_path(&sub))));
+        // （一時フォルダのパスが長いと表示では省略されるので、名前は項目で確かめる）
+        assert!(screen(&mut app).contains("[ ] "));
         let Some(Modal::Menu { items, .. }) = &app.modal else { panic!() };
+        assert!(items.iter().any(|it| it.key == NO_KEY && it.label == disp_path(&sub)));
         let i = items.iter().position(|it| it.key == NO_KEY).unwrap();
         for _ in 0..i {
             press(&mut app, VK_DOWN, false, false, None);
@@ -4217,17 +4222,27 @@ mod tests {
         // 保存
         app.save_config();
         let h = crate::config::history_path(&app.cfg_path);
-        assert_eq!(crate::config::load_history(&h), vec![disp_path(&sub), disp_path(&root)]);
+        assert_eq!(crate::config::load_history(&h).unwrap(), vec![disp_path(&sub), disp_path(&root)]);
         // 別の fdmodoki が書いた分は消さずに合わせる（こちらで後から行った場所が新しい方）
         let other = r"X:\other".to_string();
         crate::config::save_history(&h, &[disp_path(&sub), other.clone(), disp_path(&root)]);
         app.go(sub.clone(), None);
         app.save_config();
-        assert_eq!(crate::config::load_history(&h), vec![other.clone(), disp_path(&root), disp_path(&sub)]);
+        assert_eq!(crate::config::load_history(&h).unwrap(), vec![other.clone(), disp_path(&root), disp_path(&sub)]);
         // 設定 dir_history の数だけ、古い方を捨てる
         app.cfg.dir_history = 2;
         app.save_config();
-        assert_eq!(crate::config::load_history(&h), vec![disp_path(&root), disp_path(&sub)]);
+        assert_eq!(crate::config::load_history(&h).unwrap(), vec![disp_path(&root), disp_path(&sub)]);
+        // 履歴ファイルが読めないときは保存せず（空として上書きしない）、行った場所は次の保存に回す
+        std::fs::remove_file(&h).unwrap();
+        std::fs::create_dir(&h).unwrap();
+        app.go(root.clone(), None);
+        app.save_config();
+        assert!(h.is_dir());
+        std::fs::remove_dir(&h).unwrap();
+        crate::config::save_history(&h, &[other.clone()]);
+        app.save_config();
+        assert_eq!(crate::config::load_history(&h).unwrap(), vec![other.clone(), disp_path(&root)]);
     }
 
     #[test]
