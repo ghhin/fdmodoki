@@ -288,21 +288,41 @@ pub fn truncate_left(s: &str, w: usize) -> String {
     out
 }
 
-/// ファイル名を幅に収める。拡張子は残して途中を `~` で省略（FD 風）
+/// ファイル名を幅に収める。拡張子は残して途中を `…` で省略
+/// （`~` は 8.3 形式の短い名前などファイル名そのものに使われるので、省略の印には使わない）
 pub fn fit_name(name: &str, w: usize) -> String {
     if str_width(name) <= w {
         return name.to_string();
     }
-    if w < 3 {
+    let ew_dots = char_width('…'); // 曖昧幅なのでフォント依存（1 か 2）
+    if w < ew_dots + 2 {
         return truncate(name, w);
     }
     if let Some(dot) = name.rfind('.') {
         let ext = &name[dot..];
         let ew = str_width(ext);
-        if dot > 0 && ew <= 8 && ew + 2 < w {
-            let base = truncate(&name[..dot], w - ew - 1);
-            return format!("{}~{}", base, ext);
+        if dot > 0 && ew <= 8 && ew + ew_dots + 1 < w {
+            let base = truncate(&name[..dot], w - ew - ew_dots);
+            return format!("{}…{}", base, ext);
         }
     }
-    format!("{}~", truncate(name, w - 1))
+    format!("{}…", truncate(name, w - ew_dots))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_names_are_shortened_with_ellipsis() {
+        let dots = char_width('…');
+        let w = 10;
+        let s = fit_name("abcdefghijkl.txt", w);
+        assert!(s.contains('…') && !s.contains('~') && s.ends_with(".txt"), "{s}");
+        assert!(str_width(&s) <= w && str_width(&s) + dots > w, "{s}");
+        // ~ を含む名前はそのまま（省略の印と紛れない）
+        assert_eq!(fit_name("PROGRA~1", 10), "PROGRA~1");
+        let s = fit_name("abcdefghijklmnop", 8);
+        assert!(s.ends_with('…') && str_width(&s) <= 8, "{s}");
+    }
 }

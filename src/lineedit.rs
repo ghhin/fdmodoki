@@ -16,12 +16,22 @@ pub struct LineEdit {
     hist_idx: Option<usize>,
     /// 初回入力で全置換するか（初期値が選択状態）
     fresh: bool,
+    /// Tab 補完の途中（続けて Tab で次の候補へ）
+    comp: Option<Comp>,
+}
+
+/// Tab 補完の状態：buf[start..end] が今の候補
+struct Comp {
+    start: usize,
+    end: usize,
+    cands: Vec<String>,
+    idx: usize,
 }
 
 impl LineEdit {
     pub fn new(init: &str, hist: Vec<String>) -> LineEdit {
         let buf: Vec<char> = init.chars().collect();
-        LineEdit { pos: buf.len(), buf, scroll: 0, hist, hist_idx: None, fresh: false }
+        LineEdit { pos: buf.len(), buf, scroll: 0, hist, hist_idx: None, fresh: false, comp: None }
     }
 
     pub fn with_pos(mut self, pos: usize) -> Self {
@@ -43,7 +53,57 @@ impl LineEdit {
         self.pos = self.buf.len();
     }
 
+    /// Tab 補完。カーソルの前の語（quote なら空白区切り・"…" 可、でなければ全体）を
+    /// `find` が返す候補に置き換える。続けて呼ぶと次（back なら前）の候補へ。候補が無ければ false
+    pub fn complete(&mut self, back: bool, quote: bool, find: impl FnOnce(&str) -> Vec<String>) -> bool {
+        self.fresh = false;
+        if let Some(c) = self.comp.as_mut() {
+            let n = c.cands.len();
+            c.idx = if back { (c.idx + n - 1) % n } else { (c.idx + 1) % n };
+            let s = Self::shown(&c.cands[c.idx], quote);
+            let (start, end) = (c.start, c.end);
+            self.buf.splice(start..end, s.chars());
+            self.pos = start + s.chars().count();
+            if let Some(c) = self.comp.as_mut() {
+                c.end = self.pos;
+            }
+            return true;
+        }
+        let start = if quote {
+            let mut in_q = false;
+            let mut start = 0;
+            for (i, ch) in self.buf[..self.pos].iter().enumerate() {
+                match ch {
+                    '"' => in_q = !in_q,
+                    ' ' if !in_q => start = i + 1,
+                    _ => {}
+                }
+            }
+            start
+        } else {
+            0
+        };
+        let word: String = self.buf[start..self.pos].iter().filter(|c| **c != '"').collect();
+        let cands = find(&word);
+        if cands.is_empty() {
+            return false;
+        }
+        let idx = if back { cands.len() - 1 } else { 0 };
+        let s = Self::shown(&cands[idx], quote);
+        let end = self.pos;
+        self.buf.splice(start..end, s.chars());
+        self.pos = start + s.chars().count();
+        self.comp = Some(Comp { start, end: self.pos, cands, idx });
+        true
+    }
+
+    /// 空白を含む候補は（コマンドラインなら）"…" で囲む
+    fn shown(c: &str, quote: bool) -> String {
+        if quote && c.contains(' ') { format!("\"{}\"", c) } else { c.to_string() }
+    }
+
     pub fn key_char(&mut self, c: char) -> EditResult {
+        self.comp = None;
         let fresh = std::mem::replace(&mut self.fresh, false);
         match c {
             '\r' => return EditResult::Enter,
@@ -95,6 +155,7 @@ impl LineEdit {
         if !matches!(vk, VK_LEFT | VK_RIGHT | VK_HOME | VK_END | VK_DELETE | VK_UP | VK_DOWN) {
             return;
         }
+        self.comp = None;
         let fresh = std::mem::replace(&mut self.fresh, false);
         match vk {
             VK_LEFT => self.pos = self.pos.saturating_sub(1),
@@ -149,6 +210,10 @@ impl LineEdit {
         }
         while self.scroll < self.pos && caret_x(self.scroll) >= w {
             self.scroll += 1;
+        }
+        // 文字が減って（長い初期値を置き換えたなど）左が入るようになったら戻す
+        while self.scroll > 0 && caret_x(self.scroll - 1) < w {
+            self.scroll -= 1;
         }
         let s: String = self.buf[self.scroll..].iter().collect();
         let a = if self.fresh { attr::CURSOR } else { attr::INPUT };

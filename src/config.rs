@@ -32,6 +32,12 @@ pub struct Config {
     pub q_key: String,
     /// クイックアクセス：キー（英数字 1 文字、大文字）→ ディレクトリ
     pub quick: std::collections::BTreeMap<char, String>,
+    /// キーなしのクイックアクセス（一覧でカーソルを合わせて Enter で開く）
+    pub quick_dirs: Vec<String>,
+    /// 右上の時計の書式（空なら表示しない）
+    pub clock: String,
+    /// ディレクトリの移動履歴を覚えておく数（0 なら残さない）
+    pub dir_history: usize,
     /// ホームディレクトリ（Ctrl+Home で移動。空ならルートへ）
     pub home_dir: String,
     /// 起動時にホームディレクトリから始める（false なら前回終了時の場所）
@@ -70,6 +76,9 @@ impl Default for Config {
             view_large: "head".into(),
             q_key: "quit".into(),
             quick: Default::default(),
+            quick_dirs: Vec::new(),
+            clock: "hh:mm".into(),
+            dir_history: 50,
             home_dir: String::new(),
             start_in_home: false,
             media_play: true,
@@ -113,13 +122,45 @@ const ITEMS: &[(&str, &str)] = &[
         "; 背景画像の表示方法（Shift+B で切り替え）\r\n;   center = 中央に表示 / fit = ウィンドウいっぱいに表示（縦横比を保持） / tile = タイル状に表示",
     ),
     ("bg_show", "; 背景画像を表示する (true / false。B で切り替え)"),
+    (
+        "clock",
+        "; 右上の時計の書式（空なら表示しない）\r\n;   yyyy = 年 / yy = 年の下 2 桁 / MM = 月 / dd = 日 / hh = 時 / mm = 分 / ss = 秒　例 hh:mm:ss、MM/dd hh:mm",
+    ),
+    ("dir_history", "; ディレクトリの移動履歴を覚えておく数 (0〜1000。0 なら残さない)。L の ↑↓、Ctrl+BS で使う"),
 ];
 
 const QUICK_NOTE: &str = "; クイックアクセス：quick_キー=ディレクトリ（キーは英数字 1 文字）";
+const QUICK_DIRS_NOTE: &str = "; キーなしのクイックアクセス：quick=ディレクトリ（何行でも）";
 
 pub fn config_path() -> PathBuf {
     let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
     base.join("fdmodoki").join("fdmodoki.ini")
+}
+
+/// ディレクトリの移動履歴（1 行に 1 つ、古い順）。設定ファイルとは別にしておく
+/// （移動のたびに変わるので、手で編集する設定ファイルを散らかさない）
+pub fn history_path(cfg_path: &Path) -> PathBuf {
+    cfg_path.with_file_name("history.txt")
+}
+
+pub fn load_history(p: &Path) -> Vec<String> {
+    let Ok(b) = std::fs::read(p) else { return Vec::new() };
+    String::from_utf8_lossy(&b).lines().map(|l| l.trim_start_matches('\u{feff}').trim().to_string()).filter(|l| !l.is_empty()).collect()
+}
+
+pub fn save_history(p: &Path, list: &[String]) {
+    if let Some(d) = p.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    let mut s = String::new();
+    for l in list {
+        s.push_str(l);
+        s.push_str("\r\n");
+    }
+    let tmp = p.with_extension("txt.tmp");
+    if std::fs::write(&tmp, s.as_bytes()).is_ok() {
+        let _ = std::fs::rename(&tmp, p);
+    }
 }
 
 /// 設定ファイルの更新日時と大きさ（外で書き換えられたかの判定用）。無ければ None
@@ -195,6 +236,8 @@ impl Config {
             let k = k.trim().to_ascii_lowercase();
             match c.apply(&k, v.trim()) {
                 Err(m) => c.warnings.push(format!("{} 行目: {}: {}", i + 1, k, m)),
+                // キーなしのクイックアクセスは何行あってもよい
+                Ok(()) if k == "quick" => {}
                 Ok(()) => {
                     // 同じ設定が 2 回あると後ろが使われる（保存するとどちらもその値になる）
                     if let Some(n) = first_line.get(&k) {
@@ -242,6 +285,13 @@ impl Config {
             "bg_brightness" => self.bg_brightness = parse_range(v, 0, 100)?,
             "bg_mode" => self.bg_mode = one_of(v, &["center", "fit", "tile"])?,
             "bg_show" => self.bg_show = parse_bool(v)?,
+            "clock" => self.clock = v.to_string(),
+            "dir_history" => self.dir_history = parse_range(v, 0, 1000)?,
+            "quick" => {
+                if !v.is_empty() && !self.quick_dirs.iter().any(|d| d.eq_ignore_ascii_case(v)) {
+                    self.quick_dirs.push(v.to_string());
+                }
+            }
             k => {
                 // quick_a=C:\work のように、キー 1 文字ごとに 1 行。値が空なら登録なし
                 let Some(key) = quick_key(k) else {
@@ -288,6 +338,8 @@ impl Config {
             "bg_brightness" => self.bg_brightness.to_string(),
             "bg_mode" => self.bg_mode.clone(),
             "bg_show" => b(self.bg_show),
+            "clock" => self.clock.clone(),
+            "dir_history" => self.dir_history.to_string(),
             k => return self.quick.get(&quick_key(k)?).cloned(),
         })
     }
@@ -303,6 +355,11 @@ impl Config {
         for (k, v) in &self.quick {
             s.push_str(&format!("quick_{}={}\r\n", k.to_ascii_lowercase(), v));
         }
+        s.push_str(QUICK_DIRS_NOTE);
+        s.push_str("\r\n");
+        for d in &self.quick_dirs {
+            s.push_str(&format!("quick={}\r\n", d));
+        }
         s
     }
 
@@ -311,6 +368,7 @@ impl Config {
     fn merged(&self, old: &str) -> String {
         let mut out = String::new();
         let mut seen: HashSet<String> = HashSet::new();
+        let mut dirs_kept: Vec<String> = Vec::new();
         for line in old.lines() {
             let t = line.trim_start_matches('\u{feff}').trim();
             let eq = line.find('=');
@@ -321,6 +379,16 @@ impl Config {
             };
             let k = line[..eq].trim_start_matches('\u{feff}').trim().to_ascii_lowercase();
             let raw = &line[eq + 1..];
+            if k == "quick" {
+                // キーなしのクイックアクセスは、登録が残っている行だけ残す（同じものが 2 行あれば 1 行に）
+                let v = raw.trim();
+                if self.quick_dirs.iter().any(|d| d.eq_ignore_ascii_case(v)) && !dirs_kept.iter().any(|d: &String| d.eq_ignore_ascii_case(v)) {
+                    dirs_kept.push(v.to_string());
+                    out.push_str(line);
+                    out.push_str("\r\n");
+                }
+                continue;
+            }
             let is_quick = quick_key(&k).is_some();
             if is_quick {
                 seen.insert(format!("quick_{}", quick_key(&k).unwrap_or(' ').to_ascii_lowercase()));
@@ -361,6 +429,14 @@ impl Config {
         }
         for (k, v) in new_quick {
             out.push_str(&format!("quick_{}={}\r\n", k.to_ascii_lowercase(), v));
+        }
+        let new_dirs: Vec<_> = self.quick_dirs.iter().filter(|d| !dirs_kept.iter().any(|k| k.eq_ignore_ascii_case(d))).collect();
+        if !new_dirs.is_empty() && !old.contains(QUICK_DIRS_NOTE) {
+            out.push_str(QUICK_DIRS_NOTE);
+            out.push_str("\r\n");
+        }
+        for d in new_dirs {
+            out.push_str(&format!("quick={}\r\n", d));
         }
         out
     }

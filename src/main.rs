@@ -32,6 +32,8 @@ use fsutil::wz;
 use grid::{Grid, PALETTE};
 
 const TIMER_JOB: usize = 1;
+/// 右上の時計（毎秒確かめ、表示が変わったときだけ描き直す）
+const TIMER_CLOCK: usize = 2;
 
 struct Renderer {
     font: HFONT,
@@ -686,6 +688,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if redraw {
                     invalidate(hwnd);
                 }
+            } else if wp == TIMER_CLOCK && with_state(|st| st.app.clock_tick()).unwrap_or(false) {
+                invalidate(hwnd);
             }
             0
         }
@@ -823,6 +827,7 @@ fn main() {
         }
         let mut app = App::new(cfg);
         app.hwnd = hwnd as isize;
+        SetTimer(hwnd, TIMER_CLOCK, 1000, None);
         let (c, rows) = grid_size(hwnd, &r);
         STATE.with(|s| {
             *s.borrow_mut() = Some(State { app, grid: Grid::new(c, rows), r, ime_on: true, title: String::new(), bg: None });
