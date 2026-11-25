@@ -33,10 +33,16 @@ pub mod attr {
     pub const FKEY: Attr = 18;
     /// ファンクションキー欄の、対応する英字キーの文字
     pub const FKEY_KEY: Attr = 19;
+    /// 一覧：システム属性 (S) の付いたファイル・ディレクトリ
+    pub const ATTR_S: Attr = 20;
+    /// 一覧：隠し属性 (H)
+    pub const ATTR_H: Attr = 21;
+    /// 一覧：読み取り専用属性 (R)
+    pub const ATTR_R: Attr = 22;
 }
 
 /// (前景色, 背景色) を 0xRRGGBB で
-pub const PALETTE: [(u32, u32); 20] = [
+pub const PALETTE: [(u32, u32); 23] = [
     (0xC0C0C0, 0x000000), // NORMAL
     (0x40E0FF, 0x000000), // DIR
     (0x707070, 0x000000), // HIDDEN
@@ -57,6 +63,9 @@ pub const PALETTE: [(u32, u32); 20] = [
     (0x808080, 0x0030A0), // DIM (dialog)
     (0x000000, 0x00E0E0), // FKEY
     (0x000000, 0xFFFF00), // FKEY_KEY
+    (0xFF00FF, 0x000000), // ATTR_S
+    (0x0000FF, 0x000000), // ATTR_H
+    (0x00FF00, 0x000000), // ATTR_R
 ];
 
 #[derive(Clone, Copy, PartialEq)]

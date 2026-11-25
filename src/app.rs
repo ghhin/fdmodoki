@@ -2978,10 +2978,15 @@ impl App {
         let e = &self.entries[idx];
         let marked = self.marks.contains(&e.name);
         let is_cur = idx == self.cursor;
+        // 属性の色は S、H、R の順に優先
         let base = if marked {
             attr::MARKED
-        } else if e.attrs & (fsutil::ATTR_HIDDEN | fsutil::ATTR_SYSTEM) != 0 {
-            attr::HIDDEN
+        } else if e.attrs & fsutil::ATTR_SYSTEM != 0 {
+            attr::ATTR_S
+        } else if e.attrs & fsutil::ATTR_HIDDEN != 0 {
+            attr::ATTR_H
+        } else if e.attrs & fsutil::ATTR_READONLY != 0 {
+            attr::ATTR_R
         } else if e.is_link {
             attr::LINK
         } else if e.is_dir {
@@ -4285,6 +4290,33 @@ mod tests {
         key(&mut app, 'm');
         let Some(Modal::Input { edit, .. }) = &app.modal else { panic!() };
         assert_eq!(edit.text(), disp_path(&sub));
+    }
+
+    #[test]
+    fn attribute_colors() {
+        let (_t, mut app) = setup("attrcolor");
+        let i = app.entries.iter().position(|e| e.disp == "a.txt").unwrap();
+        let d = app.entries.iter().position(|e| e.disp == "sub").unwrap();
+        app.cursor = app.entries.iter().position(|e| e.is_parent).unwrap();
+        let color = |app: &mut App, idx: usize, attrs: u32| {
+            let dir = app.entries[idx].is_dir;
+            app.entries[idx].attrs = attrs | if dir { fsutil::ATTR_DIRECTORY } else { 0 };
+            let mut g = Grid::new(60, 1);
+            app.draw_entry(&mut g, idx, 0, 0, 60);
+            g.cells[2].attr
+        };
+        use fsutil::{ATTR_ARCHIVE as A, ATTR_HIDDEN as H, ATTR_READONLY as R, ATTR_SYSTEM as S};
+        assert_eq!(color(&mut app, i, S | H | R), attr::ATTR_S);
+        assert_eq!(color(&mut app, i, H | R | A), attr::ATTR_H);
+        assert_eq!(color(&mut app, i, R), attr::ATTR_R);
+        assert_eq!(color(&mut app, i, A), attr::NORMAL);
+        assert_eq!(color(&mut app, d, S), attr::ATTR_S);
+        assert_eq!(color(&mut app, d, H), attr::ATTR_H);
+        assert_eq!(color(&mut app, d, R), attr::ATTR_R);
+        assert_eq!(color(&mut app, d, 0), attr::DIR);
+        assert_eq!(crate::grid::PALETTE[attr::ATTR_S as usize].0, 0xFF00FF);
+        assert_eq!(crate::grid::PALETTE[attr::ATTR_H as usize].0, 0x0000FF);
+        assert_eq!(crate::grid::PALETTE[attr::ATTR_R as usize].0, 0x00FF00);
     }
 
     #[test]
