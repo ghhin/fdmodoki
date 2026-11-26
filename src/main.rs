@@ -515,7 +515,7 @@ fn change_font_size(hwnd: HWND, delta: i32) {
         let (c, r) = grid_size(hwnd, &st.r);
         st.grid.resize(c, r);
     });
-    ensure_min_width(hwnd);
+    ensure_min_size(hwnd);
     invalidate(hwnd);
 }
 
@@ -529,28 +529,31 @@ fn sync_shift(hwnd: HWND, force: Option<bool>) {
 }
 
 /// ファンクションキー欄が収まるウィンドウの幅（作業領域の幅まで）
-fn min_window_width(hwnd: HWND, r: &Renderer) -> i32 {
+/// ウィンドウの最小の大きさ：幅はファンクションキー欄が収まる幅、高さはいちばん高いダイアログが収まる行数。
+/// どちらも画面（作業領域）より大きくはしない
+fn min_window_size(hwnd: HWND, r: &Renderer) -> (i32, i32) {
     unsafe {
-        let mut rc = RECT { left: 0, top: 0, right: app::FKEY_BAR_WIDTH as i32 * r.cell_w, bottom: r.cell_h };
+        let mut rc = RECT { left: 0, top: 0, right: app::FKEY_BAR_WIDTH as i32 * r.cell_w, bottom: app::MIN_ROWS as i32 * r.cell_h };
         AdjustWindowRectExForDpi(&mut rc, WS_OVERLAPPEDWINDOW, 0, 0, r.dpi);
         let mut mi: MONITORINFO = std::mem::zeroed();
         mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
         GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi);
-        (rc.right - rc.left).min(mi.rcWork.right - mi.rcWork.left)
+        ((rc.right - rc.left).min(mi.rcWork.right - mi.rcWork.left), (rc.bottom - rc.top).min(mi.rcWork.bottom - mi.rcWork.top))
     }
 }
 
-/// 文字を大きくしたなどで最小幅より狭くなっていれば広げる
-fn ensure_min_width(hwnd: HWND) {
-    let Some(min) = with_state(|st| min_window_width(hwnd, &st.r)) else { return };
+/// 文字を大きくしたなどで最小の大きさより小さくなっていれば広げる
+fn ensure_min_size(hwnd: HWND) {
+    let Some((mw, mh)) = with_state(|st| min_window_size(hwnd, &st.r)) else { return };
     unsafe {
         if IsZoomed(hwnd) != 0 || IsIconic(hwnd) != 0 {
             return;
         }
         let mut wr: RECT = std::mem::zeroed();
         GetWindowRect(hwnd, &mut wr);
-        if wr.right - wr.left < min {
-            SetWindowPos(hwnd, null_mut(), 0, 0, min, wr.bottom - wr.top, SWP_NOZORDER | SWP_NOMOVE | SWP_NOACTIVATE);
+        let (w, h) = (wr.right - wr.left, wr.bottom - wr.top);
+        if w < mw || h < mh {
+            SetWindowPos(hwnd, null_mut(), 0, 0, w.max(mw), h.max(mh), SWP_NOZORDER | SWP_NOMOVE | SWP_NOACTIVATE);
         }
     }
 }
@@ -597,10 +600,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             DefWindowProcW(hwnd, msg, wp, lp)
         }
         WM_GETMINMAXINFO => {
-            // ファンクションキー欄が収まる幅より狭くしない（画面より広くはしない）
-            if let Some(w) = with_state(|st| min_window_width(hwnd, &st.r)) {
+            // ファンクションキー欄が収まる幅・ダイアログが収まる高さより小さくしない（画面より大きくはしない）
+            if let Some((w, h)) = with_state(|st| min_window_size(hwnd, &st.r)) {
                 let mmi = &mut *(lp as *mut MINMAXINFO);
                 mmi.ptMinTrackSize.x = mmi.ptMinTrackSize.x.max(w);
+                mmi.ptMinTrackSize.y = mmi.ptMinTrackSize.y.max(h);
             }
             0
         }
@@ -709,7 +713,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     changed
                 });
                 if font_changed == Some(true) {
-                    ensure_min_width(hwnd);
+                    ensure_min_size(hwnd);
                 }
                 sync_shift(hwnd, None);
                 invalidate(hwnd);
@@ -726,7 +730,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 st.r.set_font(&face, size);
             });
             SetWindowPos(hwnd, null_mut(), rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, SWP_NOZORDER | SWP_NOACTIVATE);
-            ensure_min_width(hwnd);
+            ensure_min_size(hwnd);
             invalidate(hwnd);
             0
         }
@@ -843,7 +847,7 @@ fn main() {
             *s.borrow_mut() = Some(State { app, grid: Grid::new(c, rows), r, ime_on: true, title: String::new(), bg: None });
         });
         // 保存してあった大きさが、ファンクションキー欄の入る幅より狭ければ広げる
-        ensure_min_width(hwnd);
+        ensure_min_size(hwnd);
         ShowWindow(hwnd, SW_SHOWDEFAULT);
         UpdateWindow(hwnd);
 

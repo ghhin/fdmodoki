@@ -3308,80 +3308,157 @@ impl App {
                 g.put(x + 2, y + h - 2, help, attr::DIM, iw);
             }
             Modal::Conflict { q, sel, btn } => {
+                // 画面が低いときは大事でない行から省く（ボタンと選んでいる仕方は必ず出す）
+                #[derive(Clone, Copy)]
+                enum L {
+                    Msg,
+                    Header,
+                    Src,
+                    Arrow,
+                    Dst,
+                    Blank,
+                    Opt(usize),
+                    Prompt,
+                    Buttons,
+                    Help,
+                }
+                let mut items = vec![(50, L::Msg), (40, L::Header), (70, L::Src), (10, L::Arrow), (70, L::Dst), (0, L::Blank)];
+                for i in 0..CONFLICT_OPTS.len() {
+                    items.push((if i == *sel { 90 } else { 60 - i.abs_diff(*sel) as u16 }, L::Opt(i)));
+                }
+                items.extend([(20, L::Prompt), (100, L::Buttons), (30, L::Help)]);
+                let lines = fit_lines(items, rows.saturating_sub(2));
                 let w = (cols - 4).min(64);
-                let h = 18;
+                let h = lines.len() + 2;
                 let x = (cols - w) / 2;
                 let y = rows.saturating_sub(h) / 2;
                 g.frame(x, y, w, h, attr::DIALOG, &format!("同名のファイル（{}）", job_label));
                 let iw = w - 4;
                 let name = file_name_of(&q.dst);
-                if q.same {
-                    g.put(x + 2, y + 1, &format!("コピー元と同じファイルです（上書きできません）: {}", name), attr::DIALOG_HI, iw);
-                } else {
-                    g.put(x + 2, y + 1, &format!("コピー先に '{}' ファイルがあります", name), attr::DIALOG, iw);
-                }
                 // 日時・サイズ。新しい方・大きい方を強調する
-                g.put(x + 12, y + 2, "更新日時", attr::DIALOG, iw);
-                g.put(x + 45, y + 2, "サイズ", attr::DIALOG, iw.saturating_sub(43));
                 let row = |g: &mut Grid, yy: usize, label: &str, i: &crate::ops::FileInfo, o: &crate::ops::FileInfo| {
                     g.put(x + 2, yy, label, attr::DIALOG, 10);
                     let a = |hi: bool| if hi { attr::DIALOG_HI } else { attr::DIALOG };
                     g.put(x + 12, yy, fsutil::fmt_time_long(i.modified).trim(), a(i.modified > o.modified), 21);
                     g.put(x + 35, yy, &format!("{:>15} バイト", fsutil::commas(i.size)), a(i.size > o.size), iw.saturating_sub(33));
                 };
-                row(g, y + 3, "コピー元", &q.src_info, &q.dst_info);
-                g.put(x + 18, y + 4, "↓", attr::DIALOG_HI, 2);
-                row(g, y + 5, "コピー先", &q.dst_info, &q.src_info);
-                for (i, (k, label)) in CONFLICT_OPTS.iter().enumerate() {
-                    let ok = conflict_ok(q.same, i);
-                    let a = if !ok { attr::DIM } else if i == *sel { attr::DIALOG_HI } else { attr::DIALOG };
-                    let dot = if i == *sel { "●" } else { "○" };
-                    g.put(x + 6, y + 7 + i, &format!("{} {}({})", dot, label, k), a, iw - 4);
+                for (n, l) in lines.into_iter().enumerate() {
+                    let yy = y + 1 + n;
+                    match l {
+                        L::Msg if q.same => {
+                            g.put(x + 2, yy, &format!("コピー元と同じファイルです（上書きできません）: {}", name), attr::DIALOG_HI, iw);
+                        }
+                        L::Msg => {
+                            g.put(x + 2, yy, &format!("コピー先に '{}' ファイルがあります", name), attr::DIALOG, iw);
+                        }
+                        L::Header => {
+                            g.put(x + 12, yy, "更新日時", attr::DIALOG, iw);
+                            g.put(x + 45, yy, "サイズ", attr::DIALOG, iw.saturating_sub(43));
+                        }
+                        L::Src => row(g, yy, "コピー元", &q.src_info, &q.dst_info),
+                        L::Arrow => {
+                            g.put(x + 18, yy, "↓", attr::DIALOG_HI, 2);
+                        }
+                        L::Dst => row(g, yy, "コピー先", &q.dst_info, &q.src_info),
+                        L::Blank => {}
+                        L::Opt(i) => {
+                            let (k, label) = CONFLICT_OPTS[i];
+                            let a = if !conflict_ok(q.same, i) { attr::DIM } else if i == *sel { attr::DIALOG_HI } else { attr::DIALOG };
+                            let dot = if i == *sel { "●" } else { "○" };
+                            g.put(x + 6, yy, &format!("{} {}({})", dot, label, k), a, iw - 4);
+                        }
+                        L::Prompt => {
+                            g.put(x + 2, yy, &format!("{}の仕方を選んで下さい", job_label), attr::DIALOG, iw);
+                        }
+                        L::Buttons => {
+                            let labels = [" OK(Y) ", " 以降全てOK(A) ", " キャンセル(C) "];
+                            let buttons: Vec<(&str, bool)> = labels.iter().enumerate().map(|(i, s)| (*s, i == *btn)).collect();
+                            draw_buttons(g, x, w, yy, &buttons);
+                        }
+                        L::Help => {
+                            g.put(x + 2, yy, "↑↓:仕方  ←→:ボタン  Enter:決定  Esc:中止", attr::DIM, iw);
+                        }
+                    }
                 }
-                g.put(x + 2, y + 14, &format!("{}の仕方を選んで下さい", job_label), attr::DIALOG, iw);
-                let labels = [" OK(Y) ", " 以降全てOK(A) ", " キャンセル(C) "];
-                let buttons: Vec<(&str, bool)> = labels.iter().enumerate().map(|(i, s)| (*s, i == *btn)).collect();
-                draw_buttons(g, x, w, y + 15, &buttons);
-                g.put(x + 2, y + 16, "↑↓:仕方  ←→:ボタン  Enter:決定  Esc:中止", attr::DIM, iw);
             }
             Modal::RenameCopy { q, all, edit, case, .. } => {
+                #[derive(Clone, Copy)]
+                enum L {
+                    Orig,
+                    Hint,
+                    Edit,
+                    Blank,
+                    Case(usize),
+                    Preview,
+                    Note,
+                    Help,
+                }
+                let mut items = vec![(50, L::Orig), (40, L::Hint), (100, L::Edit), (0, L::Blank)];
+                for i in 0..CASE_OPTS.len() {
+                    items.push((if i == *case { 80 } else { 60 - i.abs_diff(*case) as u16 }, L::Case(i)));
+                }
+                items.extend([(90, L::Preview), (20, L::Note), (0, L::Blank), (30, L::Help)]);
+                let lines = fit_lines(items, rows.saturating_sub(2));
                 let w = (cols - 4).min(70);
-                let h = 14;
+                let h = lines.len() + 2;
                 let x = (cols - w) / 2;
                 let y = rows.saturating_sub(h) / 2;
                 g.frame(x, y, w, h, attr::DIALOG, &format!("名前を変えて{}", job_label));
                 let iw = w - 4;
                 let orig = file_name_of(&q.dst);
-                g.put(x + 2, y + 1, &orig, attr::DIALOG_HI, iw);
-                g.put(x + 2, y + 2, "新しい名前を入力して下さい（/正規表現/置換後/ でも指定できます）", attr::DIALOG, iw);
-                edit.draw(g, x + 2, y + 3, iw);
-                for (i, label) in CASE_OPTS.iter().enumerate() {
-                    let (dot, a) = if i == *case { ("●", attr::DIALOG_HI) } else { ("○", attr::DIALOG) };
-                    g.put(x + 4, y + 5 + i, &format!("{} {}", dot, label), a, iw - 2);
-                }
                 // 作られる名前（誤りがあればその理由）
-                match rename_rule(&edit.text(), &orig, *case) {
-                    Ok((rule, n)) => {
-                        g.put(x + 2, y + 9, &format!("→ {}", n), attr::DIALOG_HI, iw);
-                        let note = if !*all {
-                            "例: /\\.txt$/_old.txt/   /^/copy_/   /a/b/g（全部）  /a/b/i（大小無視）"
-                        } else if rule.reusable() {
-                            "以降の同名のファイルにも同じ決め方で名前を付けます"
-                        } else {
-                            "※ この名前はこのファイルだけ。以降にも使うには /正規表現/置換後/ で"
-                        };
-                        g.put(x + 2, y + 10, note, attr::DIM, iw);
+                let res = rename_rule(&edit.text(), &orig, *case);
+                for (n, l) in lines.into_iter().enumerate() {
+                    let yy = y + 1 + n;
+                    match l {
+                        L::Orig => {
+                            g.put(x + 2, yy, &orig, attr::DIALOG_HI, iw);
+                        }
+                        L::Hint => {
+                            g.put(x + 2, yy, "新しい名前を入力して下さい（/正規表現/置換後/ でも指定できます）", attr::DIALOG, iw);
+                        }
+                        L::Edit => edit.draw(g, x + 2, yy, iw),
+                        L::Blank => {}
+                        L::Case(i) => {
+                            let (dot, a) = if i == *case { ("●", attr::DIALOG_HI) } else { ("○", attr::DIALOG) };
+                            g.put(x + 4, yy, &format!("{} {}", dot, CASE_OPTS[i]), a, iw - 2);
+                        }
+                        L::Preview => match &res {
+                            Ok((_, n)) => {
+                                g.put(x + 2, yy, &format!("→ {}", n), attr::DIALOG_HI, iw);
+                            }
+                            Err(e) => {
+                                g.put(x + 2, yy, e, attr::ERROR, iw);
+                            }
+                        },
+                        L::Note => {
+                            let note = match &res {
+                                Err(_) => "",
+                                Ok(_) if !*all => "例: /\\.txt$/_old.txt/   /^/copy_/   /a/b/g（全部）  /a/b/i（大小無視）",
+                                Ok((rule, _)) if rule.reusable() => "以降の同名のファイルにも同じ決め方で名前を付けます",
+                                Ok(_) => "※ この名前はこのファイルだけ。以降にも使うには /正規表現/置換後/ で",
+                            };
+                            g.put(x + 2, yy, note, attr::DIM, iw);
+                        }
+                        L::Help => {
+                            g.put(x + 2, yy, "Enter:OK  Esc:戻る  ↑↓:大文字・小文字", attr::DIM, iw);
+                        }
                     }
-                    Err(e) => {
-                        g.put(x + 2, y + 9, &e, attr::ERROR, iw);
-                    }
-                };
-                g.put(x + 2, y + 12, "Enter:OK  Esc:戻る  ↑↓:大文字・小文字", attr::DIM, iw);
+                }
             }
         }
     }
 }
 
+/// 優先度付きの行から、max 行に収まるよう優先度の低いものを省く（並びはそのまま）
+fn fit_lines<T: Copy>(mut items: Vec<(u16, T)>, max: usize) -> Vec<T> {
+    while items.len() > max.max(1) {
+        // 同じ優先度なら後ろのものから省く
+        let i = items.iter().enumerate().rev().min_by_key(|(_, (p, _))| *p).map(|(i, _)| i).unwrap();
+        items.remove(i);
+    }
+    items.into_iter().map(|(_, t)| t).collect()
+}
 /// 上書き確認の決め方（キー, 名前）
 const CONFLICT_OPTS: [(char, &str); 6] = [
     ('U', "新しい日付をコピー"),
@@ -3590,6 +3667,9 @@ fn fkey_x(i: usize) -> usize {
 }
 
 /// ファンクションキー欄の幅（ウィンドウはこれより狭くしない）
+/// ウィンドウの最小の行数（いちばん高い「同名のファイル」のダイアログ 17 行が収まる）。
+/// 画面が小さく文字が大きいときはこれより低くなることがあり、そのときはダイアログが行を省いて収める
+pub const MIN_ROWS: usize = 20;
 pub const FKEY_BAR_WIDTH: usize = 11 * (FKEY_W + 1) + 2 * 2 + FKEY_W;
 
 const HELP: &str = "\
@@ -4114,7 +4194,11 @@ mod tests {
 
     /// 画面のうち text が書かれているところの最初の文字の色（見つからなければ None）
     fn attr_of(app: &mut App, text: &str) -> Option<crate::grid::Attr> {
-        let mut g = Grid::new(100, 30);
+        attr_in(app, 100, 30, text)
+    }
+
+    fn attr_in(app: &mut App, cols: usize, rows: usize, text: &str) -> Option<crate::grid::Attr> {
+        let mut g = Grid::new(cols, rows);
         app.draw(&mut g);
         for y in 0..g.rows {
             let cells: Vec<_> = g.cells[y * g.cols..(y + 1) * g.cols].iter().filter(|c| !c.cont).collect();
@@ -4200,12 +4284,30 @@ mod tests {
         app.on_char('\x1b');
         assert!(matches!(app.modal, Some(Modal::Conflict { sel: CONFLICT_RENAME, .. })));
         // 同じファイルのときは上書きの仕方を選べない
-        app.modal = Some(Modal::Conflict { q: crate::ops::Question { same: true, ..q }, sel: CONFLICT_SKIP, btn: 0 });
+        app.modal = Some(Modal::Conflict { q: crate::ops::Question { same: true, ..q.clone() }, sel: CONFLICT_SKIP, btn: 0 });
         assert_eq!(attr_of(&mut app, "○ 上書きコピー(O)"), Some(attr::DIM));
         app.on_char('o');
         assert!(matches!(app.modal, Some(Modal::Conflict { sel: CONFLICT_SKIP, .. })));
         press(&mut app, VK_UP, false, false, None);
         assert!(matches!(app.modal, Some(Modal::Conflict { sel: CONFLICT_RENAME, .. })));
+        // 画面が低くても、ボタンと選んでいる仕方は見える
+        app.modal = Some(Modal::Conflict { q: q.clone(), sel: CONFLICT_SKIP, btn: 1 });
+        for rows in [6, 8, 12, 16, 19] {
+            assert_eq!(attr_in(&mut app, 80, rows, "以降全てOK(A)"), Some(attr::CURSOR), "rows {}", rows);
+            assert_eq!(attr_in(&mut app, 80, rows, "● 同名はコピーしない(N)"), Some(attr::DIALOG_HI), "rows {}", rows);
+        }
+        assert!(attr_in(&mut app, 80, 12, "コピー元").is_some());
+        assert!(attr_in(&mut app, 80, 20, "↑↓:仕方").is_some());
+        app.on_char('r');
+        app.on_char('\r');
+        app.on_char('\x15');
+        for c in "/c/d/".chars() {
+            app.on_char(c);
+        }
+        for rows in [6, 8, 10] {
+            assert!(attr_in(&mut app, 80, rows, "→ d.md").is_some(), "rows {}", rows);
+            assert!(attr_in(&mut app, 80, rows, "/c/d/").is_some(), "rows {}", rows);
+        }
     }
     fn wait_job(app: &mut App) {
         let t0 = std::time::Instant::now();
