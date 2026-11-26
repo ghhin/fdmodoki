@@ -95,13 +95,146 @@ pub struct Question {
 pub enum Resolution {
     Overwrite,
     IfNewer,
+    /// コピー元のほうが大きいときだけ上書き
+    IfLarger,
+    /// コピー元のほうが小さいときだけ上書き
+    IfSmaller,
     Skip,
 }
 
 pub enum Answer {
     Resolve { res: Resolution, all: bool },
-    Rename(String),
+    /// 名前を変えてコピー。all なら以降の同名にも同じ決め方を使う（正規表現か大文字小文字だけのとき）
+    Rename { rule: RenameRule, all: bool },
     Abort,
+}
+
+/// 名前を変えるときの大文字・小文字（半角英字だけ）
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Case {
+    #[default]
+    Keep,
+    Upper,
+    Lower,
+    /// 頭文字だけ大文字、ほかは小文字
+    Capital,
+}
+
+#[derive(Clone, Debug)]
+enum NameSpec {
+    /// 入力した名前そのもの
+    Literal(String),
+    /// 元の名前のまま（大文字・小文字だけ変える）
+    Same,
+    /// `/正規表現/置換後/[gi]`
+    Regex { re: regex::Regex, rep: String, global: bool },
+}
+
+/// 置換後の `$1_old` を `${1}_old` にする（そのままだと「1_old」という名前のグループとみなされ空になる）
+fn number_groups(rep: &str) -> String {
+    let mut out = String::new();
+    let mut it = rep.chars().peekable();
+    while let Some(c) = it.next() {
+        if c != '$' {
+            out.push(c);
+            continue;
+        }
+        match it.peek() {
+            Some('$') => {
+                out.push_str("$$");
+                it.next();
+            }
+            Some(d) if d.is_ascii_digit() => {
+                let mut n = String::new();
+                while let Some(d) = it.peek().filter(|d| d.is_ascii_digit()) {
+                    n.push(*d);
+                    it.next();
+                }
+                out.push_str(&format!("${{{}}}", n));
+            }
+            _ => out.push('$'),
+        }
+    }
+    out
+}
+
+/// 名前を変えてコピーの新しい名前の決め方
+#[derive(Clone, Debug)]
+pub struct RenameRule {
+    spec: NameSpec,
+    case: Case,
+}
+
+impl RenameRule {
+    /// `text` は入力した名前。`/正規表現/置換後/` の形（後ろに g：全部置換、i：大文字小文字を区別しない）なら
+    /// 元の名前を置き換える。Windows の名前には / を使えないので普通の名前と区別できる
+    pub fn new(text: &str, orig: &str, case: Case) -> Result<RenameRule, String> {
+        let t = text.trim();
+        let spec = if let Some(rest) = t.strip_prefix('/') {
+            let parts: Vec<&str> = rest.splitn(3, '/').collect();
+            if parts.len() < 2 {
+                return Err("/正規表現/置換後/ の形で入力してください".into());
+            }
+            let flags = parts.get(2).copied().unwrap_or("");
+            if let Some(f) = flags.chars().find(|c| !matches!(c, 'g' | 'i')) {
+                return Err(format!("使えないフラグです: {}（g と i が使えます）", f));
+            }
+            if parts[0].is_empty() {
+                return Err("正規表現が空です".into());
+            }
+            let re = regex::RegexBuilder::new(parts[0])
+                .case_insensitive(flags.contains('i'))
+                .build()
+                .map_err(|e| format!("正規表現の誤り: {}", e.to_string().lines().last().unwrap_or("").trim()))?;
+            NameSpec::Regex { re, rep: number_groups(parts[1]), global: flags.contains('g') }
+        } else if t == orig {
+            NameSpec::Same
+        } else {
+            NameSpec::Literal(t.to_string())
+        };
+        Ok(RenameRule { spec, case })
+    }
+
+    /// 以降の別の名前にも使える決め方か（入力した名前そのものは使えない）
+    pub fn reusable(&self) -> bool {
+        !matches!(self.spec, NameSpec::Literal(_))
+    }
+
+    /// 元の名前 `name` から新しい名前を作る
+    pub fn apply(&self, name: &str) -> Result<String, String> {
+        let n = match &self.spec {
+            NameSpec::Literal(s) => s.clone(),
+            NameSpec::Same => name.to_string(),
+            NameSpec::Regex { re, rep, global } => {
+                if !re.is_match(name) {
+                    return Err("正規表現が名前に一致しません".into());
+                }
+                if *global { re.replace_all(name, rep.as_str()) } else { re.replace(name, rep.as_str()) }.into_owned()
+            }
+        };
+        let n = match self.case {
+            Case::Keep => n,
+            Case::Upper => n.to_ascii_uppercase(),
+            Case::Lower => n.to_ascii_lowercase(),
+            Case::Capital => {
+                let mut s = n.to_ascii_lowercase();
+                if let Some(i) = s.find(|c: char| c.is_ascii_alphabetic()) {
+                    s[i..i + 1].make_ascii_uppercase();
+                }
+                s
+            }
+        };
+        if n.trim().is_empty() {
+            return Err("名前が空です".into());
+        }
+        if let Some(c) = n.chars().find(|c| matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || (*c as u32) < 0x20) {
+            return Err(format!("名前に使えない文字があります: {}", c));
+        }
+        if n == "." || n == ".." || n.ends_with(['.', ' ']) || n.starts_with(' ') {
+            return Err("名前の前後に空白や最後の . は使えません".into());
+        }
+        Ok(n)
+    }
 }
 
 #[derive(Default)]
@@ -164,7 +297,7 @@ impl Job {
         let progress = Arc::new(Mutex::new(Progress { phase: "集計中".into(), ..Default::default() }));
         let cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = channel();
-        let mut w = Worker { kind, progress: progress.clone(), cancel: cancel.clone(), answers: rx, policy: None, sel };
+        let mut w = Worker { kind, progress: progress.clone(), cancel: cancel.clone(), answers: rx, policy: None, rename_rule: None, sel };
         let d = dest.clone();
         std::thread::spawn(move || {
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| w.run(sources, d)));
@@ -573,6 +706,8 @@ struct Worker {
     answers: Receiver<Answer>,
     /// 「以降すべてに適用」で決まった方針
     policy: Option<Resolution>,
+    /// 「以降全て」で選んだ名前を変えてコピーの決め方
+    rename_rule: Option<RenameRule>,
     /// 解凍する項目の指定（なければすべて）
     sel: Option<UnpackSel>,
 }
@@ -798,6 +933,9 @@ impl Worker {
     /// info はコピー元が実ファイルでないとき（書庫の中身など）の大きさ・日時
     fn decide(&mut self, src: &Path, dst: &Path, src_snap: Option<&Snapshot>, info: Option<&FileInfo>) -> Decision {
         let mut dst = dst.to_path_buf();
+        let orig = dst.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        // 「以降全て」の名前の決め方は 1 つのファイルに 1 回だけ使う（作った名前もあればそこで尋ねる）
+        let mut rule_tried = false;
         loop {
             let md = match probe(&dst) {
                 Ok(None) => return Decision::Write { target: dst, replace: None },
@@ -820,6 +958,8 @@ impl Worker {
                 let write = match res {
                     Resolution::Overwrite => true,
                     Resolution::Skip => false,
+                    Resolution::IfLarger => src_info.size > dsnap.size,
+                    Resolution::IfSmaller => src_info.size < dsnap.size,
                     Resolution::IfNewer => match (src_info.modified, dsnap.modified) {
                         (Some(a), Some(b)) => a > b,
                         _ => false, // 判断できないときは上書きしない
@@ -827,6 +967,17 @@ impl Worker {
                 };
                 if write { Decision::Write { target: dst, replace: Some(dsnap) } } else { Decision::Skip }
             };
+            if !rule_tried {
+                rule_tried = true;
+                if let Some(rule) = &self.rename_rule {
+                    if let Ok(n) = rule.apply(&orig) {
+                        if n != orig {
+                            dst = dst.with_file_name(n);
+                            continue;
+                        }
+                    }
+                }
+            }
             if !same {
                 if let Some(pol) = self.policy {
                     return apply(pol, dst, dsnap);
@@ -854,13 +1005,21 @@ impl Worker {
             self.p().question = None;
             match ans {
                 Answer::Abort => return Decision::Abort,
-                Answer::Rename(n) => {
-                    let n = n.trim().to_string();
-                    if n.is_empty() || n.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|']) {
-                        self.note_error(format!("{}: 名前が不正です", n));
-                        continue;
+                Answer::Rename { rule, all } => {
+                    let cur = dst.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                    match rule.apply(&cur) {
+                        Ok(n) => {
+                            if all && rule.reusable() {
+                                self.rename_rule = Some(rule);
+                                self.policy = None;
+                            }
+                            dst = dst.with_file_name(n);
+                        }
+                        Err(e) => {
+                            self.note_error(format!("{}: {}", cur, e));
+                            continue;
+                        }
                     }
-                    dst = dst.with_file_name(n);
                 }
                 Answer::Resolve { res, all } => {
                     if same {
@@ -871,6 +1030,7 @@ impl Worker {
                     }
                     if all {
                         self.policy = Some(res);
+                        self.rename_rule = None;
                     }
                     return apply(res, dst, dsnap);
                 }
@@ -1458,6 +1618,7 @@ mod tests {
             cancel: Arc::new(AtomicBool::new(false)),
             answers: rx,
             policy: None,
+            rename_rule: None,
             sel: None,
         };
         (w, tx)
@@ -1499,6 +1660,74 @@ mod tests {
         Answer::Resolve { res: Resolution::Overwrite, all: false }
     }
 
+    #[test]
+    fn rename_rules() {
+        let r = |text: &str, case: Case, name: &str| RenameRule::new(text, "a.txt", case).and_then(|r| r.apply(name));
+        assert_eq!(r(r"/(.*)\.TXT$/$1.bak/i", Case::Keep, "Note.txt").unwrap(), "Note.bak");
+        assert_eq!(r("/a/b/", Case::Keep, "banana").unwrap(), "bbnana");
+        assert_eq!(r("/a/b/g", Case::Keep, "banana").unwrap(), "bbnbnb");
+        assert_eq!(r("/^/copy_/", Case::Keep, "x.txt").unwrap(), "copy_x.txt");
+        assert_eq!(r(r"/^(.*)(\..*)$/$1_old$2/", Case::Keep, "build.rs").unwrap(), "build_old.rs");
+        assert_eq!(r(r"/(?<b>.*)\.rs/${b}-2.rs/", Case::Keep, "build.rs").unwrap(), "build-2.rs");
+        assert_eq!(r(r"/\.rs/$$.rs/", Case::Keep, "build.rs").unwrap(), "build$.rs");
+        assert_eq!(r("a.txt", Case::Upper, "a.txt").unwrap(), "A.TXT");
+        assert_eq!(r("hello WORLD.TXT", Case::Capital, "a.txt").unwrap(), "Hello world.txt");
+        assert_eq!(r("b.txt", Case::Lower, "a.txt").unwrap(), "b.txt");
+        assert!(r("/z/y/", Case::Keep, "a.txt").is_err()); // 一致しない
+        assert!(r("/[/x/", Case::Keep, "a.txt").is_err());
+        assert!(r("/a/b/z", Case::Keep, "a.txt").is_err());
+        assert!(r("/a/", Case::Keep, "a.txt").is_ok()); // 置換後が空でもよい（/a// と同じ）
+        assert!(r("a:b", Case::Keep, "a.txt").is_err());
+        assert!(r("/.*/x./", Case::Keep, "a.txt").is_err());
+        assert!(RenameRule::new("/a/b/", "a.txt", Case::Keep).unwrap().reusable());
+        assert!(RenameRule::new("a.txt", "a.txt", Case::Upper).unwrap().reusable());
+        assert!(!RenameRule::new("b.txt", "a.txt", Case::Keep).unwrap().reusable());
+    }
+
+    #[test]
+    fn conflict_by_size_and_rename_for_all() {
+        let d = TempDir::new("cfr");
+        let (s, t) = (d.path("s"), d.path("t"));
+        std::fs::create_dir_all(&s).unwrap();
+        std::fs::create_dir_all(&t).unwrap();
+        write(&s.join("a.txt"), "LONGER");
+        write(&t.join("a.txt"), "x");
+        write(&s.join("b.txt"), "x");
+        write(&t.join("b.txt"), "LONG");
+        let srcs = vec![s.join("a.txt"), s.join("b.txt")];
+        let asked = std::cell::Cell::new(0);
+        // 大きい場合にコピー（以降全て）：a は上書き、b はそのまま。尋ねるのは 1 回
+        let p = run_job(JobKind::Copy, srcs.clone(), Some(t.clone()), |_| {
+            asked.set(asked.get() + 1);
+            Answer::Resolve { res: Resolution::IfLarger, all: true }
+        });
+        assert_eq!((asked.get(), p.skipped), (1, 1));
+        assert_eq!((read(&t.join("a.txt")), read(&t.join("b.txt"))), ("LONGER".into(), "LONG".into()));
+        // 小さい場合にコピー：a は同じ大きさなのでそのまま、b は上書き
+        run_job(JobKind::Copy, srcs.clone(), Some(t.clone()), |_| Answer::Resolve { res: Resolution::IfSmaller, all: true });
+        assert_eq!(read(&t.join("b.txt")), "x");
+        // 正規表現で名前を変えてコピー（以降全て）：尋ねるのは 1 回
+        let rule = RenameRule::new(r"/\.txt$/_old.txt/", "a.txt", Case::Keep).unwrap();
+        asked.set(0);
+        run_job(JobKind::Copy, srcs.clone(), Some(t.clone()), |_| {
+            asked.set(asked.get() + 1);
+            Answer::Rename { rule: rule.clone(), all: true }
+        });
+        assert_eq!(asked.get(), 1);
+        assert_eq!((read(&t.join("a_old.txt")), read(&t.join("b_old.txt"))), ("LONGER".into(), "x".into()));
+        // 作った名前もあるときは、そのファイルについてまた尋ねる
+        asked.set(0);
+        let p = run_job(JobKind::Copy, srcs, Some(t.clone()), |q| {
+            asked.set(asked.get() + 1);
+            if asked.get() == 1 {
+                Answer::Rename { rule: rule.clone(), all: true }
+            } else {
+                assert!(q.dst.ends_with("a_old.txt") || q.dst.ends_with("b_old.txt"), "{:?}", q.dst);
+                Answer::Resolve { res: Resolution::Skip, all: false }
+            }
+        });
+        assert_eq!((asked.get(), p.skipped), (3, 2));
+    }
     // ------------------------------------------------------------ 上書きの確定
 
     #[test]

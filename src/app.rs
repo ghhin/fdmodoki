@@ -41,7 +41,6 @@ enum InputPurpose {
     Mask,
     Command,
     Exec,
-    ConflictRename,
     NewFile,
     FindMark,
     /// クイックアクセスに登録するキー（登録するディレクトリ）
@@ -80,8 +79,10 @@ enum Modal {
     Confirm { title: String, lines: Vec<String>, purpose: ConfirmPurpose, yes: bool },
     Menu { title: String, items: Vec<MenuItem>, sel: usize, purpose: MenuPurpose },
     Message { title: String, lines: Vec<String>, top: usize, error: bool },
-    /// 上書き確認。sel は今選んでいるボタン（conflict_opts の位置）
-    Conflict { q: Question, all: bool, sel: usize },
+    /// 上書き確認。sel は選んでいる決め方（CONFLICT_OPTS の位置）、btn は選んでいるボタン（0:OK 1:以降全てOK 2:キャンセル）
+    Conflict { q: Question, sel: usize, btn: usize },
+    /// 名前を変えてコピーの名前の入力。all は「以降全てOK」から来たか、sel は戻るときの上書き確認の選択
+    RenameCopy { q: Question, all: bool, sel: usize, edit: LineEdit, case: usize },
     /// 属性変更。各属性は Some(ON/OFF) か None（そのまま）
     /// date は新しい更新日時（None は変えない）
     Attr { targets: Vec<PathBuf>, state: [Option<bool>; 4], multi: bool, date: Option<std::time::SystemTime> },
@@ -165,6 +166,8 @@ pub struct App {
     reorder: Vec<Entry>,
     /// マークしたファイルの連続名前変更の残り
     rename_queue: Vec<OsString>,
+    /// 上書き確認で最後に選んだ決め方（次の確認の初期値）
+    conflict_sel: usize,
     /// 書庫の中を一覧中
     arc: Option<ArcView>,
     /// 画像ビューア
@@ -231,6 +234,7 @@ impl App {
             clock_shown: String::new(),
             reorder: Vec::new(),
             rename_queue: Vec::new(),
+            conflict_sel: CONFLICT_SKIP,
             arc: None,
             image: None,
             cfg_stamp: crate::config::stamp(&crate::config::config_path()),
@@ -899,7 +903,7 @@ impl App {
             if matches!(
                 self.modal,
                 Some(Modal::Conflict { .. })
-                    | Some(Modal::Input { purpose: InputPurpose::ConflictRename, .. })
+                    | Some(Modal::RenameCopy { .. })
                     | Some(Modal::Confirm { purpose: ConfirmPurpose::CancelJob, .. })
             ) {
                 self.modal = None;
@@ -933,9 +937,9 @@ impl App {
         }
         if let Some(q) = question {
             if self.modal.is_none() {
-                // 既定はスキップ（Enter で何も壊さない）
-                let sel = conflict_opts(q.same).iter().position(|o| o.0 == 'S').unwrap_or(0);
-                self.modal = Some(Modal::Conflict { q, all: false, sel });
+                // 初めは「同名はコピーしない」（Enter で何も壊さない）。以降は前に選んだもの
+                let sel = if conflict_ok(q.same, self.conflict_sel) { self.conflict_sel } else { CONFLICT_SKIP };
+                self.modal = Some(Modal::Conflict { q, sel, btn: 0 });
             }
         }
         true
@@ -1042,14 +1046,28 @@ impl App {
                         *yes = !*yes;
                     }
                 }
-                Modal::Conflict { q, sel, .. } => {
-                    let n = conflict_opts(q.same).len();
+                Modal::Conflict { q, sel, btn } => {
+                    let n = CONFLICT_OPTS.len();
                     match vk {
-                        VK_LEFT => *sel = (*sel + n - 1) % n,
-                        VK_RIGHT => *sel = (*sel + 1) % n,
+                        // 選べない決め方（同じファイルへの上書き）は飛ばす
+                        VK_UP | VK_DOWN => {
+                            let step = if vk == VK_UP { n - 1 } else { 1 };
+                            let mut i = (*sel + step) % n;
+                            while !conflict_ok(q.same, i) {
+                                i = (i + step) % n;
+                            }
+                            *sel = i;
+                        }
+                        VK_LEFT => *btn = (*btn + 2) % 3,
+                        VK_RIGHT => *btn = (*btn + 1) % 3,
                         _ => {}
                     }
                 }
+                Modal::RenameCopy { edit, case, .. } => match vk {
+                    VK_UP => *case = (*case + CASE_OPTS.len() - 1) % CASE_OPTS.len(),
+                    VK_DOWN => *case = (*case + 1) % CASE_OPTS.len(),
+                    _ => edit.key_vk(vk),
+                },
                 Modal::Message { top, lines, .. } => match vk {
                     VK_UP => *top = top.saturating_sub(1),
                     VK_DOWN => *top = (*top + 1).min(lines.len().saturating_sub(1)),
@@ -2350,7 +2368,7 @@ impl App {
                 },
                 EditResult::Enter => {
                     let text = edit.text();
-                    if !matches!(purpose, InputPurpose::ConflictRename | InputPurpose::AttrDate { .. } | InputPurpose::QuickAdd(_)) {
+                    if !matches!(purpose, InputPurpose::AttrDate { .. } | InputPurpose::QuickAdd(_)) {
                         self.push_hist(hist, &text);
                     }
                     self.input_done(purpose, text);
@@ -2388,52 +2406,51 @@ impl App {
                     self.modal = Some(Modal::Message { title, lines, top, error });
                 }
             }
-            Modal::Conflict { q, all, sel } => {
-                let send = |app: &mut App, a: Answer| {
-                    if let Some(j) = &app.job {
-                        let _ = j.answer_tx.send(a);
-                    }
-                };
-                let opts = conflict_opts(q.same);
-                // Enter は選んでいるボタン、Tab は次のボタンへ
+            Modal::Conflict { q, sel, btn } => {
+                // Enter は選んでいるボタン。Y:OK A:以降全てOK C/Esc:キャンセル、決め方の文字で選ぶ
                 let c = match c {
-                    '\r' => opts[sel.min(opts.len() - 1)].0,
+                    '\r' => ['Y', 'A', 'C'][btn.min(2)],
                     '\t' => {
-                        self.modal = Some(Modal::Conflict { sel: (sel + 1) % opts.len(), q, all });
+                        self.modal = Some(Modal::Conflict { q, sel, btn: (btn + 1) % 3 });
                         return Outcome::None;
                     }
+                    '\x1b' => 'C',
                     c => c.to_ascii_uppercase(),
                 };
-                // 同じファイル（上書きできない）のときは O / U を受け付けない
-                if !opts.iter().any(|o| o.0 == c) && !matches!(c, 'A' | '\x1b') {
-                    self.modal = Some(Modal::Conflict { q, all, sel });
-                    return Outcome::None;
-                }
-                match c.to_ascii_lowercase() {
-                    'o' => send(self, Answer::Resolve { res: Resolution::Overwrite, all }),
-                    'u' => send(self, Answer::Resolve { res: Resolution::IfNewer, all }),
-                    's' => send(self, Answer::Resolve { res: Resolution::Skip, all }),
-                    'a' => self.modal = Some(Modal::Conflict { q, all: !all, sel }),
-                    'r' => {
-                        let name = q.dst.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-                        let pos = name.rfind('.').filter(|i| *i > 0).map(|i| name[..i].chars().count()).unwrap_or(name.chars().count());
-                        let edit = LineEdit::new(&name, vec![]).with_pos(pos);
-                        self.modal = Some(Modal::Input {
-                            title: "名前を変えてコピー".into(),
-                            hint: "新しい名前:".into(),
-                            edit,
-                            purpose: InputPurpose::ConflictRename,
-                            hist: Hist::Name,
-                        });
+                match c {
+                    'Y' | 'A' => self.conflict_done(q, sel, c == 'A'),
+                    'C' => {
+                        if let Some(j) = &self.job {
+                            let _ = j.answer_tx.send(Answer::Abort);
+                        }
                     }
-                    '\x1b' => {
-                        send(self, Answer::Abort);
+                    c => {
+                        let sel = match CONFLICT_OPTS.iter().position(|o| o.0 == c) {
+                            Some(i) if conflict_ok(q.same, i) => i,
+                            _ => sel,
+                        };
+                        self.modal = Some(Modal::Conflict { q, sel, btn });
                     }
-                    _ => self.modal = Some(Modal::Conflict { q, all, sel }),
                 }
             }
-        }
-        Outcome::None
+            Modal::RenameCopy { q, all, sel, mut edit, case } => match edit.key_char(c) {
+                EditResult::None => self.modal = Some(Modal::RenameCopy { q, all, sel, edit, case }),
+                // 上書き確認へ戻る
+                EditResult::Cancel => self.modal = Some(Modal::Conflict { q, sel, btn: if all { 1 } else { 0 } }),
+                EditResult::Enter => {
+                    let orig = file_name_of(&q.dst);
+                    match rename_rule(&edit.text(), &orig, case) {
+                        Ok((rule, _)) => {
+                            if let Some(j) = &self.job {
+                                let _ = j.answer_tx.send(Answer::Rename { rule, all });
+                            }
+                        }
+                        // 誤りは入力欄の下に出ているので、そのまま直してもらう
+                        Err(_) => self.modal = Some(Modal::RenameCopy { q, all, sel, edit, case }),
+                    }
+                }
+            },
+        }        Outcome::None
     }
 
     /// 入力欄の Tab 補完。パスを入れる欄ではディレクトリ、コマンドラインではファイルも候補にする
@@ -2672,11 +2689,30 @@ impl App {
                     self.set_error(format!("{}: {}", target, e));
                 }
             }
-            InputPurpose::ConflictRename => {
-                if let Some(j) = &self.job {
-                    let _ = j.answer_tx.send(Answer::Rename(text));
-                }
+
+        }
+    }
+
+    /// 上書き確認で OK / 以降全てOK を押した
+    fn conflict_done(&mut self, q: Question, sel: usize, all: bool) {
+        self.conflict_sel = sel;
+        let res = match CONFLICT_OPTS[sel].0 {
+            'U' => Resolution::IfNewer,
+            'B' => Resolution::IfLarger,
+            'S' => Resolution::IfSmaller,
+            'O' => Resolution::Overwrite,
+            'N' => Resolution::Skip,
+            _ => {
+                // 名前を変えてコピー：名前を入れてもらう（拡張子の前にカーソル）
+                let name = file_name_of(&q.dst);
+                let pos = name.rfind('.').filter(|i| *i > 0).map(|i| name[..i].chars().count()).unwrap_or(name.chars().count());
+                let edit = LineEdit::new(&name, vec![]).with_pos(pos);
+                self.modal = Some(Modal::RenameCopy { q, all, sel, edit, case: 0 });
+                return;
             }
+        };
+        if let Some(j) = &self.job {
+            let _ = j.answer_tx.send(Answer::Resolve { res, all });
         }
     }
 
@@ -3173,6 +3209,7 @@ impl App {
     fn draw_modal(&mut self, g: &mut Grid) {
         let cols = g.cols;
         let rows = g.rows;
+        let job_label = self.job.as_ref().map(|j| j.kind.label()).unwrap_or("コピー");
         let Some(m) = self.modal.as_mut() else { return };
         match m {
             Modal::Input { title, hint, edit, .. } => {
@@ -3270,43 +3307,116 @@ impl App {
                 let help = if *multi { "R/H/S/A: ON→OFF→そのまま  D:日時  Enter:実行  Esc:取消" } else { "R/H/S/A: 切替  D:日時  Enter:実行  Esc:取消" };
                 g.put(x + 2, y + h - 2, help, attr::DIM, iw);
             }
-            Modal::Conflict { q, all, sel } => {
-                let w = (cols - 4).min(80);
-                let h = 10;
+            Modal::Conflict { q, sel, btn } => {
+                let w = (cols - 4).min(64);
+                let h = 18;
                 let x = (cols - w) / 2;
                 let y = rows.saturating_sub(h) / 2;
-                g.frame(x, y, w, h, attr::DIALOG, "上書き確認");
+                g.frame(x, y, w, h, attr::DIALOG, &format!("同名のファイル（{}）", job_label));
                 let iw = w - 4;
-                g.put(x + 2, y + 1, if q.same { "コピー元と同じファイルです（上書きできません）:" } else { "同じ名前のファイルがあります:" }, if q.same { attr::DIALOG_HI } else { attr::DIALOG }, iw);
-                g.put(x + 2, y + 2, &truncate_left(&disp_path(&q.dst), iw), attr::DIALOG_HI, iw);
-                let newer = q.src_info.modified > q.dst_info.modified;
-                let line = |label: &str, i: &crate::ops::FileInfo, hi: bool| {
-                    (format!("{} {:>16} バイト  {}", label, fsutil::commas(i.size), fsutil::fmt_time_long(i.modified)), hi)
+                let name = file_name_of(&q.dst);
+                if q.same {
+                    g.put(x + 2, y + 1, &format!("コピー元と同じファイルです（上書きできません）: {}", name), attr::DIALOG_HI, iw);
+                } else {
+                    g.put(x + 2, y + 1, &format!("コピー先に '{}' ファイルがあります", name), attr::DIALOG, iw);
+                }
+                // 日時・サイズ。新しい方・大きい方を強調する
+                g.put(x + 12, y + 2, "更新日時", attr::DIALOG, iw);
+                g.put(x + 45, y + 2, "サイズ", attr::DIALOG, iw.saturating_sub(43));
+                let row = |g: &mut Grid, yy: usize, label: &str, i: &crate::ops::FileInfo, o: &crate::ops::FileInfo| {
+                    g.put(x + 2, yy, label, attr::DIALOG, 10);
+                    let a = |hi: bool| if hi { attr::DIALOG_HI } else { attr::DIALOG };
+                    g.put(x + 12, yy, fsutil::fmt_time_long(i.modified).trim(), a(i.modified > o.modified), 21);
+                    g.put(x + 35, yy, &format!("{:>15} バイト", fsutil::commas(i.size)), a(i.size > o.size), iw.saturating_sub(33));
                 };
-                let (l1, h1) = line("元  :", &q.src_info, newer);
-                let (l2, h2) = line("既存:", &q.dst_info, !newer);
-                g.put(x + 2, y + 3, &l1, if h1 { attr::DIALOG_HI } else { attr::DIALOG }, iw);
-                g.put(x + 2, y + 4, &l2, if h2 { attr::DIALOG_HI } else { attr::DIALOG }, iw);
-                let opts = conflict_opts(q.same);
-                let buttons: Vec<(String, bool)> = opts.iter().enumerate().map(|(i, o)| (format!(" [{}]{} ", o.0, o.1), i == *sel)).collect();
-                let buttons: Vec<(&str, bool)> = buttons.iter().map(|(s, b)| (s.as_str(), *b)).collect();
-                draw_buttons(g, x, w, y + 6, &buttons);
-                g.put(x + 2, y + 7, &format!("[A]以降すべてに適用: {}    [Esc]中止", if *all { "■ ON" } else { "□ OFF" }), attr::DIALOG, iw);
-                g.put(x + 2, y + 8, "←→:選択  Enter:決定（文字キーでも選べます）", attr::DIM, iw);
+                row(g, y + 3, "コピー元", &q.src_info, &q.dst_info);
+                g.put(x + 18, y + 4, "↓", attr::DIALOG_HI, 2);
+                row(g, y + 5, "コピー先", &q.dst_info, &q.src_info);
+                for (i, (k, label)) in CONFLICT_OPTS.iter().enumerate() {
+                    let ok = conflict_ok(q.same, i);
+                    let a = if !ok { attr::DIM } else if i == *sel { attr::DIALOG_HI } else { attr::DIALOG };
+                    let dot = if i == *sel { "●" } else { "○" };
+                    g.put(x + 6, y + 7 + i, &format!("{} {}({})", dot, label, k), a, iw - 4);
+                }
+                g.put(x + 2, y + 14, &format!("{}の仕方を選んで下さい", job_label), attr::DIALOG, iw);
+                let labels = [" OK(Y) ", " 以降全てOK(A) ", " キャンセル(C) "];
+                let buttons: Vec<(&str, bool)> = labels.iter().enumerate().map(|(i, s)| (*s, i == *btn)).collect();
+                draw_buttons(g, x, w, y + 15, &buttons);
+                g.put(x + 2, y + 16, "↑↓:仕方  ←→:ボタン  Enter:決定  Esc:中止", attr::DIM, iw);
+            }
+            Modal::RenameCopy { q, all, edit, case, .. } => {
+                let w = (cols - 4).min(70);
+                let h = 14;
+                let x = (cols - w) / 2;
+                let y = rows.saturating_sub(h) / 2;
+                g.frame(x, y, w, h, attr::DIALOG, &format!("名前を変えて{}", job_label));
+                let iw = w - 4;
+                let orig = file_name_of(&q.dst);
+                g.put(x + 2, y + 1, &orig, attr::DIALOG_HI, iw);
+                g.put(x + 2, y + 2, "新しい名前を入力して下さい（/正規表現/置換後/ でも指定できます）", attr::DIALOG, iw);
+                edit.draw(g, x + 2, y + 3, iw);
+                for (i, label) in CASE_OPTS.iter().enumerate() {
+                    let (dot, a) = if i == *case { ("●", attr::DIALOG_HI) } else { ("○", attr::DIALOG) };
+                    g.put(x + 4, y + 5 + i, &format!("{} {}", dot, label), a, iw - 2);
+                }
+                // 作られる名前（誤りがあればその理由）
+                match rename_rule(&edit.text(), &orig, *case) {
+                    Ok((rule, n)) => {
+                        g.put(x + 2, y + 9, &format!("→ {}", n), attr::DIALOG_HI, iw);
+                        let note = if !*all {
+                            "例: /\\.txt$/_old.txt/   /^/copy_/   /a/b/g（全部）  /a/b/i（大小無視）"
+                        } else if rule.reusable() {
+                            "以降の同名のファイルにも同じ決め方で名前を付けます"
+                        } else {
+                            "※ この名前はこのファイルだけ。以降にも使うには /正規表現/置換後/ で"
+                        };
+                        g.put(x + 2, y + 10, note, attr::DIM, iw);
+                    }
+                    Err(e) => {
+                        g.put(x + 2, y + 9, &e, attr::ERROR, iw);
+                    }
+                };
+                g.put(x + 2, y + 12, "Enter:OK  Esc:戻る  ↑↓:大文字・小文字", attr::DIM, iw);
             }
         }
     }
 }
 
-/// 上書き確認のボタン（キー, 名前）。コピー元と同じファイルのときは上書きできない
-fn conflict_opts(same: bool) -> &'static [(char, &'static str)] {
-    if same {
-        &[('S', "スキップ"), ('R', "名前変更")]
-    } else {
-        &[('O', "上書き"), ('U', "新しければ上書き"), ('S', "スキップ"), ('R', "名前変更")]
-    }
+/// 上書き確認の決め方（キー, 名前）
+const CONFLICT_OPTS: [(char, &str); 6] = [
+    ('U', "新しい日付をコピー"),
+    ('B', "サイズが大きい場合にコピー"),
+    ('S', "サイズが小さい場合にコピー"),
+    ('R', "名前を変えてコピー"),
+    ('O', "上書きコピー"),
+    ('N', "同名はコピーしない"),
+];
+const CONFLICT_RENAME: usize = 3;
+const CONFLICT_SKIP: usize = 5;
+
+/// 選べる決め方か。コピー元と同じファイルには上書きできないので名前変更とスキップだけ
+fn conflict_ok(same: bool, i: usize) -> bool {
+    !same || i == CONFLICT_RENAME || i == CONFLICT_SKIP
 }
 
+/// 名前を変えてコピーの大文字・小文字
+const CASE_OPTS: [&str; 4] = ["名前を変更", "半角英字を大文字に", "半角英字を小文字に", "半角英字の頭文字のみ大文字に"];
+
+/// 入力から名前の決め方を作り、元の名前に当てた結果も返す
+fn rename_rule(text: &str, orig: &str, case: usize) -> Result<(crate::ops::RenameRule, String), String> {
+    use crate::ops::Case;
+    let case = [Case::Keep, Case::Upper, Case::Lower, Case::Capital][case.min(3)];
+    let rule = crate::ops::RenameRule::new(text, orig, case)?;
+    let n = rule.apply(orig)?;
+    if n == orig {
+        return Err("名前が変わっていません".into());
+    }
+    Ok((rule, n))
+}
+
+fn file_name_of(p: &Path) -> String {
+    p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
+}
 /// ダイアログのボタンを 1 行に中央寄せで並べる。選んでいるボタンはカーソル色で塗る
 fn draw_buttons(g: &mut Grid, x: usize, w: usize, y: usize, buttons: &[(&str, bool)]) {
     let total: usize = buttons.iter().map(|(s, _)| str_width(s)).sum::<usize>() + 2 * buttons.len().saturating_sub(1);
@@ -4053,23 +4163,50 @@ mod tests {
         wait_job(&mut app);
         assert!(!f.exists());
 
-        // 上書き確認：既定はスキップ。→ で名前変更を選んで Enter
+        // 上書き確認：初めは「同名はコピーしない」、OK ボタンを選んでいる
         let info = || crate::ops::FileInfo { size: 1, modified: None };
         let q = crate::ops::Question { src: t.0.join("a.txt"), dst: t.0.join("c.md"), src_info: info(), dst_info: info(), same: false };
-        app.modal = Some(Modal::Conflict { q: q.clone(), all: false, sel: 2 });
-        assert_eq!(attr_of(&mut app, "[S]スキップ"), Some(attr::CURSOR));
-        assert_eq!(attr_of(&mut app, "[O]上書き"), Some(attr::DIALOG));
+        app.modal = Some(Modal::Conflict { q: q.clone(), sel: CONFLICT_SKIP, btn: 0 });
+        assert_eq!(attr_of(&mut app, "● 同名はコピーしない(N)"), Some(attr::DIALOG_HI));
+        assert_eq!(attr_of(&mut app, "OK(Y)"), Some(attr::CURSOR));
+        // ↑ で上の決め方、文字キーでも選べる。→ でボタンを移す
+        press(&mut app, VK_UP, false, false, None);
+        assert_eq!(attr_of(&mut app, "● 上書きコピー(O)"), Some(attr::DIALOG_HI));
+        app.on_char('b');
+        assert_eq!(attr_of(&mut app, "● サイズが大きい場合にコピー(B)"), Some(attr::DIALOG_HI));
         press(&mut app, VK_RIGHT, false, false, None);
-        assert_eq!(attr_of(&mut app, "[R]名前変更"), Some(attr::CURSOR));
+        assert_eq!(attr_of(&mut app, "以降全てOK(A)"), Some(attr::CURSOR));
+        // 名前を変えてコピーを選んで Enter：名前の入力へ。Esc で戻る
+        app.on_char('r');
+        press(&mut app, VK_LEFT, false, false, None);
         app.on_char('\r');
-        assert!(matches!(app.modal, Some(Modal::Input { purpose: InputPurpose::ConflictRename, .. })));
-        // 同じファイルのときは O / U を出さず、受け付けない
-        app.modal = Some(Modal::Conflict { q: crate::ops::Question { same: true, ..q }, all: false, sel: 0 });
-        assert_eq!(attr_of(&mut app, "[O]上書き"), None);
+        assert!(matches!(app.modal, Some(Modal::RenameCopy { all: false, .. })));
+        assert_eq!(app.conflict_sel, CONFLICT_RENAME);
+        app.on_char('\x15'); // Ctrl+U で消して正規表現を打つ
+        for c in "/\\.md$/_old.md/".chars() {
+            app.on_char(c);
+        }
+        assert!(attr_of(&mut app, "→ c_old.md").is_some());
+        press(&mut app, VK_DOWN, false, false, None);
+        assert!(attr_of(&mut app, "→ C_OLD.MD").is_some());
+        // 誤った正規表現では閉じない
+        app.on_char('\x15');
+        for c in "/[/x/".chars() {
+            app.on_char(c);
+        }
+        assert!(attr_of(&mut app, "正規表現の誤り").is_some());
+        app.on_char('\r');
+        assert!(matches!(app.modal, Some(Modal::RenameCopy { .. })));
+        app.on_char('\x1b');
+        assert!(matches!(app.modal, Some(Modal::Conflict { sel: CONFLICT_RENAME, .. })));
+        // 同じファイルのときは上書きの仕方を選べない
+        app.modal = Some(Modal::Conflict { q: crate::ops::Question { same: true, ..q }, sel: CONFLICT_SKIP, btn: 0 });
+        assert_eq!(attr_of(&mut app, "○ 上書きコピー(O)"), Some(attr::DIM));
         app.on_char('o');
-        assert!(matches!(app.modal, Some(Modal::Conflict { .. })));
+        assert!(matches!(app.modal, Some(Modal::Conflict { sel: CONFLICT_SKIP, .. })));
+        press(&mut app, VK_UP, false, false, None);
+        assert!(matches!(app.modal, Some(Modal::Conflict { sel: CONFLICT_RENAME, .. })));
     }
-
     fn wait_job(app: &mut App) {
         let t0 = std::time::Instant::now();
         while app.job.is_some() {
