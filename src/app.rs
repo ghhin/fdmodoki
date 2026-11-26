@@ -2840,6 +2840,7 @@ impl App {
             (attr::DIR, self.cfg.color_dir),
             (attr::FILE, self.cfg.color_file),
             (attr::EXEC, self.cfg.color_exec),
+            (attr::VIEW, self.cfg.color_view),
             (attr::ATTR_S, self.cfg.color_system),
             (attr::ATTR_H, self.cfg.color_hidden),
             (attr::ATTR_R, self.cfg.color_readonly),
@@ -4328,6 +4329,21 @@ mod tests {
         assert_eq!(crate::grid::PALETTE[attr::ATTR_S as usize].0, 0xFF00FF);
         assert_eq!(crate::grid::PALETTE[attr::ATTR_H as usize].0, 0x0000FF);
         assert_eq!(crate::grid::PALETTE[attr::ATTR_R as usize].0, 0x00FF00);
+    }
+
+    #[test]
+    fn viewer_text_color() {
+        let (_t, mut app) = setup("viewcolor");
+        app.cfg.color_view = 0x123456;
+        goto(&mut app, "a.txt");
+        key(&mut app, 'v');
+        assert!(app.viewer.is_some());
+        let mut g = Grid::new(80, 10);
+        app.draw(&mut g);
+        // 本文（2 行目の "hello"）はビューアの色
+        assert_eq!(g.cells[g.cols].ch, 'h');
+        assert_eq!(g.cells[g.cols].attr, attr::VIEW);
+        assert_eq!(crate::grid::color(attr::VIEW).0, 0x123456);
     }
 
     #[test]

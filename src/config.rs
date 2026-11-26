@@ -47,6 +47,8 @@ pub struct Config {
     pub color_system: u32,
     pub color_hidden: u32,
     pub color_readonly: u32,
+    /// テキストビューアの文字色
+    pub color_view: u32,
     /// ホームディレクトリ（Ctrl+Home で移動。空ならルートへ）
     pub home_dir: String,
     /// 起動時にホームディレクトリから始める（false なら前回終了時の場所）
@@ -95,6 +97,7 @@ impl Default for Config {
             color_system: 0xFF00FF,
             color_hidden: 0x0000FF,
             color_readonly: 0x00FF00,
+            color_view: 0xC0C0C0,
             home_dir: String::new(),
             start_in_home: false,
             media_play: true,
@@ -153,6 +156,7 @@ const ITEMS: &[(&str, &str)] = &[
     ("color_system", ""),
     ("color_hidden", ""),
     ("color_readonly", ""),
+    ("color_view", "; テキストビューアの文字色 (R,G,B か #RRGGBB)"),
 ];
 
 const QUICK_NOTE: &str = "; クイックアクセス：quick_キー=ディレクトリ（キーは英数字 1 文字）";
@@ -357,6 +361,7 @@ impl Config {
             "color_system" => self.color_system = parse_rgb(v)?,
             "color_hidden" => self.color_hidden = parse_rgb(v)?,
             "color_readonly" => self.color_readonly = parse_rgb(v)?,
+            "color_view" => self.color_view = parse_rgb(v)?,
             "quick" => {
                 if !v.is_empty() && !self.quick_dirs.iter().any(|d| d.eq_ignore_ascii_case(v)) {
                     self.quick_dirs.push(v.to_string());
@@ -417,6 +422,7 @@ impl Config {
             "color_system" => rgb_text(self.color_system),
             "color_hidden" => rgb_text(self.color_hidden),
             "color_readonly" => rgb_text(self.color_readonly),
+            "color_view" => rgb_text(self.color_view),
             k => return self.quick.get(&quick_key(k)?).cloned(),
         })
     }
@@ -706,9 +712,10 @@ mod tests {
         let mut c = c;
         c.color_readonly = 0x102030;
         c.color_exec = 0x405060;
+        c.color_view = 0xFFFFFF;
         c.save_to(&p);
         let text = std::fs::read_to_string(&p).unwrap();
-        assert!(text.contains("color_file=#a0B0c0") && text.contains("color_readonly=16,32,48") && text.contains("color_exec=64,80,96"), "{text}");
+        assert!(text.contains("color_file=#a0B0c0") && text.contains("color_readonly=16,32,48") && text.contains("color_exec=64,80,96") && text.contains("color_view=255,255,255"), "{text}");
         assert_eq!(Config::load_from(&p).color_readonly, 0x102030);
     }
 

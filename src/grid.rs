@@ -41,10 +41,12 @@ pub mod attr {
     pub const ATTR_R: Attr = 22;
     /// 一覧：ファイル（属性の付いていない、実行ファイル以外）。他の場所の NORMAL とは別に色を変えられる
     pub const FILE: Attr = 23;
+    /// テキストビューアの本文
+    pub const VIEW: Attr = 24;
 }
 
 /// (前景色, 背景色) を 0xRRGGBB で
-pub const PALETTE: [(u32, u32); 24] = [
+pub const PALETTE: [(u32, u32); 25] = [
     (0xC0C0C0, 0x000000), // NORMAL
     (0x40E0FF, 0x000000), // DIR
     (0x707070, 0x000000), // HIDDEN
@@ -69,6 +71,7 @@ pub const PALETTE: [(u32, u32); 24] = [
     (0x0000FF, 0x000000), // ATTR_H
     (0x00FF00, 0x000000), // ATTR_R
     (0xC0C0C0, 0x000000), // FILE
+    (0xC0C0C0, 0x000000), // VIEW
 ];
 
 /// 設定で変えた文字色（u32::MAX なら PALETTE のまま）

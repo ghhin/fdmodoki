@@ -407,7 +407,7 @@ impl Viewer {
 }
 
 fn draw_line_scrolled(g: &mut Grid, y: usize, line: &str, left: usize, cols: usize) {
-    g.put(0, y, &visible_text(line, left, cols), attr::NORMAL, cols);
+    g.put(0, y, &visible_text(line, left, cols), attr::VIEW, cols);
 }
 
 /// 行のうち、横位置 `left` から幅 `cols` に見える部分（タブは 8 桁ごとに展開）。
