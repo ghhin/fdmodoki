@@ -652,3 +652,22 @@ mod tests {
         assert_eq!(human(1536), "1.5K");
     }
 }
+
+/// ネットワーク上（ネットワークドライブ・UNC パス）か。ここはごみ箱が使えない
+pub fn is_remote(p: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetVolumePathNameW};
+    const DRIVE_REMOTE: u32 = 4;
+    let s = p.as_os_str().to_string_lossy();
+    if s.starts_with(r"\\?\UNC\") || (s.starts_with(r"\\") && !s.starts_with(r"\\?\") && !s.starts_with(r"\\.\")) {
+        return true;
+    }
+    let w: Vec<u16> = p.as_os_str().encode_wide().chain([0]).collect();
+    let mut root = [0u16; 1024];
+    unsafe {
+        if GetVolumePathNameW(w.as_ptr(), root.as_mut_ptr(), root.len() as u32) == 0 {
+            return false;
+        }
+        GetDriveTypeW(root.as_ptr()) == DRIVE_REMOTE
+    }
+}

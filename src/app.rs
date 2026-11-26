@@ -1945,13 +1945,20 @@ impl App {
         if t.is_empty() {
             return;
         }
-        let recycle = self.cfg.delete_recycle;
+        // ネットワーク上のものはごみ箱が使えないので完全に削除する
+        let remote = self.cfg.delete_recycle && t.iter().any(|p| fsutil::is_remote(p));
+        let recycle = self.cfg.delete_recycle && !remote;
         let head = if recycle {
             format!("次の {} 項目をごみ箱へ移します", t.len())
         } else {
             format!("次の {} 項目を完全に削除します（ごみ箱には入らず、元に戻せません）", t.len())
         };
-        let mut lines = vec![head, String::new()];
+        let mut lines = Vec::new();
+        if remote {
+            lines.push("ネットワークドライブのためごみ箱に移動できません".into());
+        }
+        lines.push(head);
+        lines.push(String::new());
         for p in t.iter().take(8) {
             let dir = if p.is_dir() { "\\ （中身もすべて）" } else { "" };
             lines.push(format!("  {}{}", p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(), dir));
@@ -2757,7 +2764,9 @@ impl App {
         match purpose {
             ConfirmPurpose::Quit => return Outcome::Quit,
             ConfirmPurpose::Delete(t) => {
-                let kind = if self.cfg.delete_recycle { JobKind::Recycle } else { JobKind::Delete };
+                // 全部ネットワーク上（ごみ箱が使えない）なら初めから完全な削除にする（完了の表示も「削除」）
+                let recycle = self.cfg.delete_recycle && !t.iter().all(|p| fsutil::is_remote(p));
+                let kind = if recycle { JobKind::Recycle } else { JobKind::Delete };
                 self.start_job(kind, t, None, None)
             }
             ConfirmPurpose::CreateDest { kind, sources, dest, sel } => match std::fs::create_dir_all(&dest) {
@@ -4781,6 +4790,21 @@ mod tests {
         assert!(screen(&mut app).lines().next().unwrap().contains(&now[..5]));
         app.cfg.clock = String::new();
         assert_eq!(app.clock_text(), "");
+    }
+
+    /// ネットワークドライブのものは、ごみ箱に移動できないので完全に削除すると確認に出す（FDMODOKI_TEST_NETDRIVE='Z:' のときだけ）
+    #[test]
+    fn delete_on_network_drive_says_not_recycled() {
+        let Ok(drv) = std::env::var("FDMODOKI_TEST_NETDRIVE") else {
+            eprintln!("省略: FDMODOKI_TEST_NETDRIVE が未設定");
+            return;
+        };
+        let (_t, mut app) = setup("netdel");
+        assert!(app.cfg.delete_recycle);
+        app.confirm_delete(vec![PathBuf::from(format!("{}\\nothing-here.txt", drv.trim_end_matches('\\')))], "削除");
+        assert!(attr_of(&mut app, "ネットワークドライブのためごみ箱に移動できません").is_some());
+        assert!(attr_of(&mut app, "完全に削除します").is_some());
+        assert_eq!(attr_of(&mut app, "[N] いいえ"), Some(attr::CURSOR));
     }
 
     /// ネットワークドライブ上では Shift+Ctrl+C で UNC パスも選べる（FDMODOKI_TEST_NETDRIVE='Z:' のときだけ）

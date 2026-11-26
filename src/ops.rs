@@ -792,8 +792,9 @@ impl Worker {
             if self.cancelled() {
                 return;
             }
-            if self.kind == JobKind::Recycle {
-                files += 1; // ごみ箱へは選んだ項目ごとに移す
+            // ごみ箱へは選んだ項目ごとに移す（ネットワーク上のものは完全に削除するので中身も数える）
+            if self.kind == JobKind::Recycle && !crate::fsutil::is_remote(s) {
+                files += 1;
                 continue;
             }
             self.count_tree(s, &mut files, &mut bytes);
@@ -867,7 +868,7 @@ impl Worker {
                             self.count_tree(&e.path(), files, bytes);
                         }
                     }
-                    if self.kind == JobKind::Delete {
+                    if matches!(self.kind, JobKind::Delete | JobKind::Recycle) {
                         *files += 1; // ディレクトリ自体も削除対象
                     }
                 }
@@ -1491,10 +1492,14 @@ impl Worker {
 
     // ---------------------------------------------------------------- recycle
 
-    /// ごみ箱へ移す。ごみ箱に入らないもの（ネットワークドライブ・大きすぎるなど）は消さずに失敗にする
+    /// ごみ箱へ移す。ネットワーク上のもの（ごみ箱が無い）は完全に削除する（確認ダイアログでその旨を出している）。
+    /// ほかにごみ箱に入らないもの（大きすぎるなど）は、黙って完全に消さないよう消さずに失敗にする
     fn recycle(&mut self, p: &Path) -> Flow {
         if self.cancelled() {
             return Flow::Abort;
+        }
+        if crate::fsutil::is_remote(p) {
+            return self.delete(p);
         }
         match probe(p) {
             Ok(Some(_)) => {}
@@ -1516,7 +1521,7 @@ impl Worker {
             recycle::Recycled::Done if gone => self.item_ok(1, bytes),
             recycle::Recycled::Done => self.item_fail(format!("{}: ごみ箱へ移せません", disp_path(p))),
             recycle::Recycled::NotRecyclable => self.item_fail(format!(
-                "{}: ごみ箱に入らないので削除しませんでした（ネットワークドライブ・大きすぎるなど。完全に消すには設定 delete_recycle=false）",
+                "{}: ごみ箱に入らないので削除しませんでした（大きすぎるなど。完全に消すには設定 delete_recycle=false）",
                 disp_path(p)
             )),
             recycle::Recycled::Failed(m) => self.item_fail(format!("{}: ごみ箱へ移せません: {}", disp_path(p), m)),
@@ -1722,20 +1727,23 @@ mod tests {
         assert!(!f.exists() && !d.path("sub").exists());
     }
 
-    /// ごみ箱の無いネットワークドライブでは消さない（黙って完全に消さない）。FDMODOKI_TEST_NETDRIVE='Z:' のときだけ
+    /// ごみ箱の無いネットワークドライブでは完全に削除する（確認ダイアログでその旨を出す）。FDMODOKI_TEST_NETDRIVE='Z:' のときだけ
     #[test]
-    fn recycle_refuses_on_network_drive() {
+    fn recycle_deletes_on_network_drive() {
         let Ok(drv) = std::env::var("FDMODOKI_TEST_NETDRIVE") else {
             eprintln!("省略: FDMODOKI_TEST_NETDRIVE が未設定");
             return;
         };
         let d = TempDir::new_in(&PathBuf::from(format!("{}\\", drv.trim_end_matches('\\'))), "rcynet");
-        let f = d.path("keep.txt");
-        write(&f, "keep");
-        let p = run_job(JobKind::Recycle, vec![f.clone()], None, overwrite);
-        assert_eq!((p.ok_files, p.failed), (0, 1));
-        assert!(p.errors[0].contains("ごみ箱に入らない"), "{:?}", p.errors);
-        assert_eq!(read(&f), "keep");
+        assert!(crate::fsutil::is_remote(&d.0));
+        let f = d.path("del.txt");
+        write(&f, "x");
+        std::fs::create_dir_all(d.path("sub")).unwrap();
+        write(&d.path("sub").join("y.txt"), "y");
+        let p = run_job(JobKind::Recycle, vec![f.clone(), d.path("sub")], None, overwrite);
+        // ファイル 1 + ディレクトリの中身 1 + ディレクトリ 1
+        assert_eq!((p.ok_files, p.failed, p.total_files), (3, 0, 3), "{:?}", p.errors);
+        assert!(!f.exists() && !d.path("sub").exists());
     }
 
     #[test]
