@@ -785,9 +785,8 @@ fn title_visible(strip: &RECT, work: &RECT, dpi: u32) -> bool {
 /// 出せればその画面の DPI を返す。その位置に画面が無い（外したモニタなど）なら None
 fn saved_position_dpi(x: i32, y: i32, w96: i32, sys_dpi: u32) -> Option<u32> {
     unsafe {
-        let w = if w96 > 200 { w96 * sys_dpi as i32 / 96 } else { 600 };
-        let strip = RECT { left: x, top: y, right: x + w, bottom: y + 40 * sys_dpi as i32 / 96 };
-        let mon = MonitorFromRect(&strip, MONITOR_DEFAULTTONULL);
+        // どの画面かを探すのはシステムの DPI で見積もった領域で
+        let mon = MonitorFromRect(&title_strip(x, y, w96, sys_dpi), MONITOR_DEFAULTTONULL);
         if mon.is_null() {
             return None;
         }
@@ -798,8 +797,15 @@ fn saved_position_dpi(x: i32, y: i32, w96: i32, sys_dpi: u32) -> Option<u32> {
         }
         let (mut dx, mut dy) = (0u32, 0u32);
         let dpi = if GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) == 0 && dy >= 96 { dy } else { sys_dpi };
-        title_visible(&strip, &mi.rcWork, dpi).then_some(dpi)
+        // 見えているかは、その画面の DPI で作り直した領域で調べる（倍率の違う画面でも同じ尺度で比べる）
+        title_visible(&title_strip(x, y, w96, dpi), &mi.rcWork, dpi).then_some(dpi)
     }
+}
+
+/// 位置 (x, y) に出したときのタイトルバーのあたり（幅はウィンドウの幅、高さ 40 ピクセル。どちらも dpi に合わせる）
+fn title_strip(x: i32, y: i32, w96: i32, dpi: u32) -> RECT {
+    let w = if w96 > 200 { w96 } else { 600 } * dpi as i32 / 96;
+    RECT { left: x, top: y, right: x + w, bottom: y + 40 * dpi as i32 / 96 }
 }
 
 /// exe に埋め込んだアイコン（build.rs で assets/fdmodoki.ico から）。small なら 16x16 用。
@@ -922,6 +928,17 @@ mod tests {
         assert!(!title_visible(&rc(100, -30, 1100, 10), &work, 96));
         // 左のモニタ（負の座標）
         assert!(title_visible(&rc(-1800, 50, -800, 90), &rc(-1920, 0, 0, 1040), 96));
+    }
+
+    #[test]
+    fn title_strip_follows_monitor_dpi() {
+        // 250 % の画面（DPI 240）の中ほど。その画面の DPI で作った領域なら見えていると判定する
+        let work = rc(1920, 0, 1920 + 3840, 2160 - 96);
+        for dpi in [96, 120, 144, 192, 240, 288] {
+            assert!(title_visible(&title_strip(2500, 300, 1000, dpi), &work, dpi), "dpi {}", dpi);
+        }
+        let s = title_strip(0, 0, 1000, 240);
+        assert_eq!((s.right, s.bottom), (2500, 100));
     }
 
     #[test]
