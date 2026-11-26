@@ -76,10 +76,12 @@ const NO_KEY: char = '\0';
 
 enum Modal {
     Input { title: String, hint: String, edit: LineEdit, purpose: InputPurpose, hist: Hist },
-    Confirm { title: String, lines: Vec<String>, purpose: ConfirmPurpose },
+    /// はい / いいえ の確認。yes は今選んでいるボタン（Enter で決定、←→ / Tab で切り替え）
+    Confirm { title: String, lines: Vec<String>, purpose: ConfirmPurpose, yes: bool },
     Menu { title: String, items: Vec<MenuItem>, sel: usize, purpose: MenuPurpose },
     Message { title: String, lines: Vec<String>, top: usize, error: bool },
-    Conflict { q: Question, all: bool },
+    /// 上書き確認。sel は今選んでいるボタン（conflict_opts の位置）
+    Conflict { q: Question, all: bool, sel: usize },
     /// 属性変更。各属性は Some(ON/OFF) か None（そのまま）
     /// date は新しい更新日時（None は変えない）
     Attr { targets: Vec<PathBuf>, state: [Option<bool>; 4], multi: bool, date: Option<std::time::SystemTime> },
@@ -931,7 +933,9 @@ impl App {
         }
         if let Some(q) = question {
             if self.modal.is_none() {
-                self.modal = Some(Modal::Conflict { q, all: false });
+                // 既定はスキップ（Enter で何も壊さない）
+                let sel = conflict_opts(q.same).iter().position(|o| o.0 == 'S').unwrap_or(0);
+                self.modal = Some(Modal::Conflict { q, all: false, sel });
             }
         }
         true
@@ -964,8 +968,9 @@ impl App {
             if c == '\x1b' {
                 self.modal = Some(Modal::Confirm {
                     title: "確認".into(),
-                    lines: vec!["処理を中断しますか？".into(), String::new(), "[Y] はい   [N] いいえ".into()],
+                    lines: vec!["処理を中断しますか？".into()],
                     purpose: ConfirmPurpose::CancelJob,
+                    yes: false,
                 });
             }
             return Outcome::None;
@@ -1032,6 +1037,19 @@ impl App {
                     VK_DOWN => *sel = (*sel + 1) % items.len(),
                     _ => {}
                 },
+                Modal::Confirm { yes, .. } => {
+                    if matches!(vk, VK_LEFT | VK_RIGHT) {
+                        *yes = !*yes;
+                    }
+                }
+                Modal::Conflict { q, sel, .. } => {
+                    let n = conflict_opts(q.same).len();
+                    match vk {
+                        VK_LEFT => *sel = (*sel + n - 1) % n,
+                        VK_RIGHT => *sel = (*sel + 1) % n,
+                        _ => {}
+                    }
+                }
                 Modal::Message { top, lines, .. } => match vk {
                     VK_UP => *top = top.saturating_sub(1),
                     VK_DOWN => *top = (*top + 1).min(lines.len().saturating_sub(1)),
@@ -1468,8 +1486,9 @@ impl App {
         if self.cfg.confirm_quit {
             self.modal = Some(Modal::Confirm {
                 title: "終了".into(),
-                lines: vec!["fdmodoki を終了しますか？".into(), String::new(), "[Y] はい   [N] いいえ".into()],
+                lines: vec!["fdmodoki を終了しますか？".into()],
                 purpose: ConfirmPurpose::Quit,
+                yes: true,
             });
             Outcome::None
         } else {
@@ -1917,8 +1936,9 @@ impl App {
             lines.push(format!("  … ほか {} 項目", t.len() - 8));
         }
         lines.push(String::new());
-        lines.push("よろしいですか？  [Y] はい   [N] いいえ".into());
-        self.modal = Some(Modal::Confirm { title: title.into(), lines, purpose: ConfirmPurpose::Delete(t) });
+        lines.push("よろしいですか？".into());
+        // 元に戻せないので、既定は「いいえ」
+        self.modal = Some(Modal::Confirm { title: title.into(), lines, purpose: ConfirmPurpose::Delete(t), yes: false });
     }
 
     /// R / F5: 名前変更。マークしてあれば順に連続して変更する
@@ -2336,11 +2356,13 @@ impl App {
                     self.input_done(purpose, text);
                 }
             },
-            Modal::Confirm { title, lines, purpose } => match c {
+            Modal::Confirm { title, lines, purpose, yes } => match c {
                 'y' | 'Y' => return self.confirm_done(purpose),
                 'n' | 'N' | '\x1b' => {}
-                '\r' if matches!(purpose, ConfirmPurpose::Quit) => return Outcome::Quit,
-                _ => self.modal = Some(Modal::Confirm { title, lines, purpose }),
+                '\r' if yes => return self.confirm_done(purpose),
+                '\r' => {}
+                '\t' => self.modal = Some(Modal::Confirm { title, lines, purpose, yes: !yes }),
+                _ => self.modal = Some(Modal::Confirm { title, lines, purpose, yes }),
             },
             Modal::Menu { title, items, sel, purpose } => {
                 let chosen = match c {
@@ -2366,17 +2388,32 @@ impl App {
                     self.modal = Some(Modal::Message { title, lines, top, error });
                 }
             }
-            Modal::Conflict { q, all } => {
+            Modal::Conflict { q, all, sel } => {
                 let send = |app: &mut App, a: Answer| {
                     if let Some(j) = &app.job {
                         let _ = j.answer_tx.send(a);
                     }
                 };
+                let opts = conflict_opts(q.same);
+                // Enter は選んでいるボタン、Tab は次のボタンへ
+                let c = match c {
+                    '\r' => opts[sel.min(opts.len() - 1)].0,
+                    '\t' => {
+                        self.modal = Some(Modal::Conflict { sel: (sel + 1) % opts.len(), q, all });
+                        return Outcome::None;
+                    }
+                    c => c.to_ascii_uppercase(),
+                };
+                // 同じファイル（上書きできない）のときは O / U を受け付けない
+                if !opts.iter().any(|o| o.0 == c) && !matches!(c, 'A' | '\x1b') {
+                    self.modal = Some(Modal::Conflict { q, all, sel });
+                    return Outcome::None;
+                }
                 match c.to_ascii_lowercase() {
                     'o' => send(self, Answer::Resolve { res: Resolution::Overwrite, all }),
                     'u' => send(self, Answer::Resolve { res: Resolution::IfNewer, all }),
                     's' => send(self, Answer::Resolve { res: Resolution::Skip, all }),
-                    'a' => self.modal = Some(Modal::Conflict { q, all: !all }),
+                    'a' => self.modal = Some(Modal::Conflict { q, all: !all, sel }),
                     'r' => {
                         let name = q.dst.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                         let pos = name.rfind('.').filter(|i| *i > 0).map(|i| name[..i].chars().count()).unwrap_or(name.chars().count());
@@ -2392,7 +2429,7 @@ impl App {
                     '\x1b' => {
                         send(self, Answer::Abort);
                     }
-                    _ => self.modal = Some(Modal::Conflict { q, all }),
+                    _ => self.modal = Some(Modal::Conflict { q, all, sel }),
                 }
             }
         }
@@ -2772,10 +2809,9 @@ impl App {
                     lines: vec![
                         format!("{} はありません。", disp_path(&dest)),
                         "作成して続行しますか？".into(),
-                        String::new(),
-                        "[Y] はい   [N] いいえ".into(),
                     ],
                     purpose: ConfirmPurpose::CreateDest { kind, sources, dest, sel },
+                    yes: true,
                 });
             }
         }
@@ -3148,16 +3184,21 @@ impl App {
                 edit.draw(g, x + 2, y + 2, w - 4);
                 g.put(x + 2, y + 3, "Enter:決定 Esc:取消 ↑↓:履歴 Ctrl+V:貼付", attr::DIM, w - 4);
             }
-            Modal::Confirm { title, lines, .. } => {
-                let w = lines.iter().map(|l| str_width(l)).max().unwrap_or(10).max(str_width(title) + 4) + 6;
+            Modal::Confirm { title, lines, yes, .. } => {
+                const HELP: &str = "←→:選択  Enter:決定  Esc:いいえ";
+                let w = lines.iter().map(|l| str_width(l)).max().unwrap_or(10).max(str_width(title) + 4).max(str_width(HELP)) + 6;
                 let w = w.min(cols - 2);
-                let h = (lines.len() + 2).min(rows);
+                // 本文・空行・ボタン・操作の説明
+                let h = (lines.len() + 5).min(rows);
                 let x = (cols - w) / 2;
                 let y = rows.saturating_sub(h) / 2;
                 g.frame(x, y, w, h, attr::DIALOG, title);
-                for (i, l) in lines.iter().enumerate().take(h - 2) {
+                for (i, l) in lines.iter().enumerate().take(h.saturating_sub(5)) {
                     g.put(x + 3, y + 1 + i, l, attr::DIALOG, w - 5);
                 }
+                let buttons = [(" [Y] はい ", *yes), (" [N] いいえ ", !*yes)];
+                draw_buttons(g, x, w, y + h - 3, &buttons);
+                g.put(x + 3, y + h - 2, HELP, attr::DIM, w - 5);
             }
             Modal::Menu { title, items, sel, .. } => {
                 let w = items.iter().map(|i| str_width(&i.label)).max().unwrap_or(10).max(str_width(title) + 2) + 10;
@@ -3229,7 +3270,7 @@ impl App {
                 let help = if *multi { "R/H/S/A: ON→OFF→そのまま  D:日時  Enter:実行  Esc:取消" } else { "R/H/S/A: 切替  D:日時  Enter:実行  Esc:取消" };
                 g.put(x + 2, y + h - 2, help, attr::DIM, iw);
             }
-            Modal::Conflict { q, all } => {
+            Modal::Conflict { q, all, sel } => {
                 let w = (cols - 4).min(80);
                 let h = 10;
                 let x = (cols - w) / 2;
@@ -3246,11 +3287,33 @@ impl App {
                 let (l2, h2) = line("既存:", &q.dst_info, !newer);
                 g.put(x + 2, y + 3, &l1, if h1 { attr::DIALOG_HI } else { attr::DIALOG }, iw);
                 g.put(x + 2, y + 4, &l2, if h2 { attr::DIALOG_HI } else { attr::DIALOG }, iw);
-                let opts = if q.same { "[S]スキップ [R]名前変更" } else { "[O]上書き [U]新しければ上書き [S]スキップ [R]名前変更" };
-                g.put(x + 2, y + 6, opts, attr::DIALOG, iw);
+                let opts = conflict_opts(q.same);
+                let buttons: Vec<(String, bool)> = opts.iter().enumerate().map(|(i, o)| (format!(" [{}]{} ", o.0, o.1), i == *sel)).collect();
+                let buttons: Vec<(&str, bool)> = buttons.iter().map(|(s, b)| (s.as_str(), *b)).collect();
+                draw_buttons(g, x, w, y + 6, &buttons);
                 g.put(x + 2, y + 7, &format!("[A]以降すべてに適用: {}    [Esc]中止", if *all { "■ ON" } else { "□ OFF" }), attr::DIALOG, iw);
+                g.put(x + 2, y + 8, "←→:選択  Enter:決定（文字キーでも選べます）", attr::DIM, iw);
             }
         }
+    }
+}
+
+/// 上書き確認のボタン（キー, 名前）。コピー元と同じファイルのときは上書きできない
+fn conflict_opts(same: bool) -> &'static [(char, &'static str)] {
+    if same {
+        &[('S', "スキップ"), ('R', "名前変更")]
+    } else {
+        &[('O', "上書き"), ('U', "新しければ上書き"), ('S', "スキップ"), ('R', "名前変更")]
+    }
+}
+
+/// ダイアログのボタンを 1 行に中央寄せで並べる。選んでいるボタンはカーソル色で塗る
+fn draw_buttons(g: &mut Grid, x: usize, w: usize, y: usize, buttons: &[(&str, bool)]) {
+    let total: usize = buttons.iter().map(|(s, _)| str_width(s)).sum::<usize>() + 2 * buttons.len().saturating_sub(1);
+    let mut bx = x + w.saturating_sub(total) / 2;
+    for (s, on) in buttons {
+        let a = if *on { attr::CURSOR } else { attr::DIALOG };
+        bx += g.put(bx, y, s, a, (x + w).saturating_sub(bx + 1)) + 2;
     }
 }
 
@@ -3937,6 +4000,74 @@ mod tests {
         typed(&mut app, "\x1b");
         key(&mut app, 't');
         assert!(app.status.as_ref().unwrap().0.contains("未実装"));
+    }
+
+    /// 画面のうち text が書かれているところの最初の文字の色（見つからなければ None）
+    fn attr_of(app: &mut App, text: &str) -> Option<crate::grid::Attr> {
+        let mut g = Grid::new(100, 30);
+        app.draw(&mut g);
+        for y in 0..g.rows {
+            let cells: Vec<_> = g.cells[y * g.cols..(y + 1) * g.cols].iter().filter(|c| !c.cont).collect();
+            let row: Vec<char> = cells.iter().map(|c| c.ch).collect();
+            let want: Vec<char> = text.chars().collect();
+            if let Some(i) = row.windows(want.len()).position(|w| w == want.as_slice()) {
+                return Some(cells[i].attr);
+            }
+        }
+        None
+    }
+
+    /// 確認ダイアログは選んでいるボタンが分かり、←→ / Tab で切り替えて Enter で決める
+    #[test]
+    fn confirm_buttons_show_selection() {
+        let (t, mut app) = setup("buttons");
+        // 終了確認：既定は「はい」
+        press(&mut app, VK_ESCAPE, false, false, Some('\x1b'));
+        assert_eq!(attr_of(&mut app, "[Y] はい"), Some(attr::CURSOR));
+        assert_eq!(attr_of(&mut app, "[N] いいえ"), Some(attr::DIALOG));
+        // ← で「いいえ」に。Enter では終わらずに閉じる
+        press(&mut app, VK_LEFT, false, false, None);
+        assert_eq!(attr_of(&mut app, "[N] いいえ"), Some(attr::CURSOR));
+        assert_eq!(attr_of(&mut app, "[Y] はい"), Some(attr::DIALOG));
+        assert!(matches!(app.on_char('\r'), Outcome::None));
+        assert!(app.modal.is_none());
+        // Tab でも切り替わる
+        press(&mut app, VK_ESCAPE, false, false, Some('\x1b'));
+        app.on_char('\t');
+        assert_eq!(attr_of(&mut app, "[N] いいえ"), Some(attr::CURSOR));
+        app.on_char('\t');
+        assert!(matches!(app.on_char('\r'), Outcome::Quit));
+
+        // 削除の確認：元に戻せないので既定は「いいえ」。Enter では消さない
+        let f = t.0.join("b.txt");
+        app.modal = None;
+        app.confirm_delete(vec![f.clone()], "削除");
+        assert_eq!(attr_of(&mut app, "[N] いいえ"), Some(attr::CURSOR));
+        app.on_char('\r');
+        assert!(app.modal.is_none() && f.exists());
+        // → で「はい」にして Enter で削除
+        app.confirm_delete(vec![f.clone()], "削除");
+        press(&mut app, VK_RIGHT, false, false, None);
+        assert_eq!(attr_of(&mut app, "[Y] はい"), Some(attr::CURSOR));
+        app.on_char('\r');
+        wait_job(&mut app);
+        assert!(!f.exists());
+
+        // 上書き確認：既定はスキップ。→ で名前変更を選んで Enter
+        let info = || crate::ops::FileInfo { size: 1, modified: None };
+        let q = crate::ops::Question { src: t.0.join("a.txt"), dst: t.0.join("c.md"), src_info: info(), dst_info: info(), same: false };
+        app.modal = Some(Modal::Conflict { q: q.clone(), all: false, sel: 2 });
+        assert_eq!(attr_of(&mut app, "[S]スキップ"), Some(attr::CURSOR));
+        assert_eq!(attr_of(&mut app, "[O]上書き"), Some(attr::DIALOG));
+        press(&mut app, VK_RIGHT, false, false, None);
+        assert_eq!(attr_of(&mut app, "[R]名前変更"), Some(attr::CURSOR));
+        app.on_char('\r');
+        assert!(matches!(app.modal, Some(Modal::Input { purpose: InputPurpose::ConflictRename, .. })));
+        // 同じファイルのときは O / U を出さず、受け付けない
+        app.modal = Some(Modal::Conflict { q: crate::ops::Question { same: true, ..q }, all: false, sel: 0 });
+        assert_eq!(attr_of(&mut app, "[O]上書き"), None);
+        app.on_char('o');
+        assert!(matches!(app.modal, Some(Modal::Conflict { .. })));
     }
 
     fn wait_job(app: &mut App) {
