@@ -34,6 +34,8 @@ pub struct Config {
     pub view_large: String,
     /// Q キーの動作：quit（終了）/ quick（クイックアクセス）。終了は Ctrl+Q でもできる
     pub q_key: String,
+    /// 削除（D / F4・Shift+D）でごみ箱へ移す。false なら完全に消す
+    pub delete_recycle: bool,
     /// クイックアクセス：キー（英数字 1 文字、大文字）→ ディレクトリ
     pub quick: std::collections::BTreeMap<char, String>,
     /// キーなしのクイックアクセス（一覧でカーソルを合わせて Enter で開く）
@@ -90,6 +92,7 @@ impl Default for Config {
             view_wrap: true,
             view_large: "head".into(),
             q_key: "quit".into(),
+            delete_recycle: true,
             quick: Default::default(),
             quick_dirs: Vec::new(),
             clock: "hh:mm".into(),
@@ -136,6 +139,7 @@ const ITEMS: &[(&str, &str)] = &[
         "; 上限より大きいファイルを Enter / V で開いたとき\r\n;   head = 先頭だけ表示 / ask = その都度選ぶ / editor = エディタで開く / assoc = 関連付けで開く",
     ),
     ("q_key", "; Q キーの動作：quit = 終了 / quick = クイックアクセス（終了は Ctrl+Q）"),
+    ("delete_recycle", "; 削除でごみ箱へ移す (true / false。false なら完全に消して元に戻せない)"),
     ("home_dir", "; ホームディレクトリ（Ctrl+Home で移動。空ならルートへ）"),
     ("start_in_home", "; 起動時にホームディレクトリから始める (true / false。false なら前回終了時の場所)"),
     ("media_play", "; Enter で音声・動画を fdmodoki で再生する (true / false。false なら関連付けで開く)"),
@@ -350,6 +354,7 @@ impl Config {
             "view_wrap" => self.view_wrap = parse_bool(v)?,
             "view_large" => self.view_large = one_of(v, &["head", "ask", "editor", "assoc"])?,
             "q_key" => self.q_key = one_of(v, &["quit", "quick"])?,
+            "delete_recycle" => self.delete_recycle = parse_bool(v)?,
             "home_dir" => self.home_dir = v.to_string(),
             "start_in_home" => self.start_in_home = parse_bool(v)?,
             "media_play" => self.media_play = parse_bool(v)?,
@@ -413,6 +418,7 @@ impl Config {
             "view_wrap" => b(self.view_wrap),
             "view_large" => self.view_large.clone(),
             "q_key" => self.q_key.clone(),
+            "delete_recycle" => b(self.delete_recycle),
             "home_dir" => self.home_dir.clone(),
             "start_in_home" => b(self.start_in_home),
             "media_play" => b(self.media_play),

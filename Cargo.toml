@@ -13,6 +13,7 @@ delharc = "0.8"
 windows-numerics = "0.3"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "bmp", "ico", "webp", "tiff"] }
 regex = "1.13.2"
+windows-core = "0.62"
 
 # 音声・動画の再生（Windows.Media.Playback.MediaPlayer）と、動画を映す Composition
 [dependencies.windows]
@@ -24,6 +25,8 @@ features = [
     "System",
     "UI_Composition",
     "UI_Composition_Desktop",
+    "Win32_System_Com",
+    "Win32_UI_Shell",
     "Win32_Foundation",
     "Win32_System_WinRT",
     "Win32_System_WinRT_Composition",

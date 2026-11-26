@@ -1945,7 +1945,13 @@ impl App {
         if t.is_empty() {
             return;
         }
-        let mut lines = vec![format!("次の {} 項目を削除します（ごみ箱には入りません）", t.len()), String::new()];
+        let recycle = self.cfg.delete_recycle;
+        let head = if recycle {
+            format!("次の {} 項目をごみ箱へ移します", t.len())
+        } else {
+            format!("次の {} 項目を完全に削除します（ごみ箱には入らず、元に戻せません）", t.len())
+        };
+        let mut lines = vec![head, String::new()];
         for p in t.iter().take(8) {
             let dir = if p.is_dir() { "\\ （中身もすべて）" } else { "" };
             lines.push(format!("  {}{}", p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(), dir));
@@ -1955,8 +1961,8 @@ impl App {
         }
         lines.push(String::new());
         lines.push("よろしいですか？".into());
-        // 元に戻せないので、既定は「いいえ」
-        self.modal = Some(Modal::Confirm { title: title.into(), lines, purpose: ConfirmPurpose::Delete(t), yes: false });
+        // 完全に消すときは元に戻せないので、既定は「いいえ」。ごみ箱へ移すときは「はい」
+        self.modal = Some(Modal::Confirm { title: title.into(), lines, purpose: ConfirmPurpose::Delete(t), yes: recycle });
     }
 
     /// R / F5: 名前変更。マークしてあれば順に連続して変更する
@@ -2750,7 +2756,10 @@ impl App {
     fn confirm_done(&mut self, purpose: ConfirmPurpose) -> Outcome {
         match purpose {
             ConfirmPurpose::Quit => return Outcome::Quit,
-            ConfirmPurpose::Delete(t) => self.start_job(JobKind::Delete, t, None, None),
+            ConfirmPurpose::Delete(t) => {
+                let kind = if self.cfg.delete_recycle { JobKind::Recycle } else { JobKind::Delete };
+                self.start_job(kind, t, None, None)
+            }
             ConfirmPurpose::CreateDest { kind, sources, dest, sel } => match std::fs::create_dir_all(&dest) {
                 Ok(()) => self.start_job(kind, sources, Some(dest), sel),
                 Err(e) => self.set_error(format!("{}: {}", disp_path(&dest), e)),
@@ -2860,6 +2869,7 @@ impl App {
         if let Some(d) = &dest {
             self.push_hist(Hist::Dest, &disp_path(d));
         }
+        crate::ops::RECYCLE_OWNER.store(self.hwnd, std::sync::atomic::Ordering::Relaxed);
         self.job = Some(Job::start_with(kind, sources, dest, sel));
         crate::start_timer(self.hwnd);
     }
@@ -4232,10 +4242,18 @@ mod tests {
         app.on_char('\t');
         assert!(matches!(app.on_char('\r'), Outcome::Quit));
 
-        // 削除の確認：元に戻せないので既定は「いいえ」。Enter では消さない
+        // ごみ箱へ移すとき（既定）は「はい」を選んでいる
         let f = t.0.join("b.txt");
         app.modal = None;
+        assert!(app.cfg.delete_recycle);
         app.confirm_delete(vec![f.clone()], "削除");
+        assert!(attr_of(&mut app, "ごみ箱へ移します").is_some());
+        assert_eq!(attr_of(&mut app, "[Y] はい"), Some(attr::CURSOR));
+        app.on_char('n');
+        // 完全に消すとき：元に戻せないので既定は「いいえ」。Enter では消さない
+        app.cfg.delete_recycle = false;
+        app.confirm_delete(vec![f.clone()], "削除");
+        assert!(attr_of(&mut app, "完全に削除します").is_some());
         assert_eq!(attr_of(&mut app, "[N] いいえ"), Some(attr::CURSOR));
         app.on_char('\r');
         assert!(app.modal.is_none() && f.exists());

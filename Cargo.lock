@@ -203,6 +203,7 @@ dependencies = [
  "unicode-normalization",
  "unicode-width",
  "windows",
+ "windows-core",
  "windows-numerics",
  "windows-sys",
  "zip",

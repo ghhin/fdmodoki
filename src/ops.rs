@@ -22,7 +22,7 @@ use std::io;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
@@ -55,6 +55,8 @@ pub enum JobKind {
     Copy,
     Move,
     Delete,
+    /// ごみ箱へ移す（設定 delete_recycle）
+    Recycle,
     /// 圧縮：sources を dest（.zip の完全パス）へ
     Pack,
     /// 解凍：sources[0]（書庫）を dest（ディレクトリ）へ
@@ -67,6 +69,7 @@ impl JobKind {
             JobKind::Copy => "コピー",
             JobKind::Move => "移動",
             JobKind::Delete => "削除",
+            JobKind::Recycle => "ごみ箱へ移動",
             JobKind::Pack => "圧縮",
             JobKind::Unpack => "解凍",
         }
@@ -789,6 +792,10 @@ impl Worker {
             if self.cancelled() {
                 return;
             }
+            if self.kind == JobKind::Recycle {
+                files += 1; // ごみ箱へは選んだ項目ごとに移す
+                continue;
+            }
             self.count_tree(s, &mut files, &mut bytes);
         }
         {
@@ -800,7 +807,7 @@ impl Worker {
         // コピー・移動先は最後まで保持し、確保した実体のパスへ書く
         let mut _dest_held = None;
         let dest = match dest {
-            Some(d) if self.kind != JobKind::Delete => match hold_dest(&d) {
+            Some(d) if !matches!(self.kind, JobKind::Delete | JobKind::Recycle) => match hold_dest(&d) {
                 Ok((h, real)) => {
                     _dest_held = Some(h);
                     Some(real)
@@ -815,6 +822,7 @@ impl Worker {
             }
             let flow = match self.kind {
                 JobKind::Delete => self.delete(s),
+                JobKind::Recycle => self.recycle(s),
                 JobKind::Pack | JobKind::Unpack => unreachable!(),
                 JobKind::Copy | JobKind::Move => {
                     let dest = dest.as_ref().expect("dest");
@@ -1481,6 +1489,40 @@ impl Worker {
         Flow::Continue
     }
 
+    // ---------------------------------------------------------------- recycle
+
+    /// ごみ箱へ移す。ごみ箱に入らないもの（ネットワークドライブ・大きすぎるなど）は消さずに失敗にする
+    fn recycle(&mut self, p: &Path) -> Flow {
+        if self.cancelled() {
+            return Flow::Abort;
+        }
+        match probe(p) {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                self.item_fail(format!("{}: 見つかりません", disp_path(p)));
+                return Flow::Continue;
+            }
+            Err(e) => {
+                self.item_fail(format!("{}: {}", disp_path(p), err_text(&e)));
+                return Flow::Continue;
+            }
+        }
+        self.p().current = disp_path(p);
+        let (mut files, mut bytes) = (0, 0);
+        self.count_tree(p, &mut files, &mut bytes);
+        let res = recycle::recycle(p, RECYCLE_OWNER.load(Ordering::Relaxed));
+        let gone = matches!(probe(p), Ok(None));
+        match res {
+            recycle::Recycled::Done if gone => self.item_ok(1, bytes),
+            recycle::Recycled::Done => self.item_fail(format!("{}: ごみ箱へ移せません", disp_path(p))),
+            recycle::Recycled::NotRecyclable => self.item_fail(format!(
+                "{}: ごみ箱に入らないので削除しませんでした（ネットワークドライブ・大きすぎるなど。完全に消すには設定 delete_recycle=false）",
+                disp_path(p)
+            )),
+            recycle::Recycled::Failed(m) => self.item_fail(format!("{}: ごみ箱へ移せません: {}", disp_path(p), m)),
+        }        Flow::Continue
+    }
+
     // ---------------------------------------------------------------- delete
 
     fn delete(&mut self, p: &Path) -> Flow {
@@ -1537,7 +1579,11 @@ impl Worker {
 
 mod archive;
 mod lha;
+mod recycle;
 pub use archive::{archive_format, list_archive, read_archive_entry, ArcItem, ArchiveFormat};
+/// ごみ箱へ移すときに Windows が何か出すときの持ち主ウィンドウ（メインウィンドウ）
+pub static RECYCLE_OWNER: AtomicIsize = AtomicIsize::new(0);
+
 // ---------------------------------------------------------------------------
 // テスト（実ファイルで確認する。%TEMP% 配下に作業フォルダを作って片付ける）
 
@@ -1658,6 +1704,38 @@ mod tests {
 
     fn overwrite(_: &Question) -> Answer {
         Answer::Resolve { res: Resolution::Overwrite, all: false }
+    }
+
+    /// ごみ箱へ移す。本当のごみ箱に入るので FDMODOKI_TEST_RECYCLE があるときだけ
+    #[test]
+    fn recycle_moves_to_recycle_bin() {
+        if std::env::var_os("FDMODOKI_TEST_RECYCLE").is_none() {
+            return;
+        }
+        let d = TempDir::new("rcy");
+        let f = d.path("fdmodoki-recycle-test.txt");
+        write(&f, "x");
+        std::fs::create_dir_all(d.path("sub")).unwrap();
+        write(&d.path("sub").join("y.txt"), "y");
+        let p = run_job(JobKind::Recycle, vec![f.clone(), d.path("sub"), d.path("none")], None, overwrite);
+        assert_eq!((p.ok_files, p.failed), (2, 1), "{:?}", p.errors);
+        assert!(!f.exists() && !d.path("sub").exists());
+    }
+
+    /// ごみ箱の無いネットワークドライブでは消さない（黙って完全に消さない）。FDMODOKI_TEST_NETDRIVE='Z:' のときだけ
+    #[test]
+    fn recycle_refuses_on_network_drive() {
+        let Ok(drv) = std::env::var("FDMODOKI_TEST_NETDRIVE") else {
+            eprintln!("省略: FDMODOKI_TEST_NETDRIVE が未設定");
+            return;
+        };
+        let d = TempDir::new_in(&PathBuf::from(format!("{}\\", drv.trim_end_matches('\\'))), "rcynet");
+        let f = d.path("keep.txt");
+        write(&f, "keep");
+        let p = run_job(JobKind::Recycle, vec![f.clone()], None, overwrite);
+        assert_eq!((p.ok_files, p.failed), (0, 1));
+        assert!(p.errors[0].contains("ごみ箱に入らない"), "{:?}", p.errors);
+        assert_eq!(read(&f), "keep");
     }
 
     #[test]
