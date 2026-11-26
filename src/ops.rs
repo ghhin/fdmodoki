@@ -1515,7 +1515,11 @@ impl Worker {
         self.p().current = disp_path(p);
         let (mut files, mut bytes) = (0, 0);
         self.count_tree(p, &mut files, &mut bytes);
-        let res = recycle::recycle(p, RECYCLE_OWNER.load(Ordering::Relaxed));
+        // 集計中に中断されたら移さない
+        if self.cancelled() {
+            return Flow::Abort;
+        }
+        let res = recycle::recycle(p, RECYCLE_OWNER.load(Ordering::Relaxed), &self.cancel);
         let gone = matches!(probe(p), Ok(None));
         match res {
             recycle::Recycled::Done if gone => self.item_ok(1, bytes),
@@ -1525,7 +1529,10 @@ impl Worker {
                 disp_path(p)
             )),
             recycle::Recycled::Failed(m) => self.item_fail(format!("{}: ごみ箱へ移せません: {}", disp_path(p), m)),
-        }        Flow::Continue
+            recycle::Recycled::Cancelled if gone => self.item_ok(1, bytes),
+            recycle::Recycled::Cancelled => return Flow::Abort,
+        }
+        Flow::Continue
     }
 
     // ---------------------------------------------------------------- delete
@@ -1744,6 +1751,38 @@ mod tests {
         // ファイル 1 + ディレクトリの中身 1 + ディレクトリ 1
         assert_eq!((p.ok_files, p.failed, p.total_files), (3, 0, 3), "{:?}", p.errors);
         assert!(!f.exists() && !d.path("sub").exists());
+    }
+
+    /// 集計中・Windows の処理の前に中断されていれば、ごみ箱へ移さない（ごみ箱は使わないので常に動く）
+    #[test]
+    fn recycle_stops_when_cancelled() {
+        let d = TempDir::new("rcycan");
+        std::fs::create_dir_all(d.path("dir")).unwrap();
+        write(&d.path("dir").join("a.txt"), "a");
+        let (mut w, _tx) = worker();
+        w.cancel.store(true, Ordering::Relaxed);
+        assert!(matches!(w.recycle(&d.path("dir")), Flow::Abort));
+        assert!(d.path("dir").join("a.txt").exists());
+        // Windows の処理に入ってからの中断（PreDeleteItem で断る）
+        let r = recycle::recycle(&d.path("dir"), 0, &Arc::new(AtomicBool::new(true)));
+        assert!(matches!(r, recycle::Recycled::Cancelled));
+        assert!(d.path("dir").join("a.txt").exists());
+    }
+
+    /// 選んだファイルだけを移す（review.htm と一緒に review_files を移さない）。本当のごみ箱に入るので FDMODOKI_TEST_RECYCLE があるときだけ
+    #[test]
+    fn recycle_leaves_connected_files() {
+        if std::env::var_os("FDMODOKI_TEST_RECYCLE").is_none() {
+            return;
+        }
+        let d = TempDir::new("rcycon");
+        write(&d.path("review.htm"), "<html></html>");
+        std::fs::create_dir_all(d.path("review_files")).unwrap();
+        write(&d.path("review_files").join("a.css"), "x");
+        let p = run_job(JobKind::Recycle, vec![d.path("review.htm")], None, overwrite);
+        assert_eq!((p.ok_files, p.failed), (1, 0), "{:?}", p.errors);
+        assert!(!d.path("review.htm").exists());
+        assert!(d.path("review_files").join("a.css").exists());
     }
 
     #[test]
