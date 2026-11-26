@@ -749,6 +749,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if IsZoomed(hwnd) == 0 && IsIconic(hwnd) == 0 {
                     st.app.cfg.win_w = (wr.right - wr.left) * 96 / st.r.dpi as i32;
                     st.app.cfg.win_h = (wr.bottom - wr.top) * 96 / st.r.dpi as i32;
+                    st.app.cfg.win_x = Some(wr.left);
+                    st.app.cfg.win_y = Some(wr.top);
                 }
                 st.app.save_config();
             });
@@ -767,6 +769,36 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+/// タイトルバーのあたり（strip）が画面の作業領域（work）に十分見えているか。
+/// 見えていなければ、つかんで動かせないのでその位置には出さない
+fn title_visible(strip: &RECT, work: &RECT, dpi: u32) -> bool {
+    let w = strip.right.min(work.right) - strip.left.max(work.left);
+    let h = strip.bottom.min(work.bottom) - strip.top.max(work.top);
+    let need_w = (100 * dpi as i32 / 96).min(strip.right - strip.left);
+    w >= need_w && h >= 20 * dpi as i32 / 96
+}
+
+/// 終了時の位置 (x, y) に、幅 w96（96 DPI のとき）のウィンドウを出せるか。
+/// 出せればその画面の DPI を返す。その位置に画面が無い（外したモニタなど）なら None
+fn saved_position_dpi(x: i32, y: i32, w96: i32, sys_dpi: u32) -> Option<u32> {
+    unsafe {
+        let w = if w96 > 200 { w96 * sys_dpi as i32 / 96 } else { 600 };
+        let strip = RECT { left: x, top: y, right: x + w, bottom: y + 40 * sys_dpi as i32 / 96 };
+        let mon = MonitorFromRect(&strip, MONITOR_DEFAULTTONULL);
+        if mon.is_null() {
+            return None;
+        }
+        let mut mi: MONITORINFO = std::mem::zeroed();
+        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(mon, &mut mi) == 0 {
+            return None;
+        }
+        let (mut dx, mut dy) = (0u32, 0u32);
+        let dpi = if GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) == 0 && dy >= 96 { dy } else { sys_dpi };
+        title_visible(&strip, &mi.rcWork, dpi).then_some(dpi)
     }
 }
 
@@ -808,7 +840,14 @@ fn main() {
             ReleaseDC(null_mut(), dc);
             d.max(96)
         };
+        // 終了時の位置に画面があればそこへ（大きさはその画面の DPI に合わせる）。無ければ今までどおり Windows に任せる
+        let pos = match (cfg.win_x, cfg.win_y) {
+            (Some(x), Some(y)) => saved_position_dpi(x, y, cfg.win_w, dpi).map(|d| (x, y, d)),
+            _ => None,
+        };
+        let dpi = pos.map_or(dpi, |p| p.2);
         let r = Renderer::new(&cfg.font, cfg.font_size, dpi);
+        let (wx, wy) = pos.map_or((CW_USEDEFAULT, CW_USEDEFAULT), |p| (p.0, p.1));
         let (ww, wh) = if cfg.win_w > 200 && cfg.win_h > 150 {
             (cfg.win_w * dpi as i32 / 96, cfg.win_h * dpi as i32 / 96)
         } else {
@@ -820,8 +859,8 @@ fn main() {
             class.as_ptr(),
             title.as_ptr(),
             WS_OVERLAPPEDWINDOW,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
+            wx,
+            wy,
             ww,
             wh,
             null_mut(),
@@ -856,5 +895,40 @@ fn main() {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rc(l: i32, t: i32, r: i32, b: i32) -> RECT {
+        RECT { left: l, top: t, right: r, bottom: b }
+    }
+
+    #[test]
+    fn title_must_be_on_screen() {
+        let work = rc(0, 0, 1920, 1040);
+        // 画面の中
+        assert!(title_visible(&rc(100, 100, 1100, 140), &work, 96));
+        // 左に少しはみ出していても、つかめる部分が残っていればよい
+        assert!(title_visible(&rc(-900, 100, 100, 140), &work, 96));
+        // つかめるのが 50 ピクセルしかない
+        assert!(!title_visible(&rc(-950, 100, 50, 140), &work, 96));
+        // 画面の下・右の外（外したモニタの位置）
+        assert!(!title_visible(&rc(100, 1100, 1100, 1140), &work, 96));
+        assert!(!title_visible(&rc(2000, 100, 3000, 140), &work, 96));
+        // タイトルバーが上にはみ出している
+        assert!(!title_visible(&rc(100, -30, 1100, 10), &work, 96));
+        // 左のモニタ（負の座標）
+        assert!(title_visible(&rc(-1800, 50, -800, 90), &rc(-1920, 0, 0, 1040), 96));
+    }
+
+    #[test]
+    fn saved_position_off_screen_is_ignored() {
+        // どの画面にも無い位置
+        assert_eq!(saved_position_dpi(100_000, 100_000, 1000, 96), None);
+        // 主画面の左上あたりには出せる
+        assert!(saved_position_dpi(50, 50, 800, 96).is_some());
     }
 }

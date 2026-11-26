@@ -311,6 +311,8 @@ impl App {
         // ウィンドウの大きさは今の状態を優先（終了時に設定してから保存するため）
         new.win_w = self.cfg.win_w;
         new.win_h = self.cfg.win_h;
+        new.win_x = self.cfg.win_x;
+        new.win_y = self.cfg.win_y;
         let font_changed = new.font != self.cfg.font || new.font_size != self.cfg.font_size;
         self.sort = SortKey::from_str(&new.sort);
         self.reverse = new.sort_reverse;
@@ -5084,6 +5086,8 @@ mod tests {
         // 終了時と同じ：ウィンドウの大きさを入れてから保存
         app.cfg.win_w = 1234;
         app.cfg.win_h = 567;
+        app.cfg.win_x = Some(-1200);
+        app.cfg.win_y = Some(30);
         app.save_config();
         assert!(app.cfg.image_enlarge);
         assert_eq!(app.columns, 5);
@@ -5093,6 +5097,7 @@ mod tests {
         assert!(after.contains("columns=5"), "{}", after);
         assert!(after.contains("show_hidden=false"), "{}", after);
         assert!(after.contains("win_w=1234"), "{}", after);
+        assert!(after.contains("win_x=-1200") && after.contains("win_y=30"), "{}", after);
         // 手で足したコメントは保存しても残る
         assert!(after.contains("; 手で足した行"), "{}", after);
         // 変更が無ければ読み直さない
