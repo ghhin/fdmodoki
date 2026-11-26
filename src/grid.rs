@@ -74,18 +74,21 @@ pub const PALETTE: [(u32, u32); 25] = [
     (0xC0C0C0, 0x000000), // VIEW
 ];
 
-/// 設定で変えた文字色（u32::MAX なら PALETTE のまま）
-static FG: [std::sync::atomic::AtomicU32; PALETTE.len()] = [const { std::sync::atomic::AtomicU32::new(u32::MAX) }; PALETTE.len()];
+thread_local! {
+    // 設定で変えた文字色（u32::MAX なら PALETTE のまま）。描画するスレッド（ウィンドウのスレッド）ごとに持つので、
+    // 並んで走る試験どうしで色を上書きし合わない
+    static FG: [std::cell::Cell<u32>; PALETTE.len()] = const { [const { std::cell::Cell::new(u32::MAX) }; PALETTE.len()] };
+}
 
 /// 文字色を設定の色に変える
 pub fn set_fg(a: Attr, rgb: u32) {
-    FG[a as usize].store(rgb, std::sync::atomic::Ordering::Relaxed);
+    FG.with(|f| f[a as usize].set(rgb));
 }
 
 /// 表示する (前景色, 背景色)。文字色は設定で変えていればその色
 pub fn color(a: Attr) -> (u32, u32) {
     let (fg, bg) = PALETTE[a as usize];
-    match FG[a as usize].load(std::sync::atomic::Ordering::Relaxed) {
+    match FG.with(|f| f[a as usize].get()) {
         u32::MAX => (fg, bg),
         c => (c, bg),
     }

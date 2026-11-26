@@ -56,6 +56,8 @@ pub struct Viewer {
     width: usize,
     /// 長い行を画面の幅で折り返す
     pub wrap: bool,
+    /// 最後に折り返した行の各段の先頭（行, 幅, 段の先頭）。長い行で何度も数え直さない
+    rows_cache: std::cell::RefCell<Option<(usize, usize, Vec<usize>)>>,
     search: String,
     pub message: String,
     /// 入力中の文字列（検索語・行番号）
@@ -149,6 +151,7 @@ impl Viewer {
             height: 20,
             width: 80,
             wrap: true,
+            rows_cache: Default::default(),
             search: String::new(),
             message: String::new(),
             searching: None,
@@ -166,6 +169,7 @@ impl Viewer {
     }
 
     fn decode(&mut self) {
+        self.rows_cache.borrow_mut().take();
         let text: String = match self.enc {
             Enc::Hex => {
                 self.text = String::new();
@@ -374,19 +378,42 @@ impl Viewer {
         if d < 0 {
             pos = self.back_rows(pos, d.unsigned_abs());
         } else if d > 0 {
-            let end = self.end_pos();
             for _ in 0..d {
-                if pos >= end {
-                    break;
-                }
                 match self.next_row(pos) {
                     Some(p) => pos = p,
                     None => break,
                 }
             }
-            pos = pos.min(end);
+            // 最後のページより先へは行かない（後ろに 1 ページ分の段が無ければ最後のページへ）
+            let mut p = pos;
+            for _ in 1..self.height.max(1) {
+                match self.next_row(p) {
+                    Some(q) => p = q,
+                    None => {
+                        pos = self.end_pos();
+                        break;
+                    }
+                }
+            }
         }
         (self.top, self.top_off) = pos;
+    }
+
+    /// 行 l を今の幅で折り返したときの各段の先頭（最後に使った行は覚えておく）
+    fn with_rows<R>(&self, l: usize, f: impl FnOnce(&[usize]) -> R) -> R {
+        let mut c = self.rows_cache.borrow_mut();
+        if !matches!(&*c, Some((cl, cw, _)) if *cl == l && *cw == self.width) {
+            *c = Some((l, self.width, row_starts(&self.line(l), self.width, usize::MAX)));
+        }
+        f(&c.as_ref().unwrap().2)
+    }
+
+    /// 行 l の中のバイト位置 b を含む段の先頭（折り返さないときは 0）
+    fn row_of(&self, l: usize, b: usize) -> usize {
+        if !self.wrap {
+            return 0;
+        }
+        self.with_rows(l, |s| s[s.partition_point(|&x| x <= b).saturating_sub(1)])
     }
 
     fn max_top(&self) -> usize {
@@ -420,11 +447,14 @@ impl Viewer {
             return (l, off);
         }
         loop {
-            let s = row_starts(&self.line(l), self.width, off);
-            if s.len() >= n {
-                return (l, s[s.len() - n]);
+            let found = self.with_rows(l, |s| {
+                let k = s.partition_point(|&x| x < off);
+                if k >= n { Ok(s[k - n]) } else { Err(k) }
+            });
+            match found {
+                Ok(o) => return (l, o),
+                Err(k) => n -= k,
             }
-            n -= s.len();
             if l == 0 {
                 return (0, 0);
             }
@@ -440,9 +470,28 @@ impl Viewer {
         let needle = self.search.to_lowercase();
         let n = self.line_count();
         let hit = |i: usize| self.line(i).to_lowercase().contains(&needle);
-        let found = if back { (0..self.top).rev().find(|&i| hit(i)) } else { (self.top + 1..n).find(|&i| hit(i)) };
+        // 一致した位置（行, 行の中のバイト位置）。折り返していれば、今の行の中で先（前）の段にある一致も探す
+        let here = find_all(&self.line(self.top), &needle);
+        let found = if back {
+            here.iter().rev().find(|&&b| self.row_of(self.top, b) < self.top_off).map(|&b| (self.top, b)).or_else(|| {
+                (0..self.top).rev().find(|&i| hit(i)).and_then(|i| find_all(&self.line(i), &needle).last().map(|&b| (i, b)))
+            })
+        } else {
+            here.iter().find(|&&b| self.row_of(self.top, b) > self.top_off).map(|&b| (self.top, b)).or_else(|| {
+                (self.top + 1..n).find(|&i| hit(i)).and_then(|i| find_all(&self.line(i), &needle).first().map(|&b| (i, b)))
+            })
+        };
         match found {
-            Some(i) => self.set_top(i),
+            Some((i, b)) => {
+                self.set_top(i);
+                self.top_off = self.row_of(i, b);
+                if !self.wrap {
+                    // 折り返さないときは一致した位置が見えるように横へ動かす
+                    let x = col_of(&self.line(i), b);
+                    let w = self.width.max(16);
+                    self.left = if x + crate::grid::str_width(&self.search) <= w { 0 } else { (x - w / 2) / 8 * 8 };
+                }
+            }
             None => self.message = format!("「{}」は見つかりません", self.search),
         }
     }
@@ -537,15 +586,56 @@ impl Viewer {
 /// タブは段の左端から 8 桁ごと。幅より広い文字でも 1 段に 1 文字は入れる。
 /// 段の後ろだけを見るので、改行の無い長い行でも先頭から数え直さない
 fn row_end(line: &str, off: usize, cols: usize) -> usize {
+    let b = line.as_bytes();
     let mut x = 0usize;
-    for (i, ch) in line[off..].char_indices() {
-        let w = if ch == '\t' { (8 - x % 8).min(cols.saturating_sub(x)).max(1) } else { char_width(ch) };
+    let mut i = off;
+    while i < b.len() {
+        // ASCII は幅 1（よく出るので文字に直さずに数える）
+        let (w, len) = match b[i] {
+            b'\t' => ((8 - x % 8).min(cols.saturating_sub(x)).max(1), 1),
+            0x20..=0x7e => (1, 1),
+            _ => {
+                let ch = line[i..].chars().next().unwrap();
+                (char_width(ch), ch.len_utf8())
+            }
+        };
         if x > 0 && x + w > cols {
-            return off + i;
+            return i;
         }
         x += w;
+        i += len;
     }
     line.len()
+}
+
+/// 大文字小文字を区別せずに探した、`needle`（小文字にしたもの）が現れる位置（行の中のバイト位置）
+fn find_all(line: &str, needle: &str) -> Vec<usize> {
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    if line.is_ascii() && needle.is_ascii() {
+        let low = line.to_ascii_lowercase();
+        return low.match_indices(needle).map(|(i, _)| i).collect();
+    }
+    // 小文字にすると長さが変わる文字があるので、小文字の各バイトが元のどこから来たかを覚える
+    let mut low = String::with_capacity(line.len());
+    let mut from = Vec::with_capacity(line.len());
+    for (i, ch) in line.char_indices() {
+        for lc in ch.to_lowercase() {
+            low.push(lc);
+            from.resize(low.len(), i);
+        }
+    }
+    low.match_indices(needle).map(|(i, _)| from[i]).collect()
+}
+
+/// 行の中のバイト位置 b が表示される桁（タブは 8 桁ごと）
+fn col_of(line: &str, b: usize) -> usize {
+    let mut x = 0;
+    for ch in line[..b].chars() {
+        x += if ch == '\t' { 8 - x % 8 } else { char_width(ch) };
+    }
+    x
 }
 
 /// 行を折り返したときの各段の先頭のうち `limit` より前のもの
@@ -760,13 +850,70 @@ mod tests {
         let mut g = Grid::new(100, 30);
         v.draw(&mut g);
         let t = std::time::Instant::now();
+        // ↓ を 20 回：最後のページの位置は数えない
+        for _ in 0..20 {
+            v.scroll(1);
+            v.draw(&mut g);
+        }
+        assert_eq!(v.top_off, 2000);
+        let down = t.elapsed();
+        assert!(down < std::time::Duration::from_millis(300), "{:?}", down);
+        // 最後へ・ページ戻し・最後で ↓：段の位置は 1 度だけ数える
+        let t = std::time::Instant::now();
         v.go_end();
         for _ in 0..5 {
             v.scroll(-28);
         }
-        v.draw(&mut g);
-        assert!(t.elapsed() < std::time::Duration::from_millis(1000), "{:?}", t.elapsed());
+        v.go_end();
+        for _ in 0..20 {
+            v.scroll(1);
+            v.draw(&mut g);
+        }
+        assert_eq!(v.top_off, n - n % 100 - 100 * 27);
+        for _ in 0..5 {
+            v.scroll(-28);
+            v.draw(&mut g);
+        }
+        assert!(t.elapsed() < std::time::Duration::from_millis(2000), "{:?}", t.elapsed());
         assert_eq!(v.top_off, n - n % 100 - 100 * (28 * 5 + 27));
+    }
+
+    /// 長い行の後ろの方で見つかったら、その段を先頭に表示する。続けて探すと同じ行の次の一致へ
+    #[test]
+    fn search_shows_match_in_long_line() {
+        let mut s = "a".repeat(250);
+        s.push_str("Needle");
+        s.push_str(&"b".repeat(300));
+        s.push_str("ＮＥＥＤＬＥ needle\nnext needle\n");
+        let mut v = Viewer::from_bytes("a.txt".into(), s.clone().into_bytes(), s.len() as u64);
+        body(&mut v, 100, 6);
+        v.search = "needle".into();
+        v.find_next(false);
+        assert_eq!((v.top, v.top_off), (0, 200));
+        assert!(body(&mut v, 100, 6)[0].contains("Needle"));
+        v.find_next(false);
+        assert_eq!((v.top, v.top_off), (0, 500), "全角の後ろの needle の段");
+        assert!(body(&mut v, 100, 6)[0].contains("needle"));
+        v.find_next(false);
+        assert_eq!((v.top, v.top_off), (1, 0));
+        v.find_next(true);
+        assert_eq!((v.top, v.top_off), (0, 500));
+        v.find_next(true);
+        assert_eq!((v.top, v.top_off), (0, 200));
+        // 全角の検索語（大文字小文字は区別しない）
+        v.search = "ｎｅｅｄｌｅ".into();
+        v.set_top(0);
+        v.find_next(false);
+        assert_eq!((v.top, v.top_off), (0, 500));
+        // 折り返さないときは横に動かして見せる
+        v.wrap = false;
+        v.set_top(1);
+        v.search = "Needle".into();
+        v.find_next(true);
+        assert_eq!(v.top, 0);
+        assert_eq!(v.left, 512);
+        assert!(body(&mut v, 100, 6)[0].contains("ＮＥＥＤＬＥ needle"), "後ろ向きなので行の最後の一致");
+        assert_eq!(find_all("xÄÄx", "äx"), vec![3]);
     }
 
     #[test]
