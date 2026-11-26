@@ -58,6 +58,8 @@ pub struct Viewer {
     pub wrap: bool,
     /// 最後に折り返した行の各段の先頭（行, 幅, 段の先頭）。長い行で何度も数え直さない
     rows_cache: std::cell::RefCell<Option<(usize, usize, Vec<usize>)>>,
+    /// 最後に検索で見つけた位置（行, 行の中のバイト位置）。続けて探すときはここから先（前）を探す
+    found: Option<(usize, usize)>,
     search: String,
     pub message: String,
     /// 入力中の文字列（検索語・行番号）
@@ -152,6 +154,7 @@ impl Viewer {
             width: 80,
             wrap: true,
             rows_cache: Default::default(),
+            found: None,
             search: String::new(),
             message: String::new(),
             searching: None,
@@ -170,6 +173,7 @@ impl Viewer {
 
     fn decode(&mut self) {
         self.rows_cache.borrow_mut().take();
+        self.found = None;
         let text: String = match self.enc {
             Enc::Hex => {
                 self.text = String::new();
@@ -470,21 +474,33 @@ impl Viewer {
         let needle = self.search.to_lowercase();
         let n = self.line_count();
         let hit = |i: usize| self.line(i).to_lowercase().contains(&needle);
-        // 一致した位置（行, 行の中のバイト位置）。折り返していれば、今の行の中で先（前）の段にある一致も探す
+        // 今の行の中から探し始める位置。前に見つけた位置がまだ先頭の段に見えていればその位置から、
+        // そうでなければ先頭の段の始め（前へ探すときは先頭の段より前）から
         let here = find_all(&self.line(self.top), &needle);
+        let last = self.found.filter(|&(l, b)| l == self.top && self.row_of(l, b) == self.top_off).map(|(_, b)| b);
         let found = if back {
-            here.iter().rev().find(|&&b| self.row_of(self.top, b) < self.top_off).map(|&b| (self.top, b)).or_else(|| {
-                (0..self.top).rev().find(|&i| hit(i)).and_then(|i| find_all(&self.line(i), &needle).last().map(|&b| (i, b)))
-            })
+            here.iter()
+                .rev()
+                .find(|&&b| match last {
+                    Some(x) => b < x,
+                    None => self.row_of(self.top, b) < self.top_off,
+                })
+                .map(|&b| (self.top, b))
+                .or_else(|| (0..self.top).rev().find(|&i| hit(i)).and_then(|i| find_all(&self.line(i), &needle).last().map(|&b| (i, b))))
         } else {
-            here.iter().find(|&&b| self.row_of(self.top, b) > self.top_off).map(|&b| (self.top, b)).or_else(|| {
-                (self.top + 1..n).find(|&i| hit(i)).and_then(|i| find_all(&self.line(i), &needle).first().map(|&b| (i, b)))
-            })
+            here.iter()
+                .find(|&&b| match last {
+                    Some(x) => b > x,
+                    None => self.row_of(self.top, b) >= self.top_off,
+                })
+                .map(|&b| (self.top, b))
+                .or_else(|| (self.top + 1..n).find(|&i| hit(i)).and_then(|i| find_all(&self.line(i), &needle).first().map(|&b| (i, b))))
         };
         match found {
             Some((i, b)) => {
                 self.set_top(i);
                 self.top_off = self.row_of(i, b);
+                self.found = Some((i, b));
                 if !self.wrap {
                     // 折り返さないときは一致した位置が見えるように横へ動かす
                     let x = col_of(&self.line(i), b);
@@ -914,7 +930,33 @@ mod tests {
         assert_eq!(v.left, 512);
         assert!(body(&mut v, 100, 6)[0].contains("ＮＥＥＤＬＥ needle"), "後ろ向きなので行の最後の一致");
         assert_eq!(find_all("xÄÄx", "äx"), vec![3]);
-    }
+        // 折り返さないとき、1 行だけのファイルでも行の中の一致を順に探す
+        let s = format!("{}NEEDLE{}needle", "a".repeat(200), "b".repeat(200));
+        let mut v = Viewer::from_bytes("a.txt".into(), s.clone().into_bytes(), s.len() as u64).wrapped(false);
+        body(&mut v, 100, 6);
+        v.search = "needle".into();
+        v.find_next(false);
+        assert_eq!(v.found, Some((0, 200)));
+        assert!(body(&mut v, 100, 6)[0].contains("NEEDLE"));
+        v.find_next(false);
+        assert_eq!(v.found, Some((0, 406)));
+        assert!(body(&mut v, 100, 6)[0].contains("needle"));
+        v.find_next(false);
+        assert_eq!(v.message, "「needle」は見つかりません");
+        v.find_next(true);
+        assert_eq!(v.found, Some((0, 200)));
+        // 折り返していても、同じ段に 2 つあればどちらも見つける
+        let mut v = Viewer::from_bytes("a.txt".into(), b"x needle needle\nneedle".to_vec(), 22);
+        body(&mut v, 100, 6);
+        v.search = "needle".into();
+        v.find_next(false);
+        assert_eq!(v.found, Some((0, 2)));
+        v.find_next(false);
+        assert_eq!(v.found, Some((0, 9)));
+        v.find_next(false);
+        assert_eq!(v.found, Some((1, 0)));
+        v.find_next(true);
+        assert_eq!(v.found, Some((0, 9)));    }
 
     #[test]
     fn text_lines_are_split_on_demand() {
