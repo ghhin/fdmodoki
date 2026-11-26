@@ -28,6 +28,8 @@ pub struct Config {
     pub image_enlarge: bool,
     /// テキストビューアで読む上限（MB）。これより大きいファイルは先頭だけ読む
     pub view_limit_mb: u64,
+    /// テキストビューアで長い行を折り返す（W で切り替え）
+    pub view_wrap: bool,
     /// 上限より大きいファイルを Enter / V で開いたとき：head（先頭だけ表示）/ ask（選ぶ）/ editor / assoc（関連付け）
     pub view_large: String,
     /// Q キーの動作：quit（終了）/ quick（クイックアクセス）。終了は Ctrl+Q でもできる
@@ -85,6 +87,7 @@ impl Default for Config {
             win_h: 0,
             image_enlarge: false,
             view_limit_mb: 64,
+            view_wrap: true,
             view_large: "head".into(),
             q_key: "quit".into(),
             quick: Default::default(),
@@ -127,6 +130,7 @@ const ITEMS: &[(&str, &str)] = &[
     ("win_h", ""),
     ("image_enlarge", "; 画像ビューアの全体表示で、ウィンドウより小さい画像を拡大する (true / false)"),
     ("view_limit_mb", "; テキストビューアで読む上限 (MB、1〜2048)"),
+    ("view_wrap", "; テキストビューアで長い行を画面の幅で折り返す (true / false。ビューアの W で切り替え)"),
     (
         "view_large",
         "; 上限より大きいファイルを Enter / V で開いたとき\r\n;   head = 先頭だけ表示 / ask = その都度選ぶ / editor = エディタで開く / assoc = 関連付けで開く",
@@ -343,6 +347,7 @@ impl Config {
             "win_h" => self.win_h = if v.is_empty() { 0 } else { parse_num(v)? },
             "image_enlarge" => self.image_enlarge = parse_bool(v)?,
             "view_limit_mb" => self.view_limit_mb = parse_range(v, 1, 2048)?,
+            "view_wrap" => self.view_wrap = parse_bool(v)?,
             "view_large" => self.view_large = one_of(v, &["head", "ask", "editor", "assoc"])?,
             "q_key" => self.q_key = one_of(v, &["quit", "quick"])?,
             "home_dir" => self.home_dir = v.to_string(),
@@ -405,6 +410,7 @@ impl Config {
             "win_h" => self.win_h.to_string(),
             "image_enlarge" => b(self.image_enlarge),
             "view_limit_mb" => self.view_limit_mb.to_string(),
+            "view_wrap" => b(self.view_wrap),
             "view_large" => self.view_large.clone(),
             "q_key" => self.q_key.clone(),
             "home_dir" => self.home_dir.clone(),

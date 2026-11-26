@@ -48,8 +48,14 @@ pub struct Viewer {
     /// 各行の先頭位置（text の中のバイト位置）
     starts: Vec<usize>,
     top: usize,
+    /// 折り返し表示で、先頭行のどの段から表示するか（行の中のバイト位置。段の先頭）
+    top_off: usize,
     left: usize,
     height: usize,
+    /// 本文の幅（描画のときに決まる）
+    width: usize,
+    /// 長い行を画面の幅で折り返す
+    pub wrap: bool,
     search: String,
     pub message: String,
     /// 入力中の文字列（検索語・行番号）
@@ -138,8 +144,11 @@ impl Viewer {
             text: String::new(),
             starts: Vec::new(),
             top: 0,
+            top_off: 0,
             left: 0,
             height: 20,
+            width: 80,
+            wrap: true,
             search: String::new(),
             message: String::new(),
             searching: None,
@@ -150,12 +159,18 @@ impl Viewer {
         v
     }
 
+    /// 折り返すかどうかを決める（設定 view_wrap）
+    pub fn wrapped(mut self, wrap: bool) -> Self {
+        self.wrap = wrap;
+        self
+    }
+
     fn decode(&mut self) {
         let text: String = match self.enc {
             Enc::Hex => {
                 self.text = String::new();
                 self.starts = Vec::new();
-                self.top = self.top.min(self.line_count().saturating_sub(1));
+                self.set_top(self.top);
                 return;
             }
             Enc::Utf8 => {
@@ -177,7 +192,7 @@ impl Viewer {
         }
         self.text = text;
         self.starts = starts;
-        self.top = self.top.min(self.line_count().saturating_sub(1));
+        self.set_top(self.top);
     }
 
     /// 読み込んだ大きさ（バイト）
@@ -243,8 +258,8 @@ impl Viewer {
             ' ' => self.scroll(self.height as isize - 1),
             'j' => self.scroll(1),
             'k' => self.scroll(-1),
-            'g' | '<' => self.top = 0,
-            'G' | '>' => self.top = self.max_top(),
+            'g' | '<' => self.set_top(0),
+            'G' | '>' => self.go_end(),
             // WinFD: F/^ = 次検索, B/￥ = 前検索, L = 言語モード（文字コード）, TAB = 16進表示
             'f' | 'F' | '^' | '/' => self.start_prompt(Prompt::SearchFwd),
             'b' | 'B' | '\\' | '¥' => self.start_prompt(Prompt::SearchBack),
@@ -254,6 +269,12 @@ impl Viewer {
                 self.decode();
             }
             '\t' | 'h' | 'H' | 'x' | 'X' => self.toggle_hex(),
+            'w' | 'W' => {
+                self.wrap = !self.wrap;
+                self.top_off = 0;
+                self.left = 0;
+                self.message = if self.wrap { "折り返して表示します" } else { "折り返さずに表示します（←→ で横に移動）" }.into();
+            }
             'n' => self.find_next(false),
             'N' => self.find_next(true),
             _ => {}
@@ -273,12 +294,23 @@ impl Viewer {
         } else {
             self.enc = Enc::Hex;
         }
-        self.top = 0;
+        self.set_top(0);
         self.decode();
     }
 
     fn goto_line(&mut self, i: usize) {
+        self.set_top(i);
+    }
+
+    /// 先頭に表示する行を決める（その行の最初の段から）
+    fn set_top(&mut self, i: usize) {
         self.top = i.min(self.line_count().saturating_sub(1));
+        self.top_off = 0;
+    }
+
+    /// 最後のページへ
+    fn go_end(&mut self) {
+        (self.top, self.top_off) = self.end_pos();
     }
 
     /// 仮想キー。処理したら true（対応する WM_CHAR は捨てる）
@@ -292,8 +324,8 @@ impl Viewer {
             self.message.clear();
             match vk {
                 // WinFD テキストビューワ: Ctrl+T 先頭 / Ctrl+B 最後 / Ctrl+R 前頁 / Ctrl+C 次頁
-                0x54 /* T */ => self.top = 0,
-                0x42 /* B */ => self.top = self.max_top(),
+                0x54 /* T */ => self.set_top(0),
+                0x42 /* B */ => self.go_end(),
                 0x52 /* R */ => self.scroll(-page),
                 0x43 /* C */ => self.scroll(page),
                 0x45 /* E */ => self.scroll(-1),
@@ -307,8 +339,8 @@ impl Viewer {
                     Some(l) => self.goto_line(l),
                     None => self.message = "マークした行がありません（Ctrl+M でマーク）".into(),
                 },
-                VK_HOME => self.top = 0,
-                VK_END => self.top = self.max_top(),
+                VK_HOME => self.set_top(0),
+                VK_END => self.go_end(),
                 _ => return false,
             }
             return true;
@@ -320,22 +352,85 @@ impl Viewer {
             VK_DOWN => self.scroll(1),
             VK_PRIOR => self.scroll(-page),
             VK_NEXT => self.scroll(page),
-            VK_HOME => self.top = 0,
-            VK_END => self.top = self.max_top(),
-            VK_LEFT => self.left = self.left.saturating_sub(8),
-            VK_RIGHT => self.left += 8,
+            VK_HOME => self.set_top(0),
+            VK_END => self.go_end(),
+            // 折り返しているときは横に動かさない
+            VK_LEFT if !self.wrap => self.left = self.left.saturating_sub(8),
+            VK_RIGHT if !self.wrap => self.left += 8,
             _ => {}
         }
         false
     }
 
+    /// d 段（折り返さないときは d 行）動かす
     pub fn scroll(&mut self, d: isize) {
-        let t = self.top as isize + d;
-        self.top = t.clamp(0, self.max_top() as isize) as usize;
+        if !self.wrap {
+            let t = self.top as isize + d;
+            self.top = t.clamp(0, self.max_top() as isize) as usize;
+            self.top_off = 0;
+            return;
+        }
+        let mut pos = (self.top, self.top_off);
+        if d < 0 {
+            pos = self.back_rows(pos, d.unsigned_abs());
+        } else if d > 0 {
+            let end = self.end_pos();
+            for _ in 0..d {
+                if pos >= end {
+                    break;
+                }
+                match self.next_row(pos) {
+                    Some(p) => pos = p,
+                    None => break,
+                }
+            }
+            pos = pos.min(end);
+        }
+        (self.top, self.top_off) = pos;
     }
 
     fn max_top(&self) -> usize {
         self.line_count().saturating_sub(self.height.max(1))
+    }
+
+    /// 最後のページの先頭（行, 段の先頭位置）
+    fn end_pos(&self) -> (usize, usize) {
+        if !self.wrap {
+            return (self.max_top(), 0);
+        }
+        self.back_rows((self.line_count().saturating_sub(1), usize::MAX), self.height.max(1))
+    }
+
+    /// 次の段の先頭。最後の段なら None
+    fn next_row(&self, (l, off): (usize, usize)) -> Option<(usize, usize)> {
+        let line = self.line(l);
+        let e = row_end(&line, off, self.width);
+        if e < line.len() {
+            Some((l, e))
+        } else if l + 1 < self.line_count() {
+            Some((l + 1, 0))
+        } else {
+            None
+        }
+    }
+
+    /// `pos` から n 段戻った段の先頭（off = usize::MAX はその行の最後の段の後ろ）
+    fn back_rows(&self, (mut l, mut off): (usize, usize), mut n: usize) -> (usize, usize) {
+        if n == 0 {
+            return (l, off);
+        }
+        loop {
+            let s = row_starts(&self.line(l), self.width, off);
+            if s.len() >= n {
+                return (l, s[s.len() - n]);
+            }
+            n -= s.len();
+            if l == 0 {
+                return (0, 0);
+            }
+            l -= 1;
+            off = usize::MAX;
+        }
     }
 
     fn find_next(&mut self, back: bool) {
@@ -347,7 +442,7 @@ impl Viewer {
         let hit = |i: usize| self.line(i).to_lowercase().contains(&needle);
         let found = if back { (0..self.top).rev().find(|&i| hit(i)) } else { (self.top + 1..n).find(|&i| hit(i)) };
         match found {
-            Some(i) => self.top = i.min(self.max_top().max(i)),
+            Some(i) => self.set_top(i),
             None => self.message = format!("「{}」は見つかりません", self.search),
         }
     }
@@ -356,11 +451,48 @@ impl Viewer {
         let rows = g.rows;
         let cols = g.cols;
         self.height = rows.saturating_sub(2).max(1);
+        self.width = cols.max(1);
         g.clear(attr::NORMAL);
+        // 本文（見出しの % のため、表示した最後の行と、最後まで見えたかを先に求める）
+        let mut body: Vec<String> = Vec::with_capacity(self.height);
+        let mut last = self.top;
+        let mut at_end = false;
+        if self.wrap {
+            let mut pos = Some((self.top, self.top_off));
+            while body.len() < self.height {
+                let Some((l, off)) = pos else {
+                    at_end = true;
+                    break;
+                };
+                let line = self.line(l);
+                let off = off.min(line.len());
+                let e = row_end(&line, off, self.width);
+                body.push(visible_text(&line[off..e], 0, cols));
+                last = l;
+                pos = if e < line.len() {
+                    Some((l, e))
+                } else if l + 1 < self.line_count() {
+                    Some((l + 1, 0))
+                } else {
+                    None
+                };
+            }
+            at_end |= pos.is_none();
+        } else {
+            for row in 0..self.height {
+                let li = self.top + row;
+                if li >= self.line_count() {
+                    break;
+                }
+                body.push(visible_text(&self.line(li), self.left, cols));
+                last = li;
+            }
+            at_end = last + 1 >= self.line_count();
+        }
         // ヘッダ
         g.fill(0, 0, cols, ' ', attr::HEADER);
         let total_lines = self.line_count().max(1);
-        let pct = ((self.top + self.height).min(total_lines) * 100) / total_lines;
+        let pct = if at_end { 100 } else { ((last + 1) * 100) / total_lines };
         let right = format!(
             " {}  {}/{}行 {:>3}% ",
             self.enc.label(),
@@ -378,13 +510,8 @@ impl Viewer {
         let tw = cols.saturating_sub(rw);
         g.put(0, 0, &crate::grid::truncate_left(&title, tw), attr::HEADER, tw);
         g.put(cols.saturating_sub(rw), 0, &right, attr::HEADER, rw);
-        // 本文
-        for row in 0..self.height {
-            let li = self.top + row;
-            if li >= self.line_count() {
-                break;
-            }
-            draw_line_scrolled(g, 1 + row, &self.line(li), self.left, cols);
+        for (row, s) in body.iter().enumerate() {
+            g.put(0, 1 + row, s, attr::VIEW, cols);
         }
         // フッタ
         let y = rows - 1;
@@ -401,13 +528,39 @@ impl Viewer {
         } else if !self.message.is_empty() {
             g.put(0, y, &self.message, attr::ERROR, cols);
         } else {
-            g.put(0, y, " F/^:次検索 B/\\:前検索 n/N:再検索  L:文字コード  Tab:16進  ^T/^B:先頭/最後  ^N:行指定  ^M/^J:行マーク/戻る  Esc:戻る", attr::HELP, cols);
+            g.put(0, y, " F/^:次検索 B/\\:前検索 n/N:再検索 L:文字コード Tab:16進 W:折返し ^T/^B:先頭/最後 ^N:行指定 ^M/^J:マーク/戻る Esc:戻る", attr::HELP, cols);
         }
     }
 }
 
-fn draw_line_scrolled(g: &mut Grid, y: usize, line: &str, left: usize, cols: usize) {
-    g.put(0, y, &visible_text(line, left, cols), attr::VIEW, cols);
+/// 折り返し表示で、行の `off`（段の先頭）から幅 `cols` に入る 1 段の終わり（次の段の先頭のバイト位置）。
+/// タブは段の左端から 8 桁ごと。幅より広い文字でも 1 段に 1 文字は入れる。
+/// 段の後ろだけを見るので、改行の無い長い行でも先頭から数え直さない
+fn row_end(line: &str, off: usize, cols: usize) -> usize {
+    let mut x = 0usize;
+    for (i, ch) in line[off..].char_indices() {
+        let w = if ch == '\t' { (8 - x % 8).min(cols.saturating_sub(x)).max(1) } else { char_width(ch) };
+        if x > 0 && x + w > cols {
+            return off + i;
+        }
+        x += w;
+    }
+    line.len()
+}
+
+/// 行を折り返したときの各段の先頭のうち `limit` より前のもの
+fn row_starts(line: &str, cols: usize, limit: usize) -> Vec<usize> {
+    let mut v = Vec::new();
+    let mut off = 0;
+    while off < limit {
+        v.push(off);
+        let e = row_end(line, off, cols);
+        if e >= line.len() {
+            break;
+        }
+        off = e;
+    }
+    v
 }
 
 /// 行のうち、横位置 `left` から幅 `cols` に見える部分（タブは 8 桁ごとに展開）。
@@ -555,6 +708,65 @@ mod tests {
         v.left = 1000;
         v.draw(&mut g);
         assert!(t.elapsed() < std::time::Duration::from_millis(500), "{:?}", t.elapsed());
+    }
+
+    fn body(v: &mut Viewer, cols: usize, rows: usize) -> Vec<String> {
+        let mut g = Grid::new(cols, rows);
+        v.draw(&mut g);
+        let text = |y: usize| -> String { (0..cols).map(|x| g.cells[y * cols + x]).filter(|c| !c.cont).map(|c| c.ch).collect() };
+        let mut v: Vec<String> = (1..rows - 1).map(|y| text(y).trim_end().to_string()).collect();
+        while v.last().is_some_and(|s| s.is_empty()) {
+            v.pop();
+        }
+        v
+    }
+
+    /// 長い行は画面の幅で折り返し、スクロールは段ごと
+    #[test]
+    fn long_lines_wrap() {
+        let mut v = Viewer::from_bytes("a.txt".into(), b"0123456789abcdefghij\nxy\n\xe3\x81\x82\xe3\x81\x84\xe3\x81\x86\xe3\x81\x88\xe3\x81\x8a\n".to_vec(), 40);
+        // 幅 8、本文 4 段
+        assert_eq!(body(&mut v, 8, 6), vec!["01234567", "89abcdef", "ghij", "xy"]);
+        v.scroll(1);
+        assert_eq!(body(&mut v, 8, 6), vec!["89abcdef", "ghij", "xy", "あいうえ"]);
+        assert_eq!(v.top, 0);
+        // 全角は段の境目で切らずに次の段へ（幅 7 なら 3 文字ずつ）
+        v.set_top(2);
+        assert_eq!(body(&mut v, 7, 6), vec!["あいう", "えお"]);
+        // 最後へ：最後の 4 段が見える。戻ると 1 段ずつ
+        body(&mut v, 8, 6);
+        v.go_end();
+        assert_eq!(body(&mut v, 8, 6), vec!["ghij", "xy", "あいうえ", "お"]);
+        v.scroll(1);
+        assert_eq!(v.top, 0, "最後より先へは行かない");
+        v.scroll(-2);
+        assert_eq!(body(&mut v, 8, 6), vec!["01234567", "89abcdef", "ghij", "xy"]);
+        // タブは段の左端から 8 桁ごと
+        let mut v = Viewer::from_bytes("t.txt".into(), b"abcdefghijk\tz".to_vec(), 13);
+        assert_eq!(body(&mut v, 8, 5), vec!["abcdefgh", "ijk", "z"]);
+        // W で切り替え：折り返さなければ右は切れ、←→ で横に動く
+        assert!(v.key_char('w'));
+        assert!(!v.wrap);
+        assert_eq!(body(&mut v, 8, 5), vec!["abcdefgh"]);
+        v.key_vk(windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_RIGHT, false, false);
+        assert_eq!(body(&mut v, 8, 5), vec!["ijk     ".trim_end()]);
+    }
+
+    /// 改行の無い長い行（8MB）を折り返しても、最後へ・ページ戻しはすぐ終わる
+    #[test]
+    fn long_line_wraps_quickly() {
+        let n = 8 << 20;
+        let mut v = Viewer::from_bytes("a.txt".into(), vec![b'a'; n], n as u64);
+        let mut g = Grid::new(100, 30);
+        v.draw(&mut g);
+        let t = std::time::Instant::now();
+        v.go_end();
+        for _ in 0..5 {
+            v.scroll(-28);
+        }
+        v.draw(&mut g);
+        assert!(t.elapsed() < std::time::Duration::from_millis(1000), "{:?}", t.elapsed());
+        assert_eq!(v.top_off, n - n % 100 - 100 * (28 * 5 + 27));
     }
 
     #[test]

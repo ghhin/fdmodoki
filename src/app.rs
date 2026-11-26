@@ -609,7 +609,7 @@ impl App {
         let it = &a.items[i];
         let shown = it.parts.iter().fold(a.path.clone(), |p, c| p.join(c));
         match crate::ops::read_archive_entry(&a.path, it.index, self.view_limit()) {
-            Ok((data, total)) => self.viewer = Some(Viewer::from_bytes(shown, data, total)),
+            Ok((data, total)) => self.viewer = Some(Viewer::from_bytes(shown, data, total).wrapped(self.cfg.view_wrap)),
             Err(err) => self.set_error(format!("{}: {}", e.disp, err)),
         }
     }
@@ -949,7 +949,10 @@ impl App {
             return Outcome::None;
         }
         if let Some(v) = self.viewer.as_mut() {
-            if !v.key_char(c) {
+            let alive = v.key_char(c);
+            // W で切り替えた折り返しは次に開くときも使う
+            self.cfg.view_wrap = v.wrap;
+            if !alive {
                 self.viewer = None;
             }
             return Outcome::None;
@@ -1712,7 +1715,7 @@ impl App {
 
     fn view_file(&mut self, p: &Path, disp: &str) {
         match Viewer::open(p, self.view_limit()) {
-            Ok(v) => self.viewer = Some(v),
+            Ok(v) => self.viewer = Some(v.wrapped(self.cfg.view_wrap)),
             Err(err) => self.set_error(format!("{}: {}", disp, err)),
         }
     }
