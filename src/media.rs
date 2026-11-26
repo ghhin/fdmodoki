@@ -341,12 +341,12 @@ fn register_class() {
             cbClsExtra: 0,
             cbWndExtra: 0,
             hInstance: GetModuleHandleW(null()),
-            hIcon: LoadIconW(null_mut(), IDI_APPLICATION),
+            hIcon: crate::app_icon(false),
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),
             hbrBackground: GetStockObject(BLACK_BRUSH) as HBRUSH,
             lpszMenuName: null(),
             lpszClassName: class.as_ptr(),
-            hIconSm: null_mut(),
+            hIconSm: crate::app_icon(true),
         };
         RegisterClassExW(&wc);
     }

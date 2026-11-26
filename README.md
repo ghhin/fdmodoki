@@ -59,7 +59,7 @@ WinFD が長く更新されていないため、現在の Windows で安定し�
 cargo build --release
 ```
 
-`target\release\fdmodoki.exe` ができます。起動時の引数にディレクトリを指定できます。
+`target\release\fdmodoki.exe` ができます。起動時の引数にディレクトリを指定できます。 アイコン（`assets\fdmodoki.ico`、16x16 と 32x32）はビルドのときに exe に埋め込まれ、エクスプローラやデスクトップでの表示と、ウィンドウの左上・タスクバーに使われます（`build.rs`。rc.exe は使わないので Windows SDK は不要）。
 
 ## テスト
 

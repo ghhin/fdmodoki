@@ -766,6 +766,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     }
 }
 
+/// exe に埋め込んだアイコン（build.rs で assets/fdmodoki.ico から）。small なら 16x16 用。
+/// 見つからなければ Windows の標準のアイコン
+pub fn app_icon(small: bool) -> HICON {
+    unsafe {
+        let (cx, cy) = if small { (SM_CXSMICON, SM_CYSMICON) } else { (SM_CXICON, SM_CYICON) };
+        let h = LoadImageW(GetModuleHandleW(null()), 1 as _, IMAGE_ICON, GetSystemMetrics(cx), GetSystemMetrics(cy), LR_DEFAULTCOLOR);
+        if h.is_null() { LoadIconW(null_mut(), IDI_APPLICATION) } else { h as HICON }
+    }
+}
+
 fn main() {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -778,12 +788,12 @@ fn main() {
             cbClsExtra: 0,
             cbWndExtra: 0,
             hInstance: hinst,
-            hIcon: LoadIconW(null_mut(), IDI_APPLICATION),
+            hIcon: app_icon(false),
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),
             hbrBackground: null_mut(),
             lpszMenuName: null(),
             lpszClassName: class.as_ptr(),
-            hIconSm: null_mut(),
+            hIconSm: app_icon(true),
         };
         RegisterClassExW(&wc);
 
