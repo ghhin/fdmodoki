@@ -5,6 +5,7 @@
 //! 値の意味が変わっていない行は書いたまま残し、ユーザーのコメントは近くの設定と一緒に移す。
 //! 知らない設定・おかしな行は、直せるように末尾にまとめて残す。
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone)]
@@ -245,7 +246,8 @@ fn is_our_note(t: &str) -> bool {
         || t == QUICK_NOTE
         || t == QUICK_DIRS_NOTE
         || OLD_NOTES.contains(&t)
-        || (t.starts_with("; ---- ") && t.ends_with(" ----"))
+        // 見出しは fdmodoki が書く名前のものだけ（ユーザーが同じ形で書いた見出しは残す）
+        || GROUPS.iter().map(|(name, _)| *name).chain([QUICK_HEADING, UNKNOWN_HEADING]).any(|name| t == heading(name))
         || GROUPS.iter().flat_map(|(_, items)| items.iter()).any(|(_, note)| note.split("\r\n").any(|l| l == t))
 }
 
@@ -553,6 +555,7 @@ impl Config {
         let mut written: HashMap<String, String> = HashMap::new(); // 置き場所 → 書かれていた行
         let mut unknown: Vec<String> = Vec::new();
         let mut pending: Vec<String> = Vec::new();
+        let mut order: Vec<String> = Vec::new(); // コメントの付いた置き場所（出てきた順）
         let mut in_section = false;
         for line in old.lines() {
             let line = line.trim_start_matches('\u{feff}').trim_end();
@@ -572,6 +575,9 @@ impl Config {
                 let body = t.trim_start_matches([';', '#']).trim();
                 if let Some(eq) = body.find('=') {
                     if let Some(slot) = slot_of(&body[..eq].trim().to_ascii_lowercase(), &body[eq + 1..]) {
+                        if !order.contains(&slot) {
+                            order.push(slot.clone());
+                        }
                         after.entry(slot).or_default().push(line.to_string());
                         continue;
                     }
@@ -582,6 +588,9 @@ impl Config {
             let slot = line.find('=').and_then(|eq| slot_of(&line[..eq].trim().to_ascii_lowercase(), &line[eq + 1..]));
             match slot {
                 Some(slot) => {
+                    if !pending.is_empty() && !order.contains(&slot) {
+                        order.push(slot.clone());
+                    }
                     before.entry(slot.clone()).or_default().append(&mut pending);
                     written.insert(slot, line.to_string());
                 }
@@ -591,7 +600,22 @@ impl Config {
                 }
             }
         }
-        let trailing = pending;
+        let mut trailing = pending;
+        // 書き出さない置き場所（登録をやめた・コメントにしただけのクイックアクセス）に付いたコメントも消さない：
+        // 設定をコメントにした行はクイックアクセスの欄の最後へ、ほかのコメントはファイルの末尾へ
+        let used: HashSet<String> = known_keys()
+            .map(str::to_string)
+            .chain(self.quick.keys().map(|c| format!("quick_{}", c.to_ascii_lowercase())))
+            .chain(self.quick_dirs.iter().map(|d| format!("quick={}", d.trim().to_lowercase())))
+            .collect();
+        let mut orphan_after: Vec<String> = Vec::new();
+        let mut orphan_before: Vec<String> = Vec::new();
+        for slot in order.iter().filter(|s| !used.contains(*s)) {
+            orphan_before.extend(before.remove(slot).unwrap_or_default());
+            orphan_after.extend(after.remove(slot).unwrap_or_default());
+        }
+        orphan_before.append(&mut trailing);
+        let trailing = orphan_before;
 
         let mut out = String::new();
         if bom {
@@ -633,6 +657,9 @@ impl Config {
                 put(QUICK_DIRS_NOTE);
                 for d in &self.quick_dirs {
                     item(&mut put, &format!("quick={}", d.trim().to_lowercase()), "", "quick", d);
+                }
+                for l in &orphan_after {
+                    put(l);
                 }
             }
             put("");
@@ -797,6 +824,33 @@ mod tests {
         assert!(at("quick_z=C:\\z") < at("win_x=10"));
         // ファイルに無かった設定も、それぞれのまとまりに入る
         assert!(at("; ---- 操作 ----") < at("q_key=quit") && at("q_key=quit") < at("; ---- 起動とディレクトリの移動 ----"));
+        // もう一度保存しても変わらない
+        Config::load_from(&p).save_to(&p);
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), text);
+    }
+
+    /// ユーザーの見出し風のコメントと、行き場の無いコメント（コメントにしただけのクイックアクセスなど）も消さない
+    #[test]
+    fn user_comments_without_a_home_are_kept() {
+        let p = tmp("orphan");
+        let old = "[fdmodoki]\r\n; ---- 私の作業用メモ ----\r\nfont_size=16\r\n\
+                   ; quick_z=C:\\work\\project\r\n# quick=C:\\old\r\n\
+                   ; y はもう使わない\r\nquick_y=C:\\y\r\nquick_x=C:\\x\r\n";
+        std::fs::write(&p, old).unwrap();
+        let mut c = Config::load_from(&p);
+        c.quick.remove(&'Y');
+        c.save_to(&p);
+        let text = std::fs::read_to_string(&p).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        let at = |s: &str| lines.iter().position(|l| *l == s).unwrap_or_else(|| panic!("{s} が無い:\n{text}"));
+        assert!(at("; ---- 私の作業用メモ ----") < at("font_size=16"));
+        // コメントにしただけのクイックアクセスは、クイックアクセスの欄に残る
+        assert!(at("quick_x=C:\\x") < at("; quick_z=C:\\work\\project"));
+        assert!(at("; quick_z=C:\\work\\project") < at("; ---- 終了時に自動で保存する値 ----"));
+        assert!(at("# quick=C:\\old") < at("; ---- 終了時に自動で保存する値 ----"));
+        // 登録をやめた設定の前にあったコメントは末尾に残る
+        assert_eq!(lines.last(), Some(&"; y はもう使わない"));
+        assert!(!text.contains("quick_y="));
         // もう一度保存しても変わらない
         Config::load_from(&p).save_to(&p);
         assert_eq!(std::fs::read_to_string(&p).unwrap(), text);
