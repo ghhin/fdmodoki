@@ -1,11 +1,10 @@
 //! 設定ファイル (%APPDATA%\fdmodoki\fdmodoki.ini)
 //! `key=value` 形式の単純なテキスト。UTF-8 で読み書きする。
 //!
-//! 保存するときは今のファイルを読み、値の意味が変わった行だけを書き換える
-//! （ユーザーが書いたコメント・行の順番・知らない行はそのまま残す）。
-//! ファイルに無い設定は、説明のコメントと一緒に末尾へ足す。
+//! 保存するときは、内容ごとのまとまり（表示・色・背景画像…）の順に見出しと説明を付けて書き直す。
+//! 値の意味が変わっていない行は書いたまま残し、ユーザーのコメントは近くの設定と一緒に移す。
+//! 知らない設定・おかしな行は、直せるように末尾にまとめて残す。
 
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone)]
@@ -121,59 +120,145 @@ impl Default for Config {
     }
 }
 
-/// 保存する設定と、その前に書く説明（新しく書くとき・足すときに使う）
-const ITEMS: &[(&str, &str)] = &[
-    ("font", ""),
-    ("font_size", ""),
-    ("editor", ""),
-    ("columns", ""),
-    ("sort", "; name / ext / size / date / none"),
-    ("sort_reverse", ""),
-    ("sort_attr", "; 属性で分けて並べる (true / false)。S → H → R → 属性なしの順にまとめ、その中でディレクトリ → ファイルの順にソート"),
-    ("show_hidden", ""),
-    ("show_system", ""),
-    ("confirm_quit", ""),
-    ("last_dir", ""),
-    ("win_w", ""),
-    ("win_h", ""),
-    ("win_x", "; 終了時のウィンドウの位置 (画面の座標)。その位置に画面が無ければ Windows が決める位置に出す"),
-    ("win_y", ""),
-    ("image_enlarge", "; 画像ビューアの全体表示で、ウィンドウより小さい画像を拡大する (true / false)"),
-    ("view_limit_mb", "; テキストビューアで読む上限 (MB、1〜2048)"),
-    ("view_wrap", "; テキストビューアで長い行を画面の幅で折り返す (true / false。ビューアの W で切り替え)"),
+/// 保存する設定を内容ごとにまとめたもの（見出し, [(設定, その前に書く説明)]）。
+/// 保存のたびにこの順番・見出し・説明で書き直す
+const GROUPS: &[(&str, &[(&str, &str)])] = &[
     (
-        "view_large",
-        "; 上限より大きいファイルを Enter / V で開いたとき\r\n;   head = 先頭だけ表示 / ask = その都度選ぶ / editor = エディタで開く / assoc = 関連付けで開く",
+        "表示",
+        &[
+            ("font", "; フォント名"),
+            ("font_size", "; 文字の大きさ (8〜72)"),
+            ("columns", "; 一覧の列数 (1〜9。数字キーで切り替え)"),
+            (
+                "clock",
+                "; 右上の時計の書式（空なら表示しない）\r\n;   yyyy = 年 / yy = 年の下 2 桁 / MM = 月 / dd = 日 / hh = 時 / mm = 分 / ss = 秒　例 hh:mm:ss、MM/dd hh:mm",
+            ),
+        ],
     ),
-    ("q_key", "; Q キーの動作：quit = 終了 / quick = クイックアクセス（終了は Ctrl+Q）"),
-    ("delete_recycle", "; 削除でごみ箱へ移す (true / false。false なら完全に消して元に戻せない)"),
-    ("home_dir", "; ホームディレクトリ（Ctrl+Home で移動。空ならルートへ）"),
-    ("start_in_home", "; 起動時にホームディレクトリから始める (true / false。false なら前回終了時の場所)"),
-    ("media_play", "; Enter で音声・動画を fdmodoki で再生する (true / false。false なら関連付けで開く)"),
-    ("bg_image", "; 背景画像（空なら無し）。PNG / JPEG / GIF / BMP / WebP / TIFF / MAG など"),
-    ("bg_brightness", "; 背景画像の輝度 (0〜100 %。小さいほど暗く、文字が読みやすい)"),
     (
-        "bg_mode",
-        "; 背景画像の表示方法（Shift+B で切り替え）\r\n;   center = 中央に表示 / fit = ウィンドウいっぱいに表示（縦横比を保持） / tile = タイル状に表示",
+        "一覧の並び順と表示するもの",
+        &[
+            ("sort", "; 並び順：name / ext / size / date / none"),
+            ("sort_reverse", "; 逆順に並べる (true / false)"),
+            ("sort_attr", "; 属性で分けて並べる (true / false)。S → H → R → 属性なしの順にまとめ、その中でディレクトリ → ファイルの順にソート"),
+            ("show_hidden", "; 隠しファイル（属性 H）を表示する (true / false)"),
+            ("show_system", "; システムファイル（属性 S）を表示する (true / false)"),
+        ],
     ),
-    ("bg_show", "; 背景画像を表示する (true / false。B で切り替え)"),
     (
-        "clock",
-        "; 右上の時計の書式（空なら表示しない）\r\n;   yyyy = 年 / yy = 年の下 2 桁 / MM = 月 / dd = 日 / hh = 時 / mm = 分 / ss = 秒　例 hh:mm:ss、MM/dd hh:mm",
+        "一覧の文字色",
+        &[
+            (
+                "color_dir",
+                "; R,G,B（例 255,0,255）か #FF00FF の形\r\n;   color_dir = ディレクトリ / color_file = ファイル / color_exec = 実行ファイル (exe bat など) / color_system・color_hidden・color_readonly = 属性 S・H・R の付いたもの\r\n;   属性がいくつも付いていれば S → H → R の順に優先",
+            ),
+            ("color_file", ""),
+            ("color_exec", ""),
+            ("color_system", ""),
+            ("color_hidden", ""),
+            ("color_readonly", ""),
+        ],
     ),
-    ("dir_history", "; ディレクトリの移動履歴を覚えておく数 (0〜1000。0 なら残さない)。L の ↑↓、Ctrl+BS で使う"),
     (
-        "color_dir",
-        "; 一覧の文字色 (R,G,B。例 255,0,255。#FF00FF の形でもよい)\r\n;   color_dir = ディレクトリ / color_file = ファイル / color_exec = 実行ファイル (exe bat など) / color_system・color_hidden・color_readonly = 属性 S・H・R の付いたもの\r\n;   属性がいくつも付いていれば S → H → R の順に優先",
+        "背景画像",
+        &[
+            ("bg_image", "; 背景画像（空なら無し）。PNG / JPEG / GIF / BMP / WebP / TIFF / MAG など"),
+            ("bg_brightness", "; 背景画像の輝度 (0〜100 %。小さいほど暗く、文字が読みやすい)"),
+            (
+                "bg_mode",
+                "; 背景画像の表示方法（Shift+B で切り替え）\r\n;   center = 中央に表示 / fit = ウィンドウいっぱいに表示（縦横比を保持） / tile = タイル状に表示",
+            ),
+            ("bg_show", "; 背景画像を表示する (true / false。B で切り替え)"),
+        ],
     ),
-    ("color_file", ""),
-    ("color_exec", ""),
-    ("color_system", ""),
-    ("color_hidden", ""),
-    ("color_readonly", ""),
-    ("color_view", "; テキストビューアの文字色 (R,G,B か #RRGGBB)"),
+    (
+        "ビューア・再生",
+        &[
+            ("view_limit_mb", "; テキストビューアで読む上限 (MB、1〜2048)"),
+            (
+                "view_large",
+                "; 上限より大きいファイルを Enter / V で開いたとき\r\n;   head = 先頭だけ表示 / ask = その都度選ぶ / editor = エディタで開く / assoc = 関連付けで開く",
+            ),
+            ("view_wrap", "; テキストビューアで長い行を画面の幅で折り返す (true / false。ビューアの W で切り替え)"),
+            ("color_view", "; テキストビューアの文字色 (R,G,B か #RRGGBB)"),
+            ("image_enlarge", "; 画像ビューアの全体表示で、ウィンドウより小さい画像を拡大する (true / false)"),
+            ("media_play", "; Enter で音声・動画を fdmodoki で再生する (true / false。false なら関連付けで開く)"),
+        ],
+    ),
+    (
+        "操作",
+        &[
+            ("editor", "; エディタ（実行ファイルのパス）"),
+            ("q_key", "; Q キーの動作：quit = 終了 / quick = クイックアクセス（終了は Ctrl+Q）"),
+            ("confirm_quit", "; 終了するときに確認する (true / false)"),
+            ("delete_recycle", "; 削除でごみ箱へ移す (true / false。false なら完全に消して元に戻せない)"),
+        ],
+    ),
+    (
+        "起動とディレクトリの移動",
+        &[
+            ("home_dir", "; ホームディレクトリ（Ctrl+Home で移動。空ならルートへ）"),
+            ("start_in_home", "; 起動時にホームディレクトリから始める (true / false。false なら前回終了時の場所)"),
+            ("dir_history", "; ディレクトリの移動履歴を覚えておく数 (0〜1000。0 なら残さない)。L の ↑↓、Ctrl+BS で使う"),
+        ],
+    ),
+    // クイックアクセスはこの後ろ（QUICK_HEADING）
+    (
+        "終了時に自動で保存する値",
+        &[
+            ("last_dir", "; 前回終了時のディレクトリ"),
+            ("win_w", "; ウィンドウの大きさ（幅・高さ）"),
+            ("win_h", ""),
+            ("win_x", "; 終了時のウィンドウの位置 (画面の座標)。その位置に画面が無ければ Windows が決める位置に出す"),
+            ("win_y", ""),
+        ],
+    ),
 ];
 
+/// クイックアクセスの見出しを置く位置（GROUPS のこの番号のまとまりの前）
+const QUICK_AT: usize = 7;
+const QUICK_HEADING: &str = "クイックアクセス";
+const UNKNOWN_HEADING: &str = "fdmodoki が使っていない設定（書き間違いなど。直すか消してください）";
+const FILE_HEAD: &str = "; fdmodoki 設定ファイル";
+
+/// 以前の版が書いていた説明。保存のときに今の説明へ置き換える（ユーザーのコメントとは扱わない）
+const OLD_NOTES: &[&str] = &[
+    "; name / ext / size / date / none",
+    "; 一覧の文字色 (R,G,B。例 255,0,255。#FF00FF の形でもよい)",
+    ";   color_dir = ディレクトリ / color_file = ファイル / color_system・color_hidden・color_readonly = 属性 S・H・R の付いたもの",
+    "; 背景画像（空なら無し。画面より小さい画像はタイル状に並べる。B キーで表示・非表示）",
+    ";   PNG / JPEG / GIF / BMP / WebP / TIFF / MAG など",
+    "; テキストビューアの文字色",
+];
+
+fn heading(name: &str) -> String {
+    format!("; ---- {} ----", name)
+}
+
+fn known_keys() -> impl Iterator<Item = &'static str> {
+    GROUPS.iter().flat_map(|(_, items)| items.iter().map(|(k, _)| *k))
+}
+
+/// fdmodoki が書いた見出し・説明か（今の版・以前の版）
+fn is_our_note(t: &str) -> bool {
+    t == FILE_HEAD
+        || t == QUICK_NOTE
+        || t == QUICK_DIRS_NOTE
+        || OLD_NOTES.contains(&t)
+        || (t.starts_with("; ---- ") && t.ends_with(" ----"))
+        || GROUPS.iter().flat_map(|(_, items)| items.iter()).any(|(_, note)| note.split("\r\n").any(|l| l == t))
+}
+
+/// 設定の行の置き場所の名前（quick_x はキーごと、quick= はディレクトリごと）
+fn slot_of(k: &str, v: &str) -> Option<String> {
+    if k == "quick" {
+        return Some(format!("quick={}", v.trim().to_lowercase()));
+    }
+    if let Some(c) = quick_key(k) {
+        return Some(format!("quick_{}", c.to_ascii_lowercase()));
+    }
+    known_keys().any(|x| x == k).then(|| k.to_string())
+}
 const QUICK_NOTE: &str = "; クイックアクセス：quick_キー=ディレクトリ（キーは英数字 1 文字）";
 const QUICK_DIRS_NOTE: &str = "; キーなしのクイックアクセス：quick=ディレクトリ（何行でも）";
 
@@ -452,101 +537,145 @@ impl Config {
 
     /// ファイルが無いときに書く内容
     fn template(&self) -> String {
-        let mut s = String::from("; fdmodoki 設定ファイル\r\n[fdmodoki]\r\n");
-        for (k, note) in ITEMS {
-            push_item(&mut s, note, k, &self.value_of(k).unwrap_or_default());
-        }
-        s.push_str(QUICK_NOTE);
-        s.push_str("\r\n");
-        for (k, v) in &self.quick {
-            s.push_str(&format!("quick_{}={}\r\n", k.to_ascii_lowercase(), v));
-        }
-        s.push_str(QUICK_DIRS_NOTE);
-        s.push_str("\r\n");
-        for d in &self.quick_dirs {
-            s.push_str(&format!("quick={}\r\n", d));
-        }
-        s
+        self.merged("")
     }
 
-    /// 今のファイルに今の設定を書き込んだ内容。コメント・順番・知らない行は残し、
-    /// 値の意味が変わった行だけ書き換える（`1` と `true` のような書き方の違いはそのまま）
+    /// 今のファイルに今の設定を書き込んだ内容。内容ごとのまとまり（GROUPS）の順に、見出しと説明を付けて書き直す。
+    /// - 値の意味が変わっていない行は書いたまま残す（`1` と `true`、`"` 付きのパスなど）
+    /// - ユーザーのコメントは、すぐ後ろの設定と一緒に移す。`; bg_image=...` のように設定をコメントにした行は、その設定のすぐ後ろへ
+    /// - 知らない設定・おかしな行は、直せるように末尾にまとめて残す
     fn merged(&self, old: &str) -> String {
-        let mut out = String::new();
-        let mut seen: HashSet<String> = HashSet::new();
-        let mut dirs_kept: Vec<String> = Vec::new();
+        use std::collections::HashMap;
+        let bom = old.starts_with('\u{feff}');
+        let mut head: Vec<String> = Vec::new(); // [fdmodoki] より前のコメント
+        let mut before: HashMap<String, Vec<String>> = HashMap::new();
+        let mut after: HashMap<String, Vec<String>> = HashMap::new();
+        let mut written: HashMap<String, String> = HashMap::new(); // 置き場所 → 書かれていた行
+        let mut unknown: Vec<String> = Vec::new();
+        let mut pending: Vec<String> = Vec::new();
+        let mut in_section = false;
         for line in old.lines() {
-            let t = line.trim_start_matches('\u{feff}').trim();
-            let eq = line.find('=');
-            let (false, Some(eq)) = (is_comment(t), eq) else {
-                out.push_str(line);
-                out.push_str("\r\n");
+            let line = line.trim_start_matches('\u{feff}').trim_end();
+            let t = line.trim();
+            if t.is_empty() || is_our_note(t) {
                 continue;
-            };
-            let k = line[..eq].trim_start_matches('\u{feff}').trim().to_ascii_lowercase();
-            let raw = &line[eq + 1..];
-            if k == "quick" {
-                // キーなしのクイックアクセスは、登録が残っている行だけ残す（同じものが 2 行あれば 1 行に）
-                let v = raw.trim();
-                if self.quick_dirs.iter().any(|d| d.eq_ignore_ascii_case(v)) && !dirs_kept.iter().any(|d: &String| d.eq_ignore_ascii_case(v)) {
-                    dirs_kept.push(v.to_string());
-                    out.push_str(line);
-                    out.push_str("\r\n");
+            }
+            if t.starts_with('[') {
+                if !in_section {
+                    head.append(&mut pending);
                 }
+                in_section = true;
                 continue;
             }
-            let is_quick = quick_key(&k).is_some();
-            if is_quick {
-                seen.insert(format!("quick_{}", quick_key(&k).unwrap_or(' ').to_ascii_lowercase()));
-            } else {
-                seen.insert(k.clone());
-            }
-            match self.value_of(&k) {
-                // 登録をやめたクイックアクセスは行ごと消す
-                None if is_quick => continue,
-                // 知らない設定（書き間違いなど）は直せるようにそのまま残す
-                None => out.push_str(line),
-                Some(new) => {
-                    let mut probe = Config::default();
-                    let same = probe.apply(&k, raw.trim()).is_ok() && probe.value_of(&k).as_deref() == Some(new.as_str());
-                    if same {
-                        out.push_str(line);
-                    } else {
-                        // 「=」の後ろの空白は書いたまま残す
-                        let lead = &raw[..raw.len() - raw.trim_start().len()];
-                        out.push_str(&line[..=eq]);
-                        out.push_str(lead);
-                        out.push_str(&new);
+            if t.starts_with(';') || t.starts_with('#') {
+                // 設定をコメントにした行は、その設定の後ろへ
+                let body = t.trim_start_matches([';', '#']).trim();
+                if let Some(eq) = body.find('=') {
+                    if let Some(slot) = slot_of(&body[..eq].trim().to_ascii_lowercase(), &body[eq + 1..]) {
+                        after.entry(slot).or_default().push(line.to_string());
+                        continue;
                     }
                 }
+                pending.push(line.to_string());
+                continue;
             }
-            out.push_str("\r\n");
-        }
-        // ファイルに無い設定を足す
-        for (k, note) in ITEMS {
-            if !seen.contains(*k) {
-                push_item(&mut out, note, k, &self.value_of(k).unwrap_or_default());
+            let slot = line.find('=').and_then(|eq| slot_of(&line[..eq].trim().to_ascii_lowercase(), &line[eq + 1..]));
+            match slot {
+                Some(slot) => {
+                    before.entry(slot.clone()).or_default().append(&mut pending);
+                    written.insert(slot, line.to_string());
+                }
+                None => {
+                    unknown.append(&mut pending);
+                    unknown.push(line.to_string());
+                }
             }
         }
-        let new_quick: Vec<_> = self.quick.iter().filter(|(k, _)| !seen.contains(&format!("quick_{}", k.to_ascii_lowercase()))).collect();
-        if !new_quick.is_empty() && !old.contains(QUICK_NOTE) {
-            out.push_str(QUICK_NOTE);
+        let trailing = pending;
+
+        let mut out = String::new();
+        if bom {
+            out.push('\u{feff}');
+        }
+        let mut put = |s: &str| {
+            out.push_str(s);
             out.push_str("\r\n");
+        };
+        put(FILE_HEAD);
+        for l in &head {
+            put(l);
         }
-        for (k, v) in new_quick {
-            out.push_str(&format!("quick_{}={}\r\n", k.to_ascii_lowercase(), v));
+        put("[fdmodoki]");
+        // 1 つの設定を書く（前のコメント・説明・値の行・後ろのコメント）
+        let item = |put: &mut dyn FnMut(&str), slot: &str, note: &str, k: &str, v: &str| {
+            for l in before.get(slot).into_iter().flatten() {
+                put(l);
+            }
+            if !note.is_empty() {
+                for l in note.split("\r\n") {
+                    put(l);
+                }
+            }
+            put(&self.line_for(k, v, written.get(slot).map(String::as_str)));
+            for l in after.get(slot).into_iter().flatten() {
+                put(l);
+            }
+        };
+        for (gi, (name, items)) in GROUPS.iter().enumerate() {
+            if gi == QUICK_AT {
+                put("");
+                put(&heading(QUICK_HEADING));
+                put(QUICK_NOTE);
+                for (c, v) in &self.quick {
+                    let k = format!("quick_{}", c.to_ascii_lowercase());
+                    item(&mut put, &k, "", &k, v);
+                }
+                put(QUICK_DIRS_NOTE);
+                for d in &self.quick_dirs {
+                    item(&mut put, &format!("quick={}", d.trim().to_lowercase()), "", "quick", d);
+                }
+            }
+            put("");
+            put(&heading(name));
+            for (k, note) in items.iter() {
+                item(&mut put, k, note, k, &self.value_of(k).unwrap_or_default());
+            }
         }
-        let new_dirs: Vec<_> = self.quick_dirs.iter().filter(|d| !dirs_kept.iter().any(|k| k.eq_ignore_ascii_case(d))).collect();
-        if !new_dirs.is_empty() && !old.contains(QUICK_DIRS_NOTE) {
-            out.push_str(QUICK_DIRS_NOTE);
-            out.push_str("\r\n");
+        if !unknown.is_empty() {
+            put("");
+            put(&heading(UNKNOWN_HEADING));
+            for l in &unknown {
+                put(l);
+            }
         }
-        for d in new_dirs {
-            out.push_str(&format!("quick={}\r\n", d));
+        if !trailing.is_empty() {
+            put("");
+            for l in &trailing {
+                put(l);
+            }
         }
         out
     }
 
+    /// 設定 1 行。書かれていた行と値の意味が同じならその行のまま、違えば値だけ書き換える
+    fn line_for(&self, k: &str, v: &str, old: Option<&str>) -> String {
+        let Some(old) = old else { return format!("{}={}", k, v) };
+        let Some(eq) = old.find('=') else { return format!("{}={}", k, v) };
+        let raw = &old[eq + 1..];
+        if k == "quick" || k.starts_with("quick_") {
+            if raw.trim() == v {
+                return old.to_string();
+            }
+        } else {
+            let mut probe = Config::default();
+            if probe.apply(k, raw.trim()).is_ok() && probe.value_of(k).as_deref() == Some(v) {
+                return old.to_string();
+            }
+        }
+        // 「=」の前後の書き方は残す
+        let lead = &raw[..raw.len() - raw.trim_start().len()];
+        format!("{}{}{}", &old[..=eq], lead, v)
+    }
     /// 保存する。今のファイルを読めなかったら（消えた・押さえられているなど）書かない
     pub fn save_to(&self, p: &Path) {
         if let Some(d) = p.parent() {
@@ -564,14 +693,6 @@ impl Config {
             let _ = std::fs::rename(&tmp, p);
         }
     }
-}
-
-fn push_item(s: &mut String, note: &str, k: &str, v: &str) {
-    if !note.is_empty() {
-        s.push_str(note);
-        s.push_str("\r\n");
-    }
-    s.push_str(&format!("{}={}\r\n", k, v));
 }
 
 #[cfg(test)]
@@ -626,30 +747,59 @@ mod tests {
         c.save_to(&p);
         let text = std::fs::read_to_string(&p).unwrap();
         let lines: Vec<&str> = text.lines().collect();
-        // 先頭からユーザーの書いたとおり（コメント・順番・「0」の書き方・不明な行）
-        assert_eq!(
-            &lines[..8],
-            [
-                "\u{feff}; わたしのメモ",
-                "[fdmodoki]",
-                "# 文字は大きめ",
-                "font_size = 18",
-                "show_hidden=0",
-                "editor=C:\\Tools\\ed.exe",
-                "fnot=xyz",
-                "quick_a=C:\\a",
-            ]
-        );
+        let at = |s: &str| lines.iter().position(|l| *l == s).unwrap_or_else(|| panic!("{s} が無い:\n{text}"));
+        // [fdmodoki] より前のコメントは先頭に残る
+        assert_eq!(&lines[..3], ["\u{feff}; fdmodoki 設定ファイル", "; わたしのメモ", "[fdmodoki]"]);
+        // 内容ごとのまとまりの順に並ぶ。書き方（「 = 」「0」）は残り、コメントはすぐ後ろの設定と一緒に移る
+        assert!(at("; ---- 表示 ----") < at("# 文字は大きめ"));
+        assert_eq!(at("# 文字は大きめ") + 2, at("font_size = 18"), "コメント・説明・設定の順");
+        assert!(at("font_size = 18") < at("show_hidden=0"));
+        assert!(at("show_hidden=0") < at("editor=C:\\Tools\\ed.exe"));
+        assert!(at("quick_a=C:\\a") < at("quick_c=C:\\c"));
+        assert!(at("quick_c=C:\\c") < at("last_dir=D:\\x"));
+        // 知らない設定は末尾にまとめて残す
+        assert!(at("; ---- fdmodoki が使っていない設定（書き間違いなど。直すか消してください） ----") < at("fnot=xyz"));
+        assert_eq!(lines.last(), Some(&"fnot=xyz"));
         assert!(!text.contains("quick_b"), "消したクイックアクセスは行ごと消える");
-        // 無かった設定は説明つきで末尾に足される
-        assert!(text.contains("last_dir=D:\\x") && text.contains("; Q キーの動作") && text.contains("quick_c=C:\\c"));
-        assert_eq!(text.matches("font_size").count(), 1);
+        assert!(text.contains("; Q キーの動作"));        assert_eq!(text.matches("font_size").count(), 1);
         // もう一度保存しても内容は変わらない
         let again = Config::load_from(&p);
         again.save_to(&p);
         assert_eq!(std::fs::read_to_string(&p).unwrap(), text);
         assert_eq!(again.font_size, 18);
         assert_eq!(again.quick.len(), 2);
+    }
+
+    /// 以前の版の並びのファイル：説明は今のものに置き換え、設定をコメントにした行はその設定の後ろへ
+    #[test]
+    fn old_layout_is_regrouped() {
+        let p = tmp("regroup");
+        let old = "; fdmodoki 設定ファイル\r\n[fdmodoki]\r\nfont_size=16\r\n; name / ext / size / date / none\r\nsort=date\r\n\
+                   ; 背景画像（空なら無し。画面より小さい画像はタイル状に並べる。B キーで表示・非表示）\r\n;   PNG / JPEG / GIF / BMP / WebP / TIFF / MAG など\r\n\
+                   bg_image=C:\\a.jpg\r\n; bg_image=C:\\b.mag\r\n; テキストビューアの文字色\r\ncolor_view=255,255,255\r\nquick_z=C:\\z\r\n\
+                   ; 私のメモ：ここから下は試し\r\ncolor_dir=1,2,3\r\nwin_x=10\r\nwin_y=20\r\n";
+        std::fs::write(&p, old).unwrap();
+        let c = Config::load_from(&p);
+        assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+        c.save_to(&p);
+        let text = std::fs::read_to_string(&p).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        let at = |s: &str| lines.iter().position(|l| *l == s).unwrap_or_else(|| panic!("{s} が無い:\n{text}"));
+        // 以前の説明は残らない（今の説明だけ）
+        for gone in ["; name / ext / size / date / none", ";   PNG / JPEG / GIF / BMP / WebP / TIFF / MAG など", "; テキストビューアの文字色"] {
+            assert!(!lines.contains(&gone), "{gone}\n{text}");
+        }
+        assert_eq!(text.matches("; fdmodoki 設定ファイル").count(), 1);
+        assert_eq!(at("bg_image=C:\\a.jpg") + 1, at("; bg_image=C:\\b.mag"));
+        assert_eq!(at("; 私のメモ：ここから下は試し") + 4, at("color_dir=1,2,3"), "コメント・3 行の説明・設定の順");
+        assert!(at("color_dir=1,2,3") < at("bg_image=C:\\a.jpg"));
+        assert!(at("bg_image=C:\\a.jpg") < at("color_view=255,255,255"));
+        assert!(at("quick_z=C:\\z") < at("win_x=10"));
+        // ファイルに無かった設定も、それぞれのまとまりに入る
+        assert!(at("; ---- 操作 ----") < at("q_key=quit") && at("q_key=quit") < at("; ---- 起動とディレクトリの移動 ----"));
+        // もう一度保存しても変わらない
+        Config::load_from(&p).save_to(&p);
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), text);
     }
 
     #[test]
