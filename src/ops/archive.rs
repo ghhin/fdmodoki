@@ -1336,15 +1336,24 @@ impl Worker {
         // 集計（gzip は全体を一度伸長することになるが、ファイル数と合計を先に出す）
         let (mut files, mut bytes) = (0u64, 0u64);
         if let Ok(mut ta) = open_tar(archive, gz) {
+            // gzip は CRC で中身の正しさが分かるので、集計中に壊れていると分かれば何も置かずにやめる
+            // （壊れたメンバーの中身で既存のファイルを置き換えない）
+            let broken = |w: &mut Self, e: io::Error| w.note_error(format!("{}: 書庫が壊れているため解凍しません: {}", disp_path(archive), e));
             let mut intact = true;
-            if let Ok(entries) = ta.entries() {
-                for e in entries {
+            match ta.entries() {
+                Err(e) if gz => return broken(self, e),
+                Err(_) => {}
+                Ok(entries) => for e in entries {
                     if self.cancelled() {
                         return;
                     }
-                    let Ok(e) = e else {
-                        intact = false;
-                        break;
+                    let e = match e {
+                        Ok(e) => e,
+                        Err(e) if gz => return broken(self, e),
+                        Err(_) => {
+                            intact = false;
+                            break;
+                        }
                     };
                     let chosen = self.sel.is_none() || matches!(self.entry_parts(&tar_name(&e)), Ok(Some(p)) if !p.is_empty());
                     if tar_kind(&e) == TarKind::File && chosen {
@@ -1356,10 +1365,7 @@ impl Worker {
             // gzip は末尾の CRC・長さまで読んで初めて壊れているか分かるので、展開を始める前に確かめる
             if gz && intact {
                 if let Err(e) = tar_drain_rest(ta) {
-                    if self.cancelled() {
-                        return;
-                    }
-                    return self.note_error(format!("{}: 書庫が壊れているため解凍しません: {}", disp_path(archive), e));
+                    return broken(self, e);
                 }
             }
         }

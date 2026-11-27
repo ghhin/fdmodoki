@@ -2898,6 +2898,28 @@ mod tests {
         let p = run_job(JobKind::Unpack, vec![mp], Some(d.path("multi")), overwrite);
         assert_eq!((p.ok_files, p.failed), (1, 0), "{:?}", p.errors);
         assert_eq!(read(&d.path("multi").join("a.txt")), "AAA");
+
+        // 最初のメンバーの CRC が壊れている：集計中に分かるので、既存のファイルを置き換えずにやめる
+        let mut first = Vec::new();
+        {
+            let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            io::Write::write_all(&mut e, &raw[..1024]).unwrap();
+            first.extend(e.finish().unwrap());
+        }
+        let k = first.len();
+        first[k - 8] ^= 0xFF;
+        let mut rest = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        io::Write::write_all(&mut rest, &raw[1024..]).unwrap();
+        first.extend(rest.finish().unwrap());
+        let ep = d.path("early.tgz");
+        std::fs::write(&ep, &first).unwrap();
+        let out = d.path("early");
+        std::fs::create_dir(&out).unwrap();
+        write(&out.join("a.txt"), "OLD");
+        let p = run_job(JobKind::Unpack, vec![ep], Some(out.clone()), overwrite);
+        assert_eq!(p.ok_files, 0, "{:?}", p.errors);
+        assert!(p.errors.iter().any(|e| e.contains("壊れている")), "{:?}", p.errors);
+        assert_eq!(read(&out.join("a.txt")), "OLD");
         assert!(d.leftovers().is_empty(), "{:?}", d.leftovers());
     }
 
