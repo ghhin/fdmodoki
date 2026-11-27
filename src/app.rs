@@ -162,8 +162,6 @@ pub struct App {
     new_visits: Vec<String>,
     /// 最後に描いた時計（変わったときだけ描き直す）
     clock_shown: String,
-    /// 再配置バッファ（DEL で蓄え INS で戻す。表示上の並べ替えのみ）
-    reorder: Vec<Entry>,
     /// マークしたファイルの連続名前変更の残り
     rename_queue: Vec<OsString>,
     /// 上書き確認で最後に選んだ決め方（次の確認の初期値）
@@ -232,7 +230,6 @@ impl App {
             visited: Vec::new(),
             new_visits: Vec::new(),
             clock_shown: String::new(),
-            reorder: Vec::new(),
             rename_queue: Vec::new(),
             conflict_sel: CONFLICT_SKIP,
             arc: None,
@@ -403,7 +400,6 @@ impl App {
             }
         }
         self.nav_hist = false;
-        self.reorder.clear();
         if !self.mask.is_empty() {
             let m = self.mask.clone();
             list.retain(|e| e.is_dir || fsutil::mask_match(&m, &e.disp));
@@ -465,7 +461,6 @@ impl App {
             if let Some(name) = a.dir.pop() {
                 self.marks.clear();
                 self.top = 0;
-                self.reorder.clear();
                 self.arc_show(Some(OsString::from(name)), false);
             } else {
                 self.arc_leave();
@@ -505,7 +500,6 @@ impl App {
         };
         self.arc = Some(ArcView { path, items: listing.items, dir: Vec::new(), files: HashMap::new() });
         self.marks.clear();
-        self.reorder.clear();
         self.top = 0;
         self.cursor = 0;
         self.arc_show(None, false);
@@ -592,7 +586,6 @@ impl App {
                 while !a.dir.is_empty() && !a.items.iter().any(|it| it.parts.len() > a.dir.len() && it.parts[..a.dir.len()] == a.dir[..]) {
                     a.dir.pop();
                 }
-                self.reorder.clear();
                 self.arc_show(None, true);
                 if l.error.is_some() {
                     self.arc_note(l.skipped, l.error);
@@ -1202,8 +1195,7 @@ impl App {
                 _ if letter('C') => self.set_cursor(c + page),
                 _ if letter('T') => self.set_cursor(0),
                 _ if letter('B') => self.set_cursor(isize::MAX),
-                _ if letter('G') => self.cmd_reorder_store(),
-                _ if letter('V') => self.cmd_reorder_restore(),
+                _ if letter('G') || letter('V') => self.not_yet("再配置"),
                 _ if letter('L') => self.cmd_drive_menu(),
                 _ if letter('F') => self.cmd_windows_search(),
                 _ if letter('K') => self.not_yet("アイコン表示"),
@@ -1332,12 +1324,8 @@ impl App {
                 self.cmd_end_mark();
                 Outcome::None
             }
-            VK_INSERT => {
-                self.cmd_reorder_restore();
-                Outcome::None
-            }
-            VK_DELETE => {
-                self.cmd_reorder_store();
+            VK_INSERT | VK_DELETE => {
+                self.not_yet("再配置");
                 Outcome::None
             }
             VK_F1 => self.normal_char('?'),
@@ -1448,7 +1436,7 @@ impl App {
                 'u' if self.arc.is_some() => self.start_arc_extract(),
                 'u' => self.start_unpack(),
                 'v' => self.cmd_view(),
-                'w' => self.not_yet("再配置書込（NTFS では効果がありません）"),
+                'w' => self.not_yet("再配置書込"),
                 'x' => {
                     let init = match self.cur() {
                         Some(e) if !e.is_parent => {
@@ -1633,7 +1621,6 @@ impl App {
             if e.is_dir {
                 a.dir.push(e.disp.clone());
                 self.marks.clear();
-                self.reorder.clear();
                 self.top = 0;
                 self.arc_show(None, false);
             } else if is_image(&e.disp) {
@@ -2157,35 +2144,6 @@ impl App {
             }
         };
         if text.is_empty() { None } else { Some(text) }
-    }
-
-    /// DEL: カーソル位置のファイルを再配置バッファへ（最大 5 個）
-    fn cmd_reorder_store(&mut self) {
-        let Some(e) = self.cur() else { return };
-        if e.is_parent {
-            return;
-        }
-        if self.reorder.len() >= 5 {
-            self.set_error("再配置バッファがいっぱいです（最大 5 個）。INS で戻してください".into());
-            return;
-        }
-        let e = self.entries.remove(self.cursor);
-        self.reorder.push(e);
-        self.set_cursor(self.cursor as isize);
-        self.set_info(format!("再配置バッファ: {} 個（INS で指定位置に戻す）", self.reorder.len()));
-    }
-
-    /// INS: 再配置バッファのファイルをカーソル位置に戻す
-    fn cmd_reorder_restore(&mut self) {
-        let Some(e) = self.reorder.pop() else {
-            self.set_error("再配置バッファは空です（DEL で蓄える）".into());
-            return;
-        };
-        // "." ".." より前には置かない
-        let min = self.entries.iter().take_while(|e| e.is_parent).count();
-        let at = self.cursor.max(min).min(self.entries.len());
-        self.entries.insert(at, e);
-        self.cursor = at;
     }
 
     fn start_dest_input(&mut self, kind: JobKind) {
@@ -2999,9 +2957,6 @@ impl App {
         if !self.mask.is_empty() {
             right.push_str(&format!("[{}] ", self.mask));
         }
-        if !self.reorder.is_empty() {
-            right.push_str(&format!("[蓄え {}] ", self.reorder.len()));
-        }
         if self.date_kind != 0 {
             right.push_str(&format!("{} ", DATE_LABEL[self.date_kind as usize]));
         }
@@ -3736,7 +3691,6 @@ Space  マークして次へ     Tab  カーソルを動かさずにマーク
 Home  全ファイルにマーク（マークがあれば全解除）   End  ディレクトリも含めて全マーク（あれば反転）
 Ctrl+A  全ファイルにマーク   Shift+Home  Ctrl+Z  マーク反転
 *  ワイルドカードに合うファイルにマーク     +  全マーク   -  反転
-DEL  ファイルを再配置バッファへ（最大5個）   INS  カーソル位置へ戻す
 
 ■ その他
 Q  Shift+F11  Ctrl+Q  Esc   終了（設定 q_key=quick なら Q はクイックアクセス）   Shift+Esc  最小化
@@ -3752,7 +3706,7 @@ Ctrl+T 先頭  Ctrl+B 最後  Ctrl+R/C 前頁/次頁  Ctrl+N 行指定  Ctrl+M �
 Esc  戻る
 
 ■ 未実装
-T ツリー  W 再配置書込  G 大文字小文字  Ctrl+K アイコン  Ctrl+P MIEL
+T ツリー  W DEL INS Ctrl+G Ctrl+V 再配置  G 大文字小文字  Ctrl+K アイコン  Ctrl+P MIEL
 
 マウス: クリック=選択 ダブルクリック=開く 右クリック=マーク
 設定ファイル: %APPDATA%\\fdmodoki\\fdmodoki.ini";
@@ -4106,7 +4060,7 @@ mod tests {
     }
 
     #[test]
-    fn new_file_reorder_date_and_columns() {
+    fn new_file_date_and_columns() {
         let (t, mut app) = setup("misc");
         key(&mut app, 'n');
         typed(&mut app, "new.txt\r");
@@ -4117,17 +4071,15 @@ mod tests {
         key(&mut app, 'n');
         typed(&mut app, "keep.txt\r");
         assert_eq!(std::fs::read_to_string(t.0.join("keep.txt")).unwrap(), "KEEP");
-        // DEL で蓄えて INS で戻す
+        // DEL / INS（再配置）は未実装：一覧もディスクも変えない
         app.reload();
         goto(&mut app, "a.txt");
+        let n = app.entries.len();
         press(&mut app, VK_DELETE, false, false, None);
-        assert!(app.entries.iter().all(|e| e.disp != "a.txt"));
-        assert!(screen(&mut app).contains("[蓄え 1]"));
-        press(&mut app, VK_END, false, false, None); // マーク反転（カーソルは動かない）
-        app.cursor = app.entries.len() - 1;
         press(&mut app, VK_INSERT, false, false, None);
-        assert_eq!(app.entries[app.cursor].disp, "a.txt");
-        assert!(t.0.join("a.txt").exists(), "ディスク上のファイルには触れない");
+        assert_eq!(app.entries.len(), n);
+        assert_eq!(app.cur().unwrap().disp, "a.txt");
+        assert!(t.0.join("a.txt").exists());
         // . で日付表示切替、数字で列数
         key(&mut app, '.');
         assert!(screen(&mut app).contains("作成日"));
