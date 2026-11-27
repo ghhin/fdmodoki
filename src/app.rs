@@ -72,6 +72,8 @@ struct MenuItem {
 
 /// キーの無いメニュー項目（クイックアクセスのキーなし登録。カーソルを合わせて Enter で選ぶ）
 const NO_KEY: char = '\0';
+/// クイックアクセスの「今のディレクトリを登録」（Ins で選ぶ。文字入力では選ばれない私用領域の文字）
+const ADD_KEY: char = '\u{E000}';
 
 enum Modal {
     Input { title: String, hint: String, edit: LineEdit, purpose: InputPurpose, hist: Hist },
@@ -992,12 +994,18 @@ impl App {
             }
             return Outcome::None;
         }
+        // クイックアクセスの一覧で Ins: 今のディレクトリを登録（WinFD と同じ）
+        if vk == VK_INSERT && matches!(self.modal, Some(Modal::Menu { purpose: MenuPurpose::Quick, .. })) {
+            self.modal = None;
+            self.menu_done(MenuPurpose::Quick, &MenuItem { key: ADD_KEY, label: String::new() });
+            return Outcome::None;
+        }
         // クイックアクセスの一覧で Del: カーソル位置の登録を消す
         if vk == VK_DELETE {
             if let Some(Modal::Menu { items, sel, purpose: MenuPurpose::Quick, .. }) = &self.modal {
                 let key = items[*sel].key;
                 let label = items[*sel].label.clone();
-                if key != '+' {
+                if key != ADD_KEY {
                     let sel = *sel;
                     self.update_cfg(|c| {
                         if key == NO_KEY {
@@ -1519,12 +1527,12 @@ impl App {
             self.cfg.quick.iter().map(|(k, v)| MenuItem { key: *k, label: v.clone() }).collect();
         // キーなしの登録は後ろに（カーソルを合わせて Enter）
         items.extend(self.cfg.quick_dirs.iter().map(|d| MenuItem { key: NO_KEY, label: d.clone() }));
-        items.push(MenuItem { key: '+', label: "今のディレクトリを登録".into() });
+        items.push(MenuItem { key: ADD_KEY, label: "今のディレクトリを登録（Ins）".into() });
         // 今いるディレクトリの項目にカーソル
         let here = disp_path(&self.cwd);
         let sel = items.iter().position(|i| i.label.eq_ignore_ascii_case(&here)).unwrap_or(0);
         self.modal = Some(Modal::Menu {
-            title: "クイックアクセス（+:登録 Del:削除）".into(),
+            title: "クイックアクセス（Ins:登録 Del:削除）".into(),
             items,
             sel,
             purpose: MenuPurpose::Quick,
@@ -2767,7 +2775,7 @@ impl App {
                 }
             }
             MenuPurpose::Quick => {
-                if item.key == '+' {
+                if item.key == ADD_KEY {
                     // キーは空のままでも登録できる（一覧でカーソルを合わせて Enter で開く）
                     let free: String = ('A'..='Z').chain('0'..='9').filter(|k| !self.cfg.quick.contains_key(k)).take(3).collect();
                     let edit = LineEdit::new("", vec![]);
@@ -3225,7 +3233,7 @@ impl App {
                 for (r, (i, it)) in items.iter().enumerate().skip(off).take(h - 2).enumerate() {
                     let a = if i == *sel { attr::CURSOR } else { attr::DIALOG };
                     g.fill(x + 1, y + 1 + r, w - 2, ' ', a);
-                    let key = if it.key == NO_KEY { ' ' } else { it.key };
+                    let key = if it.key == NO_KEY || it.key == ADD_KEY { ' ' } else { it.key };
                     g.put(x + 2, y + 1 + r, &format!("[{}] {}", key, it.label), a, w - 4);
                 }
             }
@@ -4449,8 +4457,10 @@ mod tests {
         app.go(sub.clone(), None);
         key(&mut app, 'q');
         assert!(matches!(app.modal, Some(Modal::Menu { purpose: MenuPurpose::Quick, .. })));
-        // + で今のディレクトリを登録（キー W で）
+        // + では登録しない。Ins で今のディレクトリを登録（キー W で）
         typed(&mut app, "+");
+        assert!(matches!(app.modal, Some(Modal::Menu { purpose: MenuPurpose::Quick, .. })));
+        press(&mut app, VK_INSERT, false, false, None);
         assert!(matches!(app.modal, Some(Modal::Input { purpose: InputPurpose::QuickAdd(_), .. })));
         typed(&mut app, "w\r");
         assert_eq!(app.cfg.quick.get(&'W').map(String::as_str), Some(disp_path(&sub).as_str()));
@@ -4492,14 +4502,18 @@ mod tests {
         app.cfg.q_key = "quick".into();
         app.go(sub.clone(), None);
         // キーを打たずに Enter でキーなしの登録
-        typed(&mut app, "q+\r");
+        key(&mut app, 'q');
+        press(&mut app, VK_INSERT, false, false, None);
+        typed(&mut app, "\r");
         assert_eq!(app.cfg.quick_dirs, vec![disp_path(&sub)]);
         assert!(app.cfg.quick.is_empty());
         let text = std::fs::read_to_string(&app.cfg_path).unwrap();
         assert!(text.contains(&format!("quick={}", disp_path(&sub))), "{text}");
         assert_eq!(Config::load_from(&app.cfg_path).quick_dirs, vec![disp_path(&sub)]);
         // 同じ場所をもう一度登録しても増えない
-        typed(&mut app, "q+\r");
+        key(&mut app, 'q');
+        press(&mut app, VK_INSERT, false, false, None);
+        typed(&mut app, "\r");
         assert_eq!(app.cfg.quick_dirs.len(), 1);
         // 一覧では [ ] で表示し、カーソルを合わせて Enter で開く
         app.go(root.clone(), None);
@@ -4518,7 +4532,9 @@ mod tests {
         key(&mut app, '\r');
         assert_eq!(app.cwd, sub);
         // キーを付けて登録し直すと、キーなしの登録はキー付きに移る
-        typed(&mut app, "q+k\r");
+        key(&mut app, 'q');
+        press(&mut app, VK_INSERT, false, false, None);
+        typed(&mut app, "k\r");
         assert!(app.cfg.quick_dirs.is_empty());
         assert_eq!(app.cfg.quick.get(&'K').map(String::as_str), Some(disp_path(&sub).as_str()));
         // キーなしの登録を Del で削除
