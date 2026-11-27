@@ -3104,7 +3104,8 @@ impl App {
         } else {
             attr::FILE
         };
-        let a = if is_cur { if marked { attr::CURSOR_MARKED } else { attr::CURSOR } } else { base };
+        // カーソルはその行の色（ファイル・ディレクトリ・属性などの設定色）の反転。マークしたものはマークの色のまま
+        let a = if is_cur { if marked { attr::CURSOR_MARKED } else { base | attr::REVERSE } } else { base };
         let inner = w.saturating_sub(if x + w < g.cols { 1 } else { 0 });
         g.fill(x, y, inner, ' ', a);
         let mark = if marked { "*" } else { " " };
@@ -4731,6 +4732,33 @@ mod tests {
         assert_eq!(crate::grid::PALETTE[attr::ATTR_S as usize].0, 0xFF00FF);
         assert_eq!(crate::grid::PALETTE[attr::ATTR_H as usize].0, 0x0000FF);
         assert_eq!(crate::grid::PALETTE[attr::ATTR_R as usize].0, 0x00FF00);
+    }
+
+    #[test]
+    fn cursor_is_reverse_of_entry_color() {
+        let (_t, mut app) = setup("cursorcolor");
+        app.cfg.color_dir = 0x112233;
+        app.cfg.color_file = 0x445566;
+        app.cfg.color_hidden = 0x778899;
+        let mut g = Grid::new(80, 20);
+        app.draw(&mut g);
+        let cur = |app: &mut App, name: &str| {
+            app.cursor = app.entries.iter().position(|e| e.disp == name).unwrap();
+            let mut g = Grid::new(60, 1);
+            app.draw_entry(&mut g, app.cursor, 0, 0, 60);
+            let a = g.cells[2].attr;
+            (a, crate::grid::color(a))
+        };
+        // ディレクトリはディレクトリの色、ファイルはファイルの色の反転（文字は背景の黒）
+        assert_eq!(cur(&mut app, "sub"), (attr::DIR | attr::REVERSE, (0x000000, 0x112233)));
+        assert_eq!(cur(&mut app, "a.txt"), (attr::FILE | attr::REVERSE, (0x000000, 0x445566)));
+        // 属性の色が付いたものはその色の反転
+        let i = app.entries.iter().position(|e| e.disp == "a.txt").unwrap();
+        app.entries[i].attrs = fsutil::ATTR_HIDDEN;
+        assert_eq!(cur(&mut app, "a.txt").1, (0x000000, 0x778899));
+        // マークしたものはマークのカーソル色のまま
+        app.marks.insert(app.entries[i].name.clone());
+        assert_eq!(cur(&mut app, "a.txt").0, attr::CURSOR_MARKED);
     }
 
     #[test]

@@ -43,6 +43,8 @@ pub mod attr {
     pub const FILE: Attr = 23;
     /// テキストビューアの本文
     pub const VIEW: Attr = 24;
+    /// 他の属性に足すと文字色と背景色を入れ替える（一覧のカーソル：その行の色の反転）
+    pub const REVERSE: Attr = 0x80;
 }
 
 /// (前景色, 背景色) を 0xRRGGBB で
@@ -87,6 +89,10 @@ pub fn set_fg(a: Attr, rgb: u32) {
 
 /// 表示する (前景色, 背景色)。文字色は設定で変えていればその色
 pub fn color(a: Attr) -> (u32, u32) {
+    if a & attr::REVERSE != 0 {
+        let (fg, bg) = color(a & !attr::REVERSE);
+        return (bg, fg);
+    }
     let (fg, bg) = PALETTE[a as usize];
     match FG.with(|f| f[a as usize].get()) {
         u32::MAX => (fg, bg),
