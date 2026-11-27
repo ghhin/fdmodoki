@@ -2836,6 +2836,95 @@ mod tests {
         assert!(d.leftovers().is_empty(), "{:?}", d.leftovers());
     }
 
+    /// gzip 末尾（CRC・長さ）の検査と、連結・詰め物のある tar.gz
+    #[test]
+    fn tar_gz_trailer_is_checked() {
+        let d = TempDir::new("targzcrc");
+        let src = d.path("src");
+        std::fs::create_dir(&src).unwrap();
+        write(&src.join("a.txt"), "AAA");
+        let gp = d.path("ok.tar.gz");
+        let p = run_job(JobKind::Pack, vec![src.join("a.txt")], Some(gp.clone()), overwrite);
+        assert!(p.errors.is_empty(), "{:?}", p.errors);
+        let good = std::fs::read(&gp).unwrap();
+
+        // CRC を壊す：何も置かずに失敗する
+        let mut bad = good.clone();
+        let n = bad.len();
+        bad[n - 8] ^= 0xFF;
+        let bp = d.path("crc.tar.gz");
+        std::fs::write(&bp, &bad).unwrap();
+        let out = d.path("crc");
+        let p = run_job(JobKind::Unpack, vec![bp.clone()], Some(out.clone()), overwrite);
+        assert_eq!(p.ok_files, 0, "{:?}", p.errors);
+        assert!(p.errors.iter().any(|e| e.contains("壊れている")), "{:?}", p.errors);
+        assert!(!out.join("a.txt").exists());
+        // 長さを壊しても同じ
+        let mut bad = good.clone();
+        bad[n - 1] ^= 0x01;
+        std::fs::write(&bp, &bad).unwrap();
+        let p = run_job(JobKind::Unpack, vec![bp.clone()], Some(d.path("len")), overwrite);
+        assert_eq!(p.ok_files, 0, "{:?}", p.errors);
+
+        // 後ろが 0 の詰め物なら正常（gzip と同じ）
+        let mut padded = good.clone();
+        padded.extend(std::iter::repeat_n(0u8, 3000));
+        let pp = d.path("pad.tar.gz");
+        std::fs::write(&pp, &padded).unwrap();
+        let p = run_job(JobKind::Unpack, vec![pp], Some(d.path("pad")), overwrite);
+        assert_eq!((p.ok_files, p.failed), (1, 0), "{:?}", p.errors);
+        assert_eq!(read(&d.path("pad").join("a.txt")), "AAA");
+        // 後ろに 0 以外のごみがあれば壊れているとみなす
+        let mut junk = padded.clone();
+        junk.extend_from_slice(b"junk");
+        std::fs::write(&bp, &junk).unwrap();
+        let p = run_job(JobKind::Unpack, vec![bp.clone()], Some(d.path("junk")), overwrite);
+        assert_eq!(p.ok_files, 0, "{:?}", p.errors);
+
+        // 複数メンバーの gzip（tar 全体を 2 つに分けて圧縮）も読める
+        let raw = {
+            let mut v = Vec::new();
+            io::Read::read_to_end(&mut flate2::read::GzDecoder::new(&good[..]), &mut v).unwrap();
+            v
+        };
+        let mut multi = Vec::new();
+        for part in [&raw[..700], &raw[700..]] {
+            let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            io::Write::write_all(&mut e, part).unwrap();
+            multi.extend(e.finish().unwrap());
+        }
+        let mp = d.path("multi.tgz");
+        std::fs::write(&mp, &multi).unwrap();
+        let p = run_job(JobKind::Unpack, vec![mp], Some(d.path("multi")), overwrite);
+        assert_eq!((p.ok_files, p.failed), (1, 0), "{:?}", p.errors);
+        assert_eq!(read(&d.path("multi").join("a.txt")), "AAA");
+        assert!(d.leftovers().is_empty(), "{:?}", d.leftovers());
+    }
+
+    /// 更新日時が範囲外の tar でも落ちない（日時は付けずに扱う）
+    #[test]
+    fn tar_huge_mtime_does_not_panic() {
+        let d = TempDir::new("tarmtime");
+        let tp = d.path("t.tar");
+        {
+            let mut b = tar::Builder::new(File::create(&tp).unwrap());
+            for (name, t) in [("max.txt", u64::MAX), ("big.txt", 1u64 << 40)] {
+                let mut h = tar::Header::new_gnu();
+                h.set_size(2);
+                h.set_mode(0o644);
+                h.set_mtime(t);
+                b.append_data(&mut h, name, &b"OK"[..]).unwrap();
+            }
+            b.finish().unwrap();
+        }
+        let l = list_archive(&tp).unwrap();
+        assert_eq!(l.items.len(), 2);
+        assert!(l.items.iter().all(|i| i.modified.is_none()));
+        let p = run_job(JobKind::Unpack, vec![tp], Some(d.path("out")), overwrite);
+        assert_eq!((p.ok_files, p.failed), (2, 0), "{:?}", p.errors);
+        assert_eq!(read(&d.path("out").join("max.txt")), "OK");
+    }
+
     // ------------------------------------------------------------ 書き込み先フォルダの差し替え
 
     /// 問い合わせの待ち時間に、書き込み先フォルダ（とその上位）を差し替えようとする。

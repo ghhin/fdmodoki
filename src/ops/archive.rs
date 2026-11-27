@@ -130,8 +130,61 @@ type TarReader = tar::Archive<Box<dyn Read>>;
 fn open_tar(archive: &Path, gz: bool) -> Result<TarReader, String> {
     let f = File::open(archive).map_err(|e| format!("{}: {}", disp_path(archive), err_text(&e)))?;
     let r = BufReader::with_capacity(CHUNK, f);
-    let r: Box<dyn Read> = if gz { Box::new(flate2::read::MultiGzDecoder::new(r)) } else { Box::new(r) };
+    let r: Box<dyn Read> = if gz { Box::new(GzMembers::new(r)) } else { Box::new(r) };
     Ok(tar::Archive::new(r))
+}
+
+/// 連結された gzip（複数メンバー）を順に伸長する。各メンバーの末尾（CRC・長さ）は flate2 が検査する。
+/// 最後のメンバーの後ろが 0 だけ（ブロック単位の詰め物）なら終わりとみなす（gzip と同じ）
+struct GzMembers<R: io::BufRead> {
+    cur: Option<flate2::bufread::GzDecoder<R>>,
+    done: bool,
+}
+
+impl<R: io::BufRead> GzMembers<R> {
+    fn new(r: R) -> Self {
+        GzMembers { cur: Some(flate2::bufread::GzDecoder::new(r)), done: false }
+    }
+}
+
+impl<R: io::BufRead> Read for GzMembers<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            if self.done || buf.is_empty() {
+                return Ok(0);
+            }
+            let dec = self.cur.as_mut().expect("gzip");
+            let n = dec.read(buf)?;
+            if n > 0 {
+                return Ok(n);
+            }
+            // メンバーが終わった。続きがあれば次のメンバー、0 だけなら終わり
+            let mut r = self.cur.take().expect("gzip").into_inner();
+            let mut padding = false;
+            loop {
+                let b = r.fill_buf()?;
+                if b.is_empty() {
+                    self.done = true;
+                    return Ok(0);
+                }
+                if b[0] != 0 {
+                    if padding {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, "gzip の後ろに余分なデータがあります"));
+                    }
+                    break;
+                }
+                padding = true;
+                let z = b.iter().take_while(|&&c| c == 0).count();
+                r.consume(z);
+            }
+            self.cur = Some(flate2::bufread::GzDecoder::new(r));
+        }
+    }
+}
+
+/// tar の終わりより後ろを読み切る（tar.gz では gzip 末尾の CRC・長さの検査まで進める）
+fn tar_drain_rest(ta: TarReader) -> io::Result<()> {
+    io::copy(&mut ta.into_inner(), &mut io::sink()).map(|_| ())
 }
 
 /// tar の項目の種類
@@ -162,7 +215,9 @@ fn tar_name(e: &tar::Entry<'_, Box<dyn Read>>) -> String {
 }
 
 fn tar_mtime(e: &tar::Entry<'_, Box<dyn Read>>) -> Option<SystemTime> {
-    e.header().mtime().ok().filter(|&s| s > 0).map(|s| SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(s))
+    // 9999 年末より後は日時として扱わない（壊れた・細工された見出しで桁あふれさせない）
+    const MAX: u64 = 253_402_300_799;
+    e.header().mtime().ok().filter(|&s| s > 0 && s <= MAX).and_then(|s| SystemTime::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(s)))
 }
 
 /// tar に入れるファイルの権限。先頭が「#!」（スクリプト）か ELF（Linux の実行ファイル）なら実行可能にする
@@ -1281,17 +1336,30 @@ impl Worker {
         // 集計（gzip は全体を一度伸長することになるが、ファイル数と合計を先に出す）
         let (mut files, mut bytes) = (0u64, 0u64);
         if let Ok(mut ta) = open_tar(archive, gz) {
+            let mut intact = true;
             if let Ok(entries) = ta.entries() {
                 for e in entries {
                     if self.cancelled() {
                         return;
                     }
-                    let Ok(e) = e else { break };
+                    let Ok(e) = e else {
+                        intact = false;
+                        break;
+                    };
                     let chosen = self.sel.is_none() || matches!(self.entry_parts(&tar_name(&e)), Ok(Some(p)) if !p.is_empty());
                     if tar_kind(&e) == TarKind::File && chosen {
                         files += 1;
                         bytes += e.size();
                     }
+                }
+            }
+            // gzip は末尾の CRC・長さまで読んで初めて壊れているか分かるので、展開を始める前に確かめる
+            if gz && intact {
+                if let Err(e) = tar_drain_rest(ta) {
+                    if self.cancelled() {
+                        return;
+                    }
+                    return self.note_error(format!("{}: 書庫が壊れているため解凍しません: {}", disp_path(archive), e));
                 }
             }
         }
