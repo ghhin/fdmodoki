@@ -5,7 +5,11 @@
 //!   - 解凍：UTF-8 として正しい名前は UTF-8、そうでなければ Shift_JIS（CP932）として読む。
 //! - LHA（.lzh / .lha）も自前で扱う。展開は delharc、作成は lh5・ヘッダーレベル 1（ops/lha.rs）。
 //!   名前は Shift_JIS（展開時は UTF-8 として正しければ UTF-8）。
-//! - それ以外の形式（7z / rar / tar.* / cab / iso）は Windows 標準の tar.exe（bsdtar）で
+//! - tar / tar.gz（.tgz）も自前で読み書きする（Linux とのやりとり用）。
+//!   - 作成：名前は UTF-8（長い名前は GNU 形式）。権限はディレクトリ 755・ファイル 644、
+//!     先頭が「#!」か ELF のファイルは 755（スクリプトや実行ファイルが Linux でそのまま動くように）。
+//!   - 展開：名前は UTF-8 として正しければ UTF-8、そうでなければ Shift_JIS。リンク・特殊ファイルは展開しない。
+//! - それ以外の形式（7z / rar / tar.bz2 / tar.xz / cab / iso など）は Windows 標準の tar.exe（bsdtar）で
 //!   解凍先の中の作業フォルダへ展開してから、通常の移動と同じ手順（上書き確認・保護）で配置する。
 //!
 //! どちらも既存ファイルの扱いはコピーと同じ：一時ファイルへ書き出し、確認してから置き換える。
@@ -30,6 +34,7 @@ use super::lha::{self, LhaArchive, LhaErr};
 enum Out {
     Zip(ZipWriter<BufWriter<File>>),
     Lha(LhaArchive),
+    Tar(tar::Builder<TarSink>),
 }
 
 impl Out {
@@ -37,8 +42,156 @@ impl Out {
         match self {
             Out::Zip(zw) => zw.finish().map_err(zip_err).and_then(|w| w.into_inner().map_err(|e| e.into_error())),
             Out::Lha(a) => a.finish(),
+            Out::Tar(b) => b.into_inner()?.finish(),
         }
     }
+}
+
+/// tar の書き込み先（そのまま / gzip で圧縮）
+enum TarSink {
+    Plain(BufWriter<File>),
+    Gz(flate2::write::GzEncoder<BufWriter<File>>),
+}
+
+impl Write for TarSink {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        match self {
+            TarSink::Plain(w) => w.write(b),
+            TarSink::Gz(w) => w.write(b),
+        }
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            TarSink::Plain(w) => w.flush(),
+            TarSink::Gz(w) => w.flush(),
+        }
+    }
+}
+
+impl TarSink {
+    fn finish(self) -> io::Result<File> {
+        let w = match self {
+            TarSink::Plain(w) => w,
+            TarSink::Gz(g) => g.finish()?,
+        };
+        w.into_inner().map_err(|e| e.into_error())
+    }
+}
+
+/// tar の項目の中身を渡す（進み具合を表示し、中断できる。読めなかったら覚えておく）。
+/// 見出しに書いた大きさより先は読まず、足りなければエラーにする（書庫が壊れないように）
+struct TarFeed<'a> {
+    f: &'a mut File,
+    w: &'a Worker,
+    base: u64,
+    done: u64,
+    left: u64,
+    cancelled: bool,
+    read_err: Option<io::Error>,
+}
+
+impl Read for TarFeed<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.left == 0 {
+            return Ok(0);
+        }
+        if self.w.cancelled() {
+            self.cancelled = true;
+            return Err(io::Error::other("中断しました"));
+        }
+        let want = buf.len().min(self.left.min(CHUNK as u64) as usize);
+        let n = loop {
+            match self.f.read(&mut buf[..want]) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    self.read_err = Some(io::Error::new(e.kind(), e.to_string()));
+                    return Err(e);
+                }
+                Ok(n) => break n,
+            }
+        };
+        if n == 0 {
+            let e = io::Error::new(io::ErrorKind::UnexpectedEof, "読んでいる途中でファイルが小さくなりました");
+            self.read_err = Some(io::Error::new(e.kind(), e.to_string()));
+            return Err(e);
+        }
+        self.left -= n as u64;
+        self.done += n as u64;
+        let mut p = self.w.p();
+        p.cur_done = self.done;
+        p.proc_bytes = self.base + self.done;
+        Ok(n)
+    }
+}
+
+type TarReader = tar::Archive<Box<dyn Read>>;
+
+/// tar / tar.gz を開く（gzip は連結されたものも最後まで読む）
+fn open_tar(archive: &Path, gz: bool) -> Result<TarReader, String> {
+    let f = File::open(archive).map_err(|e| format!("{}: {}", disp_path(archive), err_text(&e)))?;
+    let r = BufReader::with_capacity(CHUNK, f);
+    let r: Box<dyn Read> = if gz { Box::new(flate2::read::MultiGzDecoder::new(r)) } else { Box::new(r) };
+    Ok(tar::Archive::new(r))
+}
+
+/// tar の項目の種類
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
+enum TarKind {
+    File,
+    Dir,
+    Link,
+    /// FIFO・デバイスなど
+    Special,
+    /// 拡張見出し（pax のグローバル見出しなど。項目ではない）
+    Meta,
+}
+
+fn tar_kind(e: &tar::Entry<'_, Box<dyn Read>>) -> TarKind {
+    use tar::EntryType as T;
+    match e.header().entry_type() {
+        T::Regular | T::Continuous | T::GNUSparse => TarKind::File,
+        T::Directory => TarKind::Dir,
+        T::Symlink | T::Link => TarKind::Link,
+        T::XGlobalHeader | T::XHeader | T::GNULongName | T::GNULongLink => TarKind::Meta,
+        _ => TarKind::Special,
+    }
+}
+
+fn tar_name(e: &tar::Entry<'_, Box<dyn Read>>) -> String {
+    decode_name(&e.path_bytes())
+}
+
+fn tar_mtime(e: &tar::Entry<'_, Box<dyn Read>>) -> Option<SystemTime> {
+    e.header().mtime().ok().filter(|&s| s > 0).map(|s| SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(s))
+}
+
+/// tar に入れるファイルの権限。先頭が「#!」（スクリプト）か ELF（Linux の実行ファイル）なら実行可能にする
+fn tar_file_mode(f: &mut File) -> io::Result<u32> {
+    use io::{Seek, SeekFrom};
+    let mut head = [0u8; 4];
+    let mut n = 0;
+    while n < 4 {
+        match f.read(&mut head[n..]) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    f.seek(SeekFrom::Start(0))?;
+    Ok(if head[..n].starts_with(b"#!") || head[..n] == *b"\x7fELF" { 0o755 } else { 0o644 })
+}
+
+fn tar_header(kind: tar::EntryType, size: u64, mode: u32, modified: Option<SystemTime>) -> tar::Header {
+    let mut h = tar::Header::new_gnu();
+    h.set_entry_type(kind);
+    h.set_size(size);
+    h.set_mode(mode);
+    h.set_uid(0);
+    h.set_gid(0);
+    let t = modified.and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+    h.set_mtime(t);
+    h
 }
 
 /// 書庫の項目を一時ファイルへ書き出す処理（ZIP / LHA で共通の展開手順に渡す）
@@ -238,7 +391,24 @@ pub fn list_archive(archive: &Path) -> Result<ArcListing, String> {
                 }
             }
         }
-        _ => return Err(format!("{}: 中を見られるのは zip と lzh だけです", disp_path(archive))),
+        Some(f @ (ArchiveFormat::Tar | ArchiveFormat::TarGz)) => {
+            let mut ta = open_tar(archive, f == ArchiveFormat::TarGz)?;
+            let entries = ta.entries().map_err(|e| format!("{}: tar として読めません: {}", disp_path(archive), e))?;
+            for (i, e) in entries.enumerate() {
+                match e {
+                    Ok(e) => match tar_kind(&e) {
+                        TarKind::Meta => {}
+                        TarKind::Special => out.skipped += 1,
+                        k => push(&mut out, &tar_name(&e), k == TarKind::Dir, k == TarKind::Link, e.size(), tar_mtime(&e), i),
+                    },
+                    Err(e) => {
+                        out.error = Some(format!("以降の項目を読めません（書庫が壊れています）: {}", e));
+                        break;
+                    }
+                }
+            }
+        }
+        _ => return Err(format!("{}: 中を見られるのは zip・lzh・tar・tar.gz だけです", disp_path(archive))),
     }
     Ok(out)
 }
@@ -278,7 +448,18 @@ pub fn read_archive_entry(archive: &Path, index: usize, limit: u64) -> Result<(V
             }
             Ok((data, total))
         }
-        _ => Err("中を見られるのは zip と lzh だけです".into()),
+        Some(f @ (ArchiveFormat::Tar | ArchiveFormat::TarGz)) => {
+            let mut ta = open_tar(archive, f == ArchiveFormat::TarGz)?;
+            let mut entries = ta.entries().map_err(|e| format!("tar として読めません: {}", e))?;
+            let e = entries
+                .nth(index)
+                .ok_or_else(|| "項目が見つかりません（書庫が変わりました）".to_string())?
+                .map_err(|e| format!("書庫が壊れています: {}", e))?;
+            let total = e.size();
+            e.take(limit).read_to_end(&mut data).map_err(|e| err_text(&e))?;
+            Ok((data, total))
+        }
+        _ => Err("中を見られるのは zip・lzh・tar・tar.gz だけです".into()),
     }
 }
 
@@ -307,8 +488,12 @@ pub enum ArchiveFormat {
     Zip,
     /// 自前で読み書き（作成は MS-DOS の LHA でも読める形式）
     Lha,
-    /// tar.exe で展開
+    /// 自前で読み書き
     Tar,
+    /// 自前で読み書き（.tar.gz / .tgz）
+    TarGz,
+    /// tar.exe で展開
+    Other,
 }
 
 /// 名前から書庫の形式を判定する（解凍できるものだけ）
@@ -320,11 +505,22 @@ pub fn archive_format(name: &str) -> Option<ArchiveFormat> {
     if n.ends_with(".lzh") || n.ends_with(".lha") {
         return Some(ArchiveFormat::Lha);
     }
-    const TAR: &[&str] = &[
-        ".7z", ".rar", ".tar", ".tgz", ".tar.gz", ".tbz", ".tbz2", ".tar.bz2", ".txz", ".tar.xz", ".tzst",
-        ".tar.zst", ".tar.lzma", ".cab", ".iso", ".cpio", ".xar",
+    if n.ends_with(".tar") {
+        return Some(ArchiveFormat::Tar);
+    }
+    if n.ends_with(".tar.gz") || n.ends_with(".tgz") {
+        return Some(ArchiveFormat::TarGz);
+    }
+    const OTHER: &[&str] = &[
+        ".7z", ".rar", ".tbz", ".tbz2", ".tar.bz2", ".txz", ".tar.xz", ".tzst", ".tar.zst", ".tar.lzma", ".cab", ".iso", ".cpio", ".xar",
     ];
-    TAR.iter().any(|e| n.ends_with(e)).then_some(ArchiveFormat::Tar)
+    OTHER.iter().any(|e| n.ends_with(e)).then_some(ArchiveFormat::Other)
+}
+
+/// 作れる書庫なら拡張子（「tar.gz」のように 2 段のものも含む）
+pub fn pack_ext(name: &str) -> Option<&'static str> {
+    let n = name.to_lowercase();
+    ["tar.gz", "tgz", "tar", "zip", "lzh", "lha"].into_iter().find(|e| n.ends_with(&format!(".{}", e)))
 }
 
 /// 書庫内の名前をパスの要素へ分ける。展開してはいけない名前は理由を返す。
@@ -536,6 +732,11 @@ impl Worker {
         let mut packed = (0u64, 0u64);
         let mut out = match archive_format(&target.to_string_lossy()) {
             Some(ArchiveFormat::Lha) => Out::Lha(LhaArchive::new(file)),
+            Some(ArchiveFormat::Tar) => Out::Tar(tar::Builder::new(TarSink::Plain(BufWriter::with_capacity(CHUNK, file)))),
+            Some(ArchiveFormat::TarGz) => Out::Tar(tar::Builder::new(TarSink::Gz(flate2::write::GzEncoder::new(
+                BufWriter::with_capacity(CHUNK, file),
+                flate2::Compression::default(),
+            )))),
             _ => Out::Zip(ZipWriter::new(BufWriter::with_capacity(CHUNK, file)).set_auto_large_file()),
         };
         let mut stop = None;
@@ -664,7 +865,7 @@ impl Worker {
                     return Ok(());
                 }
             },
-            Out::Zip(_) => None,
+            Out::Zip(_) | Out::Tar(_) => None,
         };
         match kind_of(&md) {
             Kind::FileLink | Kind::DirLink => {
@@ -683,6 +884,10 @@ impl Worker {
                         a.add_dir(sjis.as_deref().unwrap_or_default(), lha::dos_time(md.modified().ok())).map_err(fatal)?;
                     }
                     Out::Lha(_) => {}
+                    Out::Tar(b) => {
+                        let mut h = tar_header(tar::EntryType::Directory, 0, 0o755, md.modified().ok());
+                        b.append_data(&mut h, format!("{}/", parts.join("/")), io::empty()).map_err(fatal)?;
+                    }
                 }
                 for n in names {
                     let child = path.join(&n);
@@ -745,6 +950,32 @@ impl Worker {
                         // 失敗した項目は LhaArchive が取り除く
                         a.add_file(sjis.as_deref().unwrap_or_default(), lha::dos_time(md.modified().ok()), &mut f, &mut progress)
                     }
+                    Out::Tar(b) => {
+                        let mode = match tar_file_mode(&mut f) {
+                            Ok(m) => m,
+                            Err(e) => {
+                                self.end_item(base, size);
+                                self.item_fail(format!("{}: {}", disp_path(path), err_text(&e)));
+                                return Ok(());
+                            }
+                        };
+                        let mut h = tar_header(tar::EntryType::Regular, size, mode, md.modified().ok());
+                        let mut feed = TarFeed { f: &mut f, w: self, base, done: 0, left: size, cancelled: false, read_err: None };
+                        match b.append_data(&mut h, parts.join("/"), &mut feed) {
+                            Ok(()) => Ok(size),
+                            Err(_) if feed.cancelled => Err(LhaErr::Cancelled),
+                            // 見出しを書いた後なので項目だけを外せない。書きかけの書庫は捨てる
+                            Err(_) if feed.read_err.is_some() => {
+                                let e = feed.read_err.take().unwrap();
+                                return Err(Stop::Fatal(format!(
+                                    "{}: 読めなくなったため書庫の作成をやめました: {}",
+                                    disp_path(path),
+                                    err_text(&e)
+                                )));
+                            }
+                            Err(e) => Err(LhaErr::Write(e)),
+                        }
+                    }
                 };
                 self.end_item(base, size);
                 match r {
@@ -786,10 +1017,11 @@ impl Worker {
         match archive_format(&name) {
             Some(ArchiveFormat::Zip) => self.unpack_zip(archive, &dest),
             Some(ArchiveFormat::Lha) => self.unpack_lha(archive, &dest),
-            Some(ArchiveFormat::Tar) if self.sel.is_some() => {
-                self.note_error(format!("{}: 一部だけの解凍は zip と lzh だけです", disp_path(archive)))
+            Some(f @ (ArchiveFormat::Tar | ArchiveFormat::TarGz)) => self.unpack_tar_native(archive, &dest, f == ArchiveFormat::TarGz),
+            Some(ArchiveFormat::Other) if self.sel.is_some() => {
+                self.note_error(format!("{}: 一部だけの解凍は zip・lzh・tar・tar.gz だけです", disp_path(archive)))
             }
-            Some(ArchiveFormat::Tar) => self.unpack_tar(archive, &dest),
+            Some(ArchiveFormat::Other) => self.unpack_tar(archive, &dest),
             None => self.note_error(format!("{}: 対応していない形式です", disp_path(archive))),
         }
     }
@@ -1039,6 +1271,98 @@ impl Worker {
                 Err(e) => {
                     self.note_error(format!("{}: 以降の項目を読めません（書庫が壊れています）: {}", disp_path(archive), e));
                     break;
+                }
+            }
+        }
+    }
+
+    /// tar / tar.gz を自前で展開する
+    fn unpack_tar_native(&mut self, archive: &Path, dest: &Path, gz: bool) {
+        // 集計（gzip は全体を一度伸長することになるが、ファイル数と合計を先に出す）
+        let (mut files, mut bytes) = (0u64, 0u64);
+        if let Ok(mut ta) = open_tar(archive, gz) {
+            if let Ok(entries) = ta.entries() {
+                for e in entries {
+                    if self.cancelled() {
+                        return;
+                    }
+                    let Ok(e) = e else { break };
+                    let chosen = self.sel.is_none() || matches!(self.entry_parts(&tar_name(&e)), Ok(Some(p)) if !p.is_empty());
+                    if tar_kind(&e) == TarKind::File && chosen {
+                        files += 1;
+                        bytes += e.size();
+                    }
+                }
+            }
+        }
+        {
+            let mut p = self.p();
+            p.total_files = files;
+            p.total_bytes = bytes;
+            p.phase = "解凍中".into();
+        }
+        let mut ta = match open_tar(archive, gz) {
+            Ok(t) => t,
+            Err(m) => return self.note_error(m),
+        };
+        let entries = match ta.entries() {
+            Ok(e) => e,
+            Err(e) => return self.note_error(format!("{}: tar として読めません: {}", disp_path(archive), e)),
+        };
+        let mut held = HashMap::new();
+        for e in entries {
+            if self.cancelled() {
+                break;
+            }
+            let mut e = match e {
+                Ok(e) => e,
+                Err(e) => {
+                    self.note_error(format!("{}: 以降の項目を読めません（書庫が壊れています）: {}", disp_path(archive), e));
+                    break;
+                }
+            };
+            let kind = tar_kind(&e);
+            if kind == TarKind::Meta {
+                continue;
+            }
+            let name = tar_name(&e);
+            let parts = match self.entry_parts(&name) {
+                Ok(None) => continue,
+                Ok(Some(p)) if p.is_empty() => continue,
+                Ok(Some(p)) => p,
+                Err(m) => {
+                    self.item_fail(format!("{}: {}: {}", disp_path(archive), name, m));
+                    continue;
+                }
+            };
+            let dst = parts.iter().fold(dest.to_path_buf(), |p, c| p.join(c));
+            match kind {
+                TarKind::Dir => {
+                    if let Err(m) = self.ensure_dirs(dest, &parts, &mut held) {
+                        self.note_error(m);
+                    }
+                }
+                TarKind::Link => self.item_fail(format!("{}: リンクは展開しません", disp_path(&dst))),
+                TarKind::Special => self.item_fail(format!("{}: 特殊ファイル（FIFO・デバイスなど）は展開しません", disp_path(&dst))),
+                TarKind::Meta => {}
+                TarKind::File => {
+                    if let Err(m) = self.ensure_dirs(dest, &parts[..parts.len() - 1], &mut held) {
+                        self.item_fail(m);
+                        continue;
+                    }
+                    let info = FileInfo { size: e.size(), modified: tar_mtime(&e) };
+                    let size = info.size;
+                    let mut fill = |w: &Worker, out: &mut File, base: u64| -> Result<(), CopyErr> {
+                        let n = w.pump(&mut e, out, base).map_err(pump_err)?;
+                        if n < size {
+                            return Err(CopyErr::Io(io::Error::other("書庫が途中で終わっています")));
+                        }
+                        Ok(())
+                    };
+                    if let Flow::Abort = self.unpack_entry(archive, &dst, info, &mut fill) {
+                        self.cancel.store(true, Ordering::Relaxed);
+                        break;
+                    }
                 }
             }
         }

@@ -1592,7 +1592,7 @@ impl Worker {
 mod archive;
 mod lha;
 mod recycle;
-pub use archive::{archive_format, list_archive, read_archive_entry, ArcItem, ArchiveFormat};
+pub use archive::{archive_format, list_archive, pack_ext, read_archive_entry, ArcItem, ArchiveFormat};
 /// ごみ箱へ移すときに Windows が何か出すときの持ち主ウィンドウ（メインウィンドウ）
 pub static RECYCLE_OWNER: AtomicIsize = AtomicIsize::new(0);
 
@@ -2410,6 +2410,32 @@ mod tests {
         got.sort();
         assert_eq!(got, ["a.txt", "deep", r"deep\x.txt", "empty"]);
 
+        // tar.gz（Linux 側で作ったような、名前が「./」で始まるもの）
+        let tp = d.path("s.tar.gz");
+        {
+            let gz = flate2::write::GzEncoder::new(File::create(&tp).unwrap(), flate2::Compression::default());
+            let mut b = tar::Builder::new(gz);
+            for (name, data) in [("./docs/a.txt", "A"), ("./docs/b.txt", "B"), ("./docs/deep/x.txt", "X"), ("./top.txt", "T")] {
+                let mut h = tar::Header::new_gnu();
+                h.set_size(data.len() as u64);
+                h.set_mode(0o644);
+                b.append_data(&mut h, name, data.as_bytes()).unwrap();
+            }
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(tar::EntryType::Directory);
+            h.set_mode(0o755);
+            h.set_size(0);
+            b.append_data(&mut h, "./docs/empty/", io::empty()).unwrap();
+            b.into_inner().unwrap().finish().unwrap();
+        }
+        let out = d.path("tout");
+        let p = run_job_sel(JobKind::Unpack, vec![tp.clone()], Some(out.clone()), Some(sel()), overwrite);
+        assert!(p.errors.is_empty(), "{:?}", p.errors);
+        assert_eq!((p.ok_files, p.failed, p.total_files), (2, 0, 2));
+        let mut got: Vec<String> = walk(&out).iter().map(|x| x.strip_prefix(&out).unwrap().to_string_lossy().to_string()).collect();
+        got.sort();
+        assert_eq!(got, ["a.txt", "deep", r"deep\x.txt", "empty"]);
+
         // 書庫の一番上から選ぶ（base が空）と、フォルダごと作る
         let top = UnpackSel { base: vec![], picks: vec![vec!["docs".into()]] };
         let p = run_job_sel(JobKind::Unpack, vec![zp.clone()], Some(d.path("zout2")), Some(top), overwrite);
@@ -2420,7 +2446,7 @@ mod tests {
         // tar.exe で扱う形式は一部だけの解凍に対応しない
         write(&d.path("x.7z"), "not");
         let p = run_job_sel(JobKind::Unpack, vec![d.path("x.7z")], Some(d.path("o7")), Some(sel()), overwrite);
-        assert!(p.errors.iter().any(|e| e.contains("zip と lzh だけ")), "{:?}", p.errors);
+        assert!(p.errors.iter().any(|e| e.contains("zip・lzh・tar・tar.gz だけ")), "{:?}", p.errors);
         assert!(d.leftovers().is_empty(), "{:?}", d.leftovers());
     }
 
@@ -2450,7 +2476,16 @@ mod tests {
         assert_eq!(decode_name(&raw), "表示ソフト");
         assert_eq!(decode_name("日本語😀".as_bytes()), "日本語😀");
         assert_eq!(archive_format("A.ZIP"), Some(ArchiveFormat::Zip));
-        assert_eq!(archive_format("a.tar.gz"), Some(ArchiveFormat::Tar));
+        assert_eq!(archive_format("a.tar.gz"), Some(ArchiveFormat::TarGz));
+        assert_eq!(archive_format("A.TGZ"), Some(ArchiveFormat::TarGz));
+        assert_eq!(archive_format("a.tar"), Some(ArchiveFormat::Tar));
+        assert_eq!(archive_format("a.tar.bz2"), Some(ArchiveFormat::Other));
+        assert_eq!(archive_format("a.7z"), Some(ArchiveFormat::Other));
+        assert_eq!(pack_ext("x.TAR.GZ"), Some("tar.gz"));
+        assert_eq!(pack_ext("x.tgz"), Some("tgz"));
+        assert_eq!(pack_ext("x.tar"), Some("tar"));
+        assert_eq!(pack_ext("x.lzh"), Some("lzh"));
+        assert_eq!(pack_ext("x.7z"), None);
         assert_eq!(archive_format("a.gz"), None);
         assert_eq!(archive_format("a.txt"), None);
     }
@@ -2662,6 +2697,142 @@ mod tests {
         let p = run_job(JobKind::Unpack, vec![d.path("bad.7z")], Some(out.clone()), overwrite);
         assert!(!p.errors.is_empty());
         assert!(std::fs::read_dir(&out).unwrap().next().is_none());
+        assert!(d.leftovers().is_empty(), "{:?}", d.leftovers());
+    }
+
+    /// tar.exe（bsdtar）で一覧を出す（-tv）。行ごと
+    fn tar_list(archive: &Path) -> Vec<String> {
+        let out = std::process::Command::new(tar_exe()).arg("-tvf").arg("-").stdin(File::open(archive).unwrap()).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).lines().map(str::to_string).collect()
+    }
+
+    #[test]
+    fn tar_and_tar_gz_roundtrip() {
+        let d = TempDir::new("tarnative");
+        let src = d.path("データ");
+        std::fs::create_dir_all(src.join("サブ").join("空")).unwrap();
+        write(&src.join("日本語①.txt"), "あいう");
+        write(&src.join("サブ").join("emoji😀.txt"), "E");
+        write(&src.join("run.sh"), "#!/bin/sh\necho hi\n");
+        // 100 バイトを超える名前（GNU の長い名前）
+        let long = format!("{}.txt", "長".repeat(40));
+        write(&src.join(&long), "L");
+        let big = d.path("big.bin");
+        make_file(&big, 3);
+        let old = SystemTime::now() - Duration::from_secs(86400 * 400);
+        OpenOptions::new().write(true).open(&big).unwrap().set_modified(old).unwrap();
+        for name in ["出力.tar", "出力.tar.gz", "出力.tgz"] {
+            let ap = d.path(name);
+            let p = run_job(JobKind::Pack, vec![src.clone(), big.clone()], Some(ap.clone()), overwrite);
+            assert!(p.errors.is_empty(), "{}: {:?}", name, p.errors);
+            assert_eq!((p.ok_files, p.failed), (5, 0), "{}", name);
+            if name != "出力.tar" {
+                assert_eq!(&std::fs::read(&ap).unwrap()[..2], b"\x1f\x8b", "{}: gzip になっていない", name);
+            }
+            // 一覧（自前）
+            let l = list_archive(&ap).unwrap();
+            assert!(l.error.is_none() && l.skipped == 0, "{:?}", l);
+            let names: Vec<String> = l.items.iter().map(|i| i.parts.join("/")).collect();
+            for n in ["データ", "データ/日本語①.txt", "データ/サブ/空", "データ/サブ/emoji😀.txt", "データ/run.sh", &format!("データ/{}", long), "big.bin"] {
+                assert!(names.iter().any(|x| x == n), "{} not in {:?}", n, names);
+            }
+            let i = l.items.iter().find(|i| i.parts.join("/") == "データ/日本語①.txt").unwrap();
+            assert_eq!(read_archive_entry(&ap, i.index, 1 << 20).unwrap(), ("あいう".as_bytes().to_vec(), 9));
+            // Windows の tar.exe（bsdtar）でも読める。スクリプトは実行可能、ほかは 644・ディレクトリは 755
+            if tar_exe().exists() {
+                let lines = tar_list(&ap);
+                let mode = |n: &str| lines.iter().find(|l| l.ends_with(n)).map(|l| l[..10].to_string()).unwrap_or_else(|| panic!("{} not in {:?}", n, lines));
+                assert_eq!(mode("run.sh"), "-rwxr-xr-x");
+                assert_eq!(mode("big.bin"), "-rw-r--r--");
+                assert_eq!(mode("空/"), "drwxr-xr-x");
+            }
+            // 解凍（自前）
+            let out = d.path(&format!("out-{}", name));
+            let p = run_job(JobKind::Unpack, vec![ap.clone()], Some(out.clone()), overwrite);
+            assert!(p.errors.is_empty(), "{}: {:?}", name, p.errors);
+            assert_eq!((p.ok_files, p.failed, p.total_files), (5, 0, 5), "{}", name);
+            assert_eq!(read(&out.join("データ").join("日本語①.txt")), "あいう");
+            assert_eq!(read(&out.join("データ").join("サブ").join("emoji😀.txt")), "E");
+            assert_eq!(read(&out.join("データ").join(&long)), "L");
+            assert!(out.join("データ").join("サブ").join("空").is_dir());
+            assert_eq!(std::fs::read(out.join("big.bin")).unwrap(), std::fs::read(&big).unwrap());
+            let m = std::fs::metadata(out.join("big.bin")).unwrap().modified().unwrap();
+            let diff = m.duration_since(old).unwrap_or_else(|e| e.duration());
+            assert!(diff <= Duration::from_secs(2), "{:?}", diff);
+            assert!(d.leftovers().is_empty(), "{:?}", d.leftovers());
+        }
+        // tar.exe（bsdtar）で作った tar.gz（名前は「./」で始まる）も自前で読める。
+        // tar.exe は絵文字などの名前で異常終了するので、ここでは簡単な名前で作る
+        if tar_exe().exists() {
+            let s = d.path("bsdsrc");
+            std::fs::create_dir_all(s.join("sub")).unwrap();
+            write(&s.join("日本語.txt"), "J");
+            write(&s.join("sub").join("b.txt"), "B");
+            tar(&s, &["-czf", "..\\bsd.tgz", "."]);
+            let out = d.path("from-bsdtar");
+            let p = run_job(JobKind::Unpack, vec![d.path("bsd.tgz")], Some(out.clone()), overwrite);
+            assert!(p.errors.is_empty(), "{:?}", p.errors);
+            assert_eq!(p.ok_files, 2);
+            assert_eq!(read(&out.join("日本語.txt")), "J");
+            assert_eq!(read(&out.join("sub").join("b.txt")), "B");
+        }
+    }
+
+    #[test]
+    fn tar_links_bad_names_and_broken() {
+        let d = TempDir::new("tarodd");
+        let tp = d.path("odd.tar");
+        {
+            let mut b = tar::Builder::new(File::create(&tp).unwrap());
+            let mut h = tar::Header::new_gnu();
+            h.set_size(2);
+            h.set_mode(0o644);
+            b.append_data(&mut h, "ok.txt", &b"OK"[..]).unwrap();
+            // Linux では使えるが Windows では使えない名前（tar クレートは Windows では書かせないので見出しへ直接書く）
+            for raw in ["what?.txt", "a:b.txt"] {
+                let mut h = tar::Header::new_gnu();
+                h.set_size(2);
+                h.set_mode(0o644);
+                h.as_gnu_mut().unwrap().name[..raw.len()].copy_from_slice(raw.as_bytes());
+                h.set_cksum();
+                b.append(&h, &b"XX"[..]).unwrap();
+            }
+            let mut l = tar::Header::new_gnu();
+            l.set_entry_type(tar::EntryType::Symlink);
+            l.set_size(0);
+            b.append_link(&mut l, "link", "ok.txt").unwrap();
+            let mut f = tar::Header::new_gnu();
+            f.set_entry_type(tar::EntryType::Fifo);
+            f.set_size(0);
+            b.append_data(&mut f, "fifo", io::empty()).unwrap();
+            b.finish().unwrap();
+        }
+        let l = list_archive(&tp).unwrap();
+        assert_eq!(l.items.iter().map(|i| i.parts.join("/")).collect::<Vec<_>>(), ["ok.txt"]);
+        assert_eq!(l.skipped, 4);
+        let out = d.path("out");
+        let p = run_job(JobKind::Unpack, vec![tp.clone()], Some(out.clone()), overwrite);
+        assert_eq!((p.ok_files, p.failed), (1, 4), "{:?}", p.errors);
+        assert!(p.errors.iter().any(|e| e.contains("リンクは展開しません")), "{:?}", p.errors);
+        assert!(p.errors.iter().any(|e| e.contains("特殊ファイル")), "{:?}", p.errors);
+        assert!(p.errors.iter().any(|e| e.contains("Windows で使えない文字")), "{:?}", p.errors);
+        assert_eq!(read(&out.join("ok.txt")), "OK");
+
+        // 途中で切れた tar.gz：切れた項目は置かず、一時ファイルも残さない
+        let src = d.path("src");
+        std::fs::create_dir(&src).unwrap();
+        make_file(&src.join("a.bin"), 2);
+        make_file(&src.join("b.bin"), 2);
+        let gp = d.path("cut.tar.gz");
+        let p = run_job(JobKind::Pack, vec![src.join("a.bin"), src.join("b.bin")], Some(gp.clone()), overwrite);
+        assert!(p.errors.is_empty(), "{:?}", p.errors);
+        let bytes = std::fs::read(&gp).unwrap();
+        std::fs::write(&gp, &bytes[..bytes.len() * 3 / 4]).unwrap();
+        let out = d.path("cut");
+        let p = run_job(JobKind::Unpack, vec![gp.clone()], Some(out.clone()), overwrite);
+        assert!(p.failed >= 1 || !p.errors.is_empty(), "{:?}", p.errors);
+        assert!(!out.join("b.bin").exists());
         assert!(d.leftovers().is_empty(), "{:?}", d.leftovers());
     }
 

@@ -1645,7 +1645,7 @@ impl App {
             self.go(self.cwd.join(&e.name), None);
         } else if is_image(&e.disp) {
             self.open_image();
-        } else if matches!(archive_format(&e.disp), Some(ArchiveFormat::Zip | ArchiveFormat::Lha)) {
+        } else if matches!(archive_format(&e.disp), Some(ArchiveFormat::Zip | ArchiveFormat::Lha | ArchiveFormat::Tar | ArchiveFormat::TarGz)) {
             self.enter_archive(&e.name);
         } else if let Some(k) = crate::media::kind(&e.disp).filter(|_| self.cfg.media_play) {
             self.play_media(k, &e);
@@ -2230,17 +2230,14 @@ impl App {
             .hist(Hist::Name)
             .iter()
             .rev()
-            .find_map(|h| match archive_format(h) {
-                Some(ArchiveFormat::Zip) | Some(ArchiveFormat::Lha) => h.rsplit_once('.').map(|(_, e)| e.to_string()),
-                _ => None,
-            })
+            .find_map(|h| crate::ops::pack_ext(h).map(str::to_string))
             .unwrap_or_else(|| "zip".into());
         let name = format!("{}.{}", base, ext);
         let pos = base.chars().count();
         let edit = LineEdit::new(&name, self.hist(Hist::Name)).with_pos(pos);
         self.modal = Some(Modal::Input {
             title: "圧縮".into(),
-            hint: format!("{} を圧縮する書庫の名前（.zip / .lzh）:", what),
+            hint: format!("{} を圧縮する書庫の名前（.zip / .lzh / .tar / .tar.gz）:", what),
             edit,
             purpose: InputPurpose::PackName,
             hist: Hist::Name,
@@ -2513,8 +2510,10 @@ impl App {
                     return;
                 }
                 match archive_format(&name) {
-                    Some(ArchiveFormat::Zip) | Some(ArchiveFormat::Lha) => {}
-                    Some(ArchiveFormat::Tar) => return self.set_error("作成できるのは ZIP と LHA（.lzh）だけです".to_string()),
+                    Some(ArchiveFormat::Zip | ArchiveFormat::Lha | ArchiveFormat::Tar | ArchiveFormat::TarGz) => {}
+                    Some(ArchiveFormat::Other) => {
+                        return self.set_error("作成できるのは ZIP・LHA（.lzh）・tar・tar.gz（.tgz）だけです".to_string())
+                    }
                     None => name.push_str(".zip"),
                 }
                 let dest = fsutil::resolve(&self.cwd, &name);
@@ -3705,13 +3704,13 @@ D  F4         ファイル削除（マークしたディレクトリも）
 Shift+D  Shift+F4   ディレクトリ削除
 R  F5         名前変更（マークしてあれば連続して変更）
 K  Shift+F5   ディレクトリ作成       N  新しい空のファイル
-P  Shift+F10  圧縮（.zip / .lzh）     U  F10  解凍（zip lzh 7z rar tar cab iso など）
+P  Shift+F10  圧縮（zip lzh tar tgz） U  F10  解凍（zip lzh tar tgz 7z rar cab iso など）
 E  Shift+F8   エディタで編集         Shift+Enter  同じ
 V  Shift+F9   テキスト表示           Enter  閲覧
 Enter（音声の上で）  裏で再生（Esc かもう一度 Enter で停止。設定 media_play=false なら関連付け）
 Enter（動画の上で）  別ウィンドウで再生（Space / クリック 一時停止  ←→ 10秒  Home 先頭  Esc 閉じる）
 Enter（画像の上で）  画像ビューア（←→ Space BS:前後  1 / Z:等倍⇔全体  Esc:戻る。MAG にも対応）
-Enter（zip / lzh の上で）  書庫の中を一覧（V / Enter で表示、C / U でマークしたものを解凍、BS / Esc で戻る）
+Enter（zip lzh tar tgz の上で）  書庫の中を一覧（V / Enter で表示、C / U でマークしたものを解凍、BS / Esc で戻る）
 Z  Shift+X    関連付けで開く（. ..  ではエクスプローラ）   Alt+Enter  プロパティ
 X  F2         引数付きコマンドライン実行
 H  Shift+F6   コマンドライン実行（空 Enter でコマンドプロンプト）
@@ -5305,5 +5304,37 @@ mod tests {
         key(&mut app, '\\');
         assert!(app.arc.is_none());
         assert!(!names(&app).contains(&"中身.txt".to_string()));
+    }
+
+    #[test]
+    fn browse_tar_gz_made_by_pack() {
+        let (t, mut app) = setup("arctgz");
+        std::fs::write(t.0.join("sub").join("中身.txt"), "サブの中身").unwrap();
+        goto(&mut app, "sub");
+        key(&mut app, 'p');
+        typed(&mut app, "\x15arc.tar.gz\r");
+        wait_job(&mut app);
+        // 次に圧縮するときの既定の名前は、前回の形式（2 段の拡張子のまま）
+        goto(&mut app, "a.txt");
+        key(&mut app, 'p');
+        let Some(Modal::Input { edit, .. }) = &app.modal else { panic!() };
+        assert_eq!(edit.text(), "a.tar.gz");
+        typed(&mut app, "\x1b");
+        goto(&mut app, "arc.tar.gz");
+        key(&mut app, '\r');
+        assert!(app.arc.is_some(), "{:?}", app.status);
+        assert_eq!(names(&app), ["..", "sub"]);
+        goto(&mut app, "sub");
+        key(&mut app, '\r');
+        goto(&mut app, "中身.txt");
+        key(&mut app, 'v');
+        assert!(screen(&mut app).contains("サブの中身"));
+        press(&mut app, VK_ESCAPE, false, false, Some('\x1b'));
+        key(&mut app, 'c');
+        typed(&mut app, "\x15part\r");
+        key(&mut app, 'y');
+        wait_job(&mut app);
+        assert_eq!(std::fs::read_to_string(t.0.join("part").join("中身.txt")).unwrap(), "サブの中身");
+        assert_eq!(std::fs::read_dir(t.0.join("part")).unwrap().count(), 1);
     }
 }
