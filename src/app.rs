@@ -162,6 +162,8 @@ pub struct App {
     visited: Vec<String>,
     /// ビューアで検索した文字列（古い順。search_history.txt に保存）
     search_hist: Vec<String>,
+    /// まだファイルに保存できていない検索語（古い順）
+    new_searches: Vec<String>,
     /// この起動中に行った場所（古い順）。履歴の保存時にファイルの中身と合わせる
     new_visits: Vec<String>,
     /// 最後に描いた時計（変わったときだけ描き直す）
@@ -233,6 +235,7 @@ impl App {
             nav_hist: false,
             visited: Vec::new(),
             search_hist: Vec::new(),
+            new_searches: Vec::new(),
             new_visits: Vec::new(),
             clock_shown: String::new(),
             rename_queue: Vec::new(),
@@ -248,7 +251,7 @@ impl App {
         };
         // 前回までの移動履歴（Ctrl+BS で前回の場所へも戻れる）
         app.visited = crate::config::load_history(&crate::config::history_path(&app.cfg_path)).unwrap_or_default();
-        app.search_hist = crate::config::load_history(&crate::config::search_history_path(&app.cfg_path)).unwrap_or_default();
+        app.search_hist = crate::config::load_search_history(&crate::config::search_history_path(&app.cfg_path)).unwrap_or_default();
         app.back = app.visited.iter().map(PathBuf::from).filter(|p| *p != cwd).collect();
         app.remember_dir(&cwd);
         if let Err(e) = app.chdir(&cwd, None) {
@@ -370,19 +373,29 @@ impl App {
     }
 
     /// ビューアで検索した文字列を履歴に入れて保存する。ファイルの今の中身（別の fdmodoki が
-    /// 書いたもの）に足す。読めない・書けないときは、この fdmodoki の中だけで覚えておく
+    /// 書いたもの）に、まだ保存できていない検索語を新しい方として足す。
+    /// 読めない・書けないときはファイルを書き換えず、検索語は次に保存できるまで覚えておく
     fn remember_search(&mut self, s: String) {
         let max = crate::viewer::SEARCH_HIST_MAX;
+        let keep_last = |list: &mut Vec<String>| {
+            let over = list.len().saturating_sub(max);
+            list.drain(..over);
+        };
+        for list in [&mut self.search_hist, &mut self.new_searches] {
+            list.retain(|h| *h != s);
+            list.push(s.clone());
+            keep_last(list);
+        }
         let p = crate::config::search_history_path(&self.cfg_path);
-        let mut list = crate::config::load_history(&p).unwrap_or_else(|_| self.search_hist.clone());
-        list.retain(|h| *h != s);
-        list.push(s);
-        let over = list.len().saturating_sub(max);
-        list.drain(..over);
-        crate::config::save_history(&p, &list);
-        self.search_hist = list;
+        let Ok(mut list) = crate::config::load_search_history(&p) else { return };
+        list.retain(|h| !self.new_searches.contains(h));
+        list.extend(self.new_searches.iter().cloned());
+        keep_last(&mut list);
+        if crate::config::save_history(&p, &list) {
+            self.new_searches.clear();
+            self.search_hist = list;
+        }
     }
-
     /// 移動履歴に入れる（同じ場所は古い方を消して一番新しく）
     fn remember_dir(&mut self, dir: &Path) {
         let d = disp_path(dir);
@@ -3821,6 +3834,7 @@ mod tests {
         app.new_visits.clear();
         app.back.clear();
         app.search_hist.clear();
+        app.new_searches.clear();
         let mut g = Grid::new(100, 30);
         app.draw(&mut g);
         (Tmp(d), app)
@@ -4138,6 +4152,23 @@ mod tests {
         press(&mut app, VK_UP, false, false, None);
         assert_eq!(app.viewer.as_ref().unwrap().searching.as_ref().unwrap().text(), "hello");
         assert!(t.0.join("search_history.txt").exists());
+        key(&mut app, '\x1b'); // 検索欄を閉じる
+        assert!(app.viewer.as_ref().unwrap().searching.is_none());
+        // 前後の空白も検索語のうち
+        typed(&mut app, "f  hello  \r");
+        assert_eq!(crate::config::load_search_history(&p).unwrap().last().map(String::as_str), Some("  hello  "));
+        // 読めないとき（ここではディレクトリになっている）は書き換えず、保存できたときにまとめて足す
+        let saved = std::fs::read(&p).unwrap();
+        std::fs::remove_file(&p).unwrap();
+        std::fs::create_dir(&p).unwrap();
+        typed(&mut app, "fa1\rfa2\r");
+        assert!(p.is_dir());
+        assert_eq!(app.search_hist.last().map(String::as_str), Some("a2"), "この fdmodoki の中では使える");
+        std::fs::remove_dir(&p).unwrap();
+        std::fs::write(&p, &saved).unwrap();
+        typed(&mut app, "fa3\r");
+        let list = crate::config::load_search_history(&p).unwrap();
+        assert_eq!(list, ["other", "hello", "world", "  hello  ", "a1", "a2", "a3"]);
     }
 
     #[test]

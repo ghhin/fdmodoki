@@ -291,6 +291,16 @@ pub fn load_history(p: &Path) -> std::io::Result<Vec<String>> {
     Ok(String::from_utf8_lossy(&b).lines().map(|l| l.trim_start_matches('\u{feff}').trim().to_string()).filter(|l| !l.is_empty()).collect())
 }
 
+/// 検索の履歴を読む。load_history と同じだが、前後の空白は検索語の一部なので残す
+pub fn load_search_history(p: &Path) -> std::io::Result<Vec<String>> {
+    let b = match std::fs::read(p) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    Ok(String::from_utf8_lossy(&b).lines().map(|l| l.trim_start_matches('\u{feff}').to_string()).filter(|l| !l.is_empty()).collect())
+}
+
 /// 書けたら true
 pub fn save_history(p: &Path, list: &[String]) -> bool {
     if let Some(d) = p.parent() {
