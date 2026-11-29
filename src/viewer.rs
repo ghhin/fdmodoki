@@ -558,6 +558,9 @@ impl Viewer {
         let (l, off, e) = if i < self.shown.len() { self.shown[i] } else { last };
         let line = self.line(l);
         let (off, e, target) = if self.wrap { (off, e.min(line.len()), col) } else { (0, line.len(), col.saturating_add(self.left)) };
+        if target == usize::MAX {
+            return Hit { line: l, before: e, after: e };
+        }
         let seg = &line[off.min(e)..e];
         let mut x = 0usize;
         let mut it = seg.char_indices().peekable();
@@ -661,10 +664,12 @@ impl Viewer {
             let b = if l == l2 { b2.min(e) } else { e };
             let base = if self.wrap { off } else { 0 };
             let shift = if self.wrap { 0 } else { self.left };
-            let x0 = col_of(&line[base..], a.min(e).max(base) - base);
-            let mut x1 = col_of(&line[base..], b.max(a).min(e).max(base) - base);
+            // 見える範囲（右端 + 改行の 1 桁）より先は数えない（改行の無い長い行でも行全体を走査しない）
+            let cap = shift + cols + 1;
+            let x0 = col_capped(&line[base..], a.min(e).max(base) - base, cap);
+            let mut x1 = col_capped(&line[base..], b.max(a).min(e).max(base) - base, cap);
             // 選択が次の行へ続くなら、行の終わりの改行の分も 1 桁塗る
-            if l < l2 && e == line.len() && a <= e {
+            if l < l2 && e == line.len() && a <= e && x1 < cap {
                 x1 += 1;
             }
             let (x0, x1) = (x0.saturating_sub(shift).min(cols), x1.saturating_sub(shift).min(cols));
@@ -826,6 +831,18 @@ fn col_of(line: &str, b: usize) -> usize {
         x += if ch == '\t' { 8 - x % 8 } else { char_width(ch) };
     }
     x
+}
+
+/// col_of と同じだが、cap 桁に達したらそこで数えるのをやめる
+fn col_capped(line: &str, b: usize, cap: usize) -> usize {
+    let mut x = 0;
+    for ch in line[..b].chars() {
+        if x >= cap {
+            return cap;
+        }
+        x += if ch == '\t' { 8 - x % 8 } else { char_width(ch) };
+    }
+    x.min(cap)
 }
 
 /// 行を折り返したときの各段の先頭のうち `limit` より前のもの
@@ -1073,6 +1090,29 @@ mod tests {
         v.draw(&mut g);
         v.key_vk(0x43, true, false);
         assert_eq!(v.top, 3);
+    }
+
+    /// 改行の無い長い行をまたいで選んでも、描くときは見える範囲だけ数える
+    #[test]
+    fn long_selected_line_draws_quickly() {
+        let n = 8 << 20;
+        let mut data = vec![b'\t'; n];
+        data.extend_from_slice(b"\nnext\n");
+        let mut v = Viewer::from_bytes("tabs.txt".into(), data, (n + 6) as u64).wrapped(false);
+        let mut g = Grid::new(100, 30);
+        v.draw(&mut g);
+        v.mouse_down(3, 1);
+        v.mouse_drag(2, 2);
+        v.mouse_drag(2, 29); // 本文より下（行末まで）
+        v.mouse_drag(2, 2);
+        v.mouse_up();
+        let t = std::time::Instant::now();
+        for _ in 0..20 {
+            v.draw(&mut g);
+        }
+        assert!(t.elapsed() < std::time::Duration::from_millis(500), "{:?}", t.elapsed());
+        assert_eq!(reversed(&g, 1), (0..100).collect::<Vec<_>>(), "3 桁目は最初のタブ（0〜7 桁）の上");
+        assert_eq!(reversed(&g, 2), vec![0, 1, 2]);
     }
 
     fn body(v: &mut Viewer, cols: usize, rows: usize) -> Vec<String> {
