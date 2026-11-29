@@ -1,6 +1,7 @@
 //! テキストビューア（文字コード自動判定 / 16 進ダンプ）
 
 use crate::grid::{attr, char_width, display_chars, Grid};
+use crate::lineedit::{EditResult, LineEdit};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -36,6 +37,9 @@ impl Enc {
     }
 }
 
+/// 覚えておく検索の履歴の数
+pub const SEARCH_HIST_MAX: usize = 50;
+
 pub struct Viewer {
     pub path: PathBuf,
     data: Vec<u8>,
@@ -63,7 +67,11 @@ pub struct Viewer {
     search: String,
     pub message: String,
     /// 入力中の文字列（検索語・行番号）
-    pub searching: Option<String>,
+    pub searching: Option<LineEdit>,
+    /// 検索した文字列（古い順。入力欄の ↑↓ で呼び出す）
+    search_hist: Vec<String>,
+    /// 最後に検索を確定した文字列（App が受け取って保存する）
+    new_search: Option<String>,
     prompt: Prompt,
     /// Ctrl+M で付けた行マーク
     mark_line: Option<usize>,
@@ -176,6 +184,8 @@ impl Viewer {
             search: String::new(),
             message: String::new(),
             searching: None,
+            search_hist: Vec::new(),
+            new_search: None,
             prompt: Prompt::SearchFwd,
             mark_line: None,
             sel: None,
@@ -186,6 +196,17 @@ impl Viewer {
         };
         v.decode();
         v
+    }
+
+    /// 検索の履歴（古い順）を渡す
+    pub fn with_search_history(mut self, hist: Vec<String>) -> Self {
+        self.search_hist = hist;
+        self
+    }
+
+    /// 検索を確定した文字列があれば受け取る（履歴の保存用）
+    pub fn take_new_search(&mut self) -> Option<String> {
+        self.new_search.take()
     }
 
     /// 折り返すかどうかを決める（設定 view_wrap）
@@ -257,10 +278,11 @@ impl Viewer {
 
     /// 戻り値 false でビューア終了
     pub fn key_char(&mut self, c: char) -> bool {
-        if let Some(s) = self.searching.as_mut() {
-            match c {
-                '\r' => {
-                    let s = std::mem::take(s);
+        if let Some(edit) = self.searching.as_mut() {
+            // 入力欄（Ctrl+V で貼り付け、↑↓ で前に検索した文字列）
+            match edit.key_char(c) {
+                EditResult::Enter => {
+                    let s = edit.text();
                     self.searching = None;
                     match self.prompt {
                         Prompt::Line => match s.trim().parse::<usize>() {
@@ -269,18 +291,19 @@ impl Viewer {
                         },
                         p => {
                             if !s.is_empty() {
+                                self.search_hist.retain(|h| *h != s);
+                                self.search_hist.push(s.clone());
+                                let over = self.search_hist.len().saturating_sub(SEARCH_HIST_MAX);
+                                self.search_hist.drain(..over);
+                                self.new_search = Some(s.clone());
                                 self.search = s;
                             }
                             self.find_next(p == Prompt::SearchBack);
                         }
                     }
                 }
-                '\x1b' => self.searching = None,
-                '\x08' => {
-                    s.pop();
-                }
-                c if c >= ' ' => s.push(c),
-                _ => {}
+                EditResult::Cancel => self.searching = None,
+                EditResult::None => {}
             }
             return true;
         }
@@ -316,7 +339,8 @@ impl Viewer {
 
     fn start_prompt(&mut self, p: Prompt) {
         self.prompt = p;
-        self.searching = Some(String::new());
+        let hist = if p == Prompt::Line { Vec::new() } else { self.search_hist.clone() };
+        self.searching = Some(LineEdit::new("", hist));
     }
 
     fn toggle_hex(&mut self) {
@@ -348,7 +372,9 @@ impl Viewer {
     /// 仮想キー。処理したら true（対応する WM_CHAR は捨てる）
     pub fn key_vk(&mut self, vk: u16, ctrl: bool, shift: bool) -> bool {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
-        if self.searching.is_some() {
+        if let Some(edit) = self.searching.as_mut() {
+            // ←→ Home End Del ↑↓（履歴）は入力欄で。文字は WM_CHAR で受け取る
+            edit.key_vk(vk);
             return false;
         }
         let page = self.height as isize - 1;
@@ -760,15 +786,14 @@ impl Viewer {
         // フッタ
         let y = rows - 1;
         g.fill(0, y, cols, ' ', attr::HELP);
-        if let Some(s) = &self.searching {
+        if let Some(edit) = self.searching.as_mut() {
             let label = match self.prompt {
-                Prompt::SearchFwd => "次を検索",
-                Prompt::SearchBack => "前を検索",
-                Prompt::Line => "行番号",
+                Prompt::SearchFwd => "次を検索（↑↓:履歴 Ctrl+V:貼り付け）: ",
+                Prompt::SearchBack => "前を検索（↑↓:履歴 Ctrl+V:貼り付け）: ",
+                Prompt::Line => "行番号: ",
             };
-            let prompt = format!("{}: {}", label, s);
-            let w = g.put(0, y, &prompt, attr::INPUT, cols);
-            g.caret = Some((w, y));
+            let w = g.put(0, y, label, attr::INPUT, cols);
+            edit.draw(g, w, y, cols.saturating_sub(w));
         } else if !self.message.is_empty() {
             g.put(0, y, &self.message, attr::ERROR, cols);
         } else {
@@ -1113,6 +1138,54 @@ mod tests {
         assert!(t.elapsed() < std::time::Duration::from_millis(500), "{:?}", t.elapsed());
         assert_eq!(reversed(&g, 1), (0..100).collect::<Vec<_>>(), "3 桁目は最初のタブ（0〜7 桁）の上");
         assert_eq!(reversed(&g, 2), vec![0, 1, 2]);
+    }
+
+    /// 検索欄は入力欄と同じ：↑↓ で前に検索した文字列、確定した文字列は履歴に入る
+    #[test]
+    fn search_history_in_prompt() {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_LEFT, VK_UP};
+        let text = "one\ntwo\nthree\nfour\n";
+        let mut v = Viewer::from_bytes("a.txt".into(), text.as_bytes().to_vec(), text.len() as u64).with_search_history(vec!["old".into()]);
+        let mut g = Grid::new(60, 4);
+        v.draw(&mut g);
+        for c in "fthree\r".chars() {
+            v.key_char(c);
+        }
+        assert_eq!(v.top, 2);
+        assert_eq!(v.take_new_search().as_deref(), Some("three"));
+        assert_eq!(v.take_new_search(), None);
+        // ↑ で直前の検索、もう一度 ↑ で前から渡された履歴
+        v.set_top(0);
+        v.key_char('f');
+        v.key_vk(VK_UP, false, false);
+        assert_eq!(v.searching.as_ref().unwrap().text(), "three");
+        v.key_vk(VK_UP, false, false);
+        assert_eq!(v.searching.as_ref().unwrap().text(), "old");
+        // 入力欄の中で ← で戻って文字を足せる
+        v.key_vk(VK_UP, false, false);
+        v.key_char('\x15'); // Ctrl+U で消す
+        for c in "fur".chars() {
+            v.key_char(c);
+        }
+        v.key_vk(VK_LEFT, false, false);
+        v.key_vk(VK_LEFT, false, false);
+        v.key_char('o');
+        assert_eq!(v.searching.as_ref().unwrap().text(), "four");
+        v.draw(&mut g);
+        assert!(body_line(&g, 3).starts_with("次を検索"), "{}", body_line(&g, 3));
+        v.key_char('\r');
+        assert_eq!(v.top, 3);
+        assert_eq!(v.search_hist, ["old", "three", "four"]);
+        // 行番号の入力には検索の履歴を出さない
+        v.key_vk(0x4E, true, false);
+        v.key_vk(VK_UP, false, false);
+        assert_eq!(v.searching.as_ref().unwrap().text(), "");
+        v.key_char('\x1b');
+        assert!(v.searching.is_none());
+    }
+
+    fn body_line(g: &Grid, y: usize) -> String {
+        g.cells[y * g.cols..(y + 1) * g.cols].iter().filter(|c| !c.cont).map(|c| c.ch).collect()
     }
 
     fn body(v: &mut Viewer, cols: usize, rows: usize) -> Vec<String> {

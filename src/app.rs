@@ -160,6 +160,8 @@ pub struct App {
     nav_hist: bool,
     /// 行ったことのあるディレクトリ（古い順・重複なし）。L の ↑↓ で使い、終了時に保存する
     visited: Vec<String>,
+    /// ビューアで検索した文字列（古い順。search_history.txt に保存）
+    search_hist: Vec<String>,
     /// この起動中に行った場所（古い順）。履歴の保存時にファイルの中身と合わせる
     new_visits: Vec<String>,
     /// 最後に描いた時計（変わったときだけ描き直す）
@@ -230,6 +232,7 @@ impl App {
             fwd: Vec::new(),
             nav_hist: false,
             visited: Vec::new(),
+            search_hist: Vec::new(),
             new_visits: Vec::new(),
             clock_shown: String::new(),
             rename_queue: Vec::new(),
@@ -245,6 +248,7 @@ impl App {
         };
         // 前回までの移動履歴（Ctrl+BS で前回の場所へも戻れる）
         app.visited = crate::config::load_history(&crate::config::history_path(&app.cfg_path)).unwrap_or_default();
+        app.search_hist = crate::config::load_history(&crate::config::search_history_path(&app.cfg_path)).unwrap_or_default();
         app.back = app.visited.iter().map(PathBuf::from).filter(|p| *p != cwd).collect();
         app.remember_dir(&cwd);
         if let Err(e) = app.chdir(&cwd, None) {
@@ -363,6 +367,20 @@ impl App {
         if crate::config::save_history(&h, &list[keep..]) {
             self.new_visits.clear();
         }
+    }
+
+    /// ビューアで検索した文字列を履歴に入れて保存する。ファイルの今の中身（別の fdmodoki が
+    /// 書いたもの）に足す。読めない・書けないときは、この fdmodoki の中だけで覚えておく
+    fn remember_search(&mut self, s: String) {
+        let max = crate::viewer::SEARCH_HIST_MAX;
+        let p = crate::config::search_history_path(&self.cfg_path);
+        let mut list = crate::config::load_history(&p).unwrap_or_else(|_| self.search_hist.clone());
+        list.retain(|h| *h != s);
+        list.push(s);
+        let over = list.len().saturating_sub(max);
+        list.drain(..over);
+        crate::config::save_history(&p, &list);
+        self.search_hist = list;
     }
 
     /// 移動履歴に入れる（同じ場所は古い方を消して一番新しく）
@@ -612,7 +630,7 @@ impl App {
         let it = &a.items[i];
         let shown = it.parts.iter().fold(a.path.clone(), |p, c| p.join(c));
         match crate::ops::read_archive_entry(&a.path, it.index, self.view_limit()) {
-            Ok((data, total)) => self.viewer = Some(Viewer::from_bytes(shown, data, total).wrapped(self.cfg.view_wrap)),
+            Ok((data, total)) => self.viewer = Some(Viewer::from_bytes(shown, data, total).wrapped(self.cfg.view_wrap).with_search_history(self.search_hist.clone())),
             Err(err) => self.set_error(format!("{}: {}", e.disp, err)),
         }
     }
@@ -955,6 +973,10 @@ impl App {
         }
         if let Some(v) = self.viewer.as_mut() {
             let alive = v.key_char(c);
+            if let Some(s) = v.take_new_search() {
+                self.remember_search(s);
+            }
+            let Some(v) = self.viewer.as_mut() else { return Outcome::None };
             // W で切り替えた折り返しは次に開くときも使う
             self.cfg.view_wrap = v.wrap;
             if !alive {
@@ -1749,7 +1771,7 @@ impl App {
 
     fn view_file(&mut self, p: &Path, disp: &str) {
         match Viewer::open(p, self.view_limit()) {
-            Ok(v) => self.viewer = Some(v.wrapped(self.cfg.view_wrap)),
+            Ok(v) => self.viewer = Some(v.wrapped(self.cfg.view_wrap).with_search_history(self.search_hist.clone())),
             Err(err) => self.set_error(format!("{}: {}", disp, err)),
         }
     }
@@ -3734,7 +3756,7 @@ B  背景画像の表示・非表示   Shift+B  表示方法（タイル→中�
 Ctrl+ホイール / Ctrl+±  文字サイズ        ? F1  このヘルプ
 
 ■ テキストビューア
-F ^  次を検索   B \\  前を検索   n N  再検索   L  文字コード切替   Tab  16進表示
+F ^  次を検索   B \\  前を検索（検索欄で ↑↓ 履歴、Ctrl+V 貼り付け）   n N  再検索   L  文字コード切替   Tab  16進表示
 Ctrl+T 先頭  Ctrl+B 最後  Ctrl+R/C 前頁/次頁  Ctrl+N 行指定  Ctrl+M 行マーク  Ctrl+J マーク行へ
 マウスでドラッグして選択 → Ctrl+C  コピー（選んでいないときの Ctrl+C は次頁）   Esc  戻る
 
@@ -3798,6 +3820,7 @@ mod tests {
         app.visited = vec![disp_path(&app.cwd)];
         app.new_visits.clear();
         app.back.clear();
+        app.search_hist.clear();
         let mut g = Grid::new(100, 30);
         app.draw(&mut g);
         (Tmp(d), app)
@@ -4090,6 +4113,31 @@ mod tests {
         assert!(app.modal.is_none());
         assert!(t.0.join("a2.txt").exists() && t.0.join("b2.txt").exists());
         assert!(!t.0.join("a.txt").exists());
+    }
+
+    /// ビューアで検索した文字列は保存され、次に開いたビューアでも ↑ で呼び出せる
+    #[test]
+    fn viewer_search_history_is_saved() {
+        let (t, mut app) = setup("vsearch");
+        goto(&mut app, "a.txt");
+        key(&mut app, 'v');
+        assert!(app.viewer.is_some());
+        typed(&mut app, "fworld\r");
+        let p = crate::config::search_history_path(&app.cfg_path);
+        assert_eq!(crate::config::load_history(&p).unwrap(), ["world"]);
+        typed(&mut app, "fhello\r\x1b");
+        assert!(app.viewer.is_none());
+        assert_eq!(crate::config::load_history(&p).unwrap(), ["world", "hello"]);
+        // 別の fdmodoki が書いた分も残す
+        crate::config::save_history(&p, &["other".into(), "world".into(), "hello".into()]);
+        key(&mut app, 'v');
+        typed(&mut app, "fworld\r");
+        assert_eq!(crate::config::load_history(&p).unwrap(), ["other", "hello", "world"]);
+        typed(&mut app, "f");
+        press(&mut app, VK_UP, false, false, None);
+        press(&mut app, VK_UP, false, false, None);
+        assert_eq!(app.viewer.as_ref().unwrap().searching.as_ref().unwrap().text(), "hello");
+        assert!(t.0.join("search_history.txt").exists());
     }
 
     #[test]
