@@ -667,7 +667,29 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let r = (y / st.r.cell_h).max(0) as usize;
                 st.app.on_click(c, r, msg == WM_LBUTTONDBLCLK, msg == WM_RBUTTONDOWN);
             });
+            if msg != WM_RBUTTONDOWN {
+                // ウィンドウの外へドラッグしても動きを受け取る（ビューアの選択）
+                unsafe { SetCapture(hwnd) };
+            }
             invalidate(hwnd);
+            0
+        }
+        WM_MOUSEMOVE if wp & 0x0001 != 0 /* MK_LBUTTON */ => {
+            let x = (lp & 0xFFFF) as i16 as i32;
+            let y = ((lp >> 16) & 0xFFFF) as i16 as i32;
+            let moved = with_state(|st| {
+                let c = (x / st.r.cell_w).max(0) as usize;
+                let r = (y / st.r.cell_h).max(0) as usize;
+                st.app.on_drag(c, r)
+            });
+            if moved == Some(true) {
+                invalidate(hwnd);
+            }
+            0
+        }
+        WM_LBUTTONUP => {
+            with_state(|st| st.app.on_button_up());
+            unsafe { let _ = ReleaseCapture(); }
             0
         }
         WM_MOUSEWHEEL => {

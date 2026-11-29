@@ -2853,6 +2853,13 @@ impl App {
     // ------------------------------------------------------------ mouse
 
     pub fn on_click(&mut self, col: usize, row: usize, double: bool, right: bool) {
+        // テキストビューア：左ボタンで文字列の選択を始める（Ctrl+C でコピー）
+        if let Some(v) = self.viewer.as_mut() {
+            if !right {
+                v.mouse_down(col, row);
+            }
+            return;
+        }
         if self.viewer.is_some() || self.image.is_some() || self.modal.is_some() || self.job.is_some() {
             return;
         }
@@ -2874,6 +2881,24 @@ impl App {
             self.cursor = idx;
         } else if double {
             self.normal_char('\r');
+        }
+    }
+
+    /// 左ボタンを押したまま動かした（テキストビューアの選択）
+    /// 描き直しが要れば true
+    pub fn on_drag(&mut self, col: usize, row: usize) -> bool {
+        match self.viewer.as_mut() {
+            Some(v) => {
+                v.mouse_drag(col, row);
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn on_button_up(&mut self) {
+        if let Some(v) = self.viewer.as_mut() {
+            v.mouse_up();
         }
     }
 
@@ -3711,7 +3736,7 @@ Ctrl+ホイール / Ctrl+±  文字サイズ        ? F1  このヘルプ
 ■ テキストビューア
 F ^  次を検索   B \\  前を検索   n N  再検索   L  文字コード切替   Tab  16進表示
 Ctrl+T 先頭  Ctrl+B 最後  Ctrl+R/C 前頁/次頁  Ctrl+N 行指定  Ctrl+M 行マーク  Ctrl+J マーク行へ
-Esc  戻る
+マウスでドラッグして選択 → Ctrl+C  コピー（選んでいないときの Ctrl+C は次頁）   Esc  戻る
 
 ■ 未実装
 T ツリー  W DEL INS Ctrl+G Ctrl+V 再配置  G 大文字小文字  Ctrl+K アイコン  Ctrl+P MIEL

@@ -67,6 +67,24 @@ pub struct Viewer {
     prompt: Prompt,
     /// Ctrl+M で付けた行マーク
     mark_line: Option<usize>,
+    /// マウスで選んだ範囲の始点と終点（それぞれ 行, 文字の前, 文字の後ろ のバイト位置）
+    sel: Option<(Hit, Hit)>,
+    /// ドラッグ中
+    dragging: bool,
+    /// 押した文字から動かしたか（動かさなければ選んでいない）
+    sel_moved: bool,
+    /// ドラッグ中の最後のマウス位置（スクロールした後の描画で選択を伸ばし直す）
+    drag_at: Option<(usize, usize)>,
+    /// 最後に描いた本文の各段（行, 段の先頭, 段の終わり のバイト位置）
+    shown: Vec<(usize, usize, usize)>,
+}
+
+/// マウスの位置にある文字（行, 文字の前, 文字の後ろ のバイト位置）
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Hit {
+    line: usize,
+    before: usize,
+    after: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -160,6 +178,11 @@ impl Viewer {
             searching: None,
             prompt: Prompt::SearchFwd,
             mark_line: None,
+            sel: None,
+            dragging: false,
+            sel_moved: false,
+            drag_at: None,
+            shown: Vec::new(),
         };
         v.decode();
         v
@@ -173,6 +196,7 @@ impl Viewer {
 
     fn decode(&mut self) {
         self.rows_cache.borrow_mut().take();
+        self.sel = None;
         self.found = None;
         let text: String = match self.enc {
             Enc::Hex => {
@@ -335,7 +359,14 @@ impl Viewer {
                 0x54 /* T */ => self.set_top(0),
                 0x42 /* B */ => self.go_end(),
                 0x52 /* R */ => self.scroll(-page),
-                0x43 /* C */ => self.scroll(page),
+                // 文字列を選んでいればコピー、選んでいなければ次頁
+                0x43 /* C */ => match self.selected_text() {
+                    Some(text) => match crate::set_clipboard_text(&text) {
+                        Ok(()) => self.message = format!("クリップボードへコピーしました（{} 文字）", text.chars().count()),
+                        Err(e) => self.message = e,
+                    },
+                    None => self.scroll(page),
+                },
                 0x45 /* E */ => self.scroll(-1),
                 0x58 /* X */ => self.scroll(1),
                 0x4E /* N */ => self.start_prompt(Prompt::Line),
@@ -512,14 +543,149 @@ impl Viewer {
         }
     }
 
-    pub fn draw(&mut self, g: &mut Grid) {
-        let rows = g.rows;
+    // ------------------------------------------------------------ マウスでの選択
+
+    /// 画面の (col, row) にある文字。本文の外なら一番近い段の端
+    fn hit(&self, col: usize, row: usize) -> Hit {
+        let Some(&last) = self.shown.last() else { return Hit { line: self.top, before: 0, after: 0 } };
+        let (i, col) = if row == 0 {
+            (0, 0)
+        } else if row > self.shown.len() {
+            (self.shown.len() - 1, usize::MAX)
+        } else {
+            (row - 1, col)
+        };
+        let (l, off, e) = if i < self.shown.len() { self.shown[i] } else { last };
+        let line = self.line(l);
+        let (off, e, target) = if self.wrap { (off, e.min(line.len()), col) } else { (0, line.len(), col.saturating_add(self.left)) };
+        let seg = &line[off.min(e)..e];
+        let mut x = 0usize;
+        let mut it = seg.char_indices().peekable();
+        while let Some((i, ch)) = it.next() {
+            let w = if ch == '\t' { 8 - x % 8 } else { char_width(ch) };
+            if w == 0 {
+                continue;
+            }
+            if target < x + w {
+                // 後ろに続く結合文字（濁点など）も含める
+                let mut after = i + ch.len_utf8();
+                while let Some(&(j, c)) = it.peek() {
+                    if c == '\t' || char_width(c) != 0 {
+                        break;
+                    }
+                    after = j + c.len_utf8();
+                    it.next();
+                }
+                return Hit { line: l, before: off + i, after: off + after };
+            }
+            x += w;
+        }
+        Hit { line: l, before: e, after: e }
+    }
+
+    /// 左ボタンを押した
+    pub fn mouse_down(&mut self, col: usize, row: usize) {
+        let h = self.hit(col, row);
+        self.sel = Some((h, h));
+        self.sel_moved = false;
+        self.dragging = true;
+        self.drag_at = Some((col, row));
+    }
+
+    /// 左ボタンを押したまま動かした。本文の上・下の外へ出たらスクロールする
+    pub fn mouse_drag(&mut self, col: usize, row: usize) {
+        if !self.dragging {
+            return;
+        }
+        if row == 0 {
+            self.scroll(-1);
+        } else if row > self.height {
+            self.scroll(1);
+        }
+        self.drag_at = Some((col, row));
+        self.extend_to(col, row);
+    }
+
+    fn extend_to(&mut self, col: usize, row: usize) {
+        let h = self.hit(col, row);
+        if let Some((a, c)) = self.sel.as_mut() {
+            if h != *a {
+                self.sel_moved = true;
+            }
+            *c = h;
+        }
+    }
+
+    pub fn mouse_up(&mut self) {
+        self.dragging = false;
+        self.drag_at = None;
+    }
+
+    /// 選んだ範囲（行, バイト位置）の始めと終わり。押した文字と離した文字の両方を含む
+    fn sel_range(&self) -> Option<((usize, usize), (usize, usize))> {
+        let (a, c) = self.sel?;
+        if !self.sel_moved {
+            return None;
+        }
+        let r = if (c.line, c.before) >= (a.line, a.before) { ((a.line, a.before), (c.line, c.after)) } else { ((c.line, c.before), (a.line, a.after)) };
+        (r.0 < r.1).then_some(r)
+    }
+
+    /// 選んだ文字列（行の区切りは CRLF）
+    pub fn selected_text(&self) -> Option<String> {
+        let ((l1, b1), (l2, b2)) = self.sel_range()?;
+        let mut s = String::new();
+        for l in l1..=l2 {
+            let line = self.line(l);
+            let from = if l == l1 { b1.min(line.len()) } else { 0 };
+            let to = if l == l2 { b2.min(line.len()) } else { line.len() };
+            if l > l1 {
+                s.push_str("\r\n");
+            }
+            s.push_str(&line[from..to.max(from)]);
+        }
+        Some(s)
+    }
+
+    /// 選んだ範囲を反転して描く（本文を描いた後で）
+    fn draw_selection(&self, g: &mut Grid) {
+        let Some(((l1, b1), (l2, b2))) = self.sel_range() else { return };
+        let cols = g.cols;
+        for (row, &(l, off, e)) in self.shown.iter().enumerate() {
+            if l < l1 || l > l2 {
+                continue;
+            }
+            let line = self.line(l);
+            let e = e.min(line.len());
+            let a = if l == l1 { b1.max(off) } else { off };
+            let b = if l == l2 { b2.min(e) } else { e };
+            let base = if self.wrap { off } else { 0 };
+            let shift = if self.wrap { 0 } else { self.left };
+            let x0 = col_of(&line[base..], a.min(e).max(base) - base);
+            let mut x1 = col_of(&line[base..], b.max(a).min(e).max(base) - base);
+            // 選択が次の行へ続くなら、行の終わりの改行の分も 1 桁塗る
+            if l < l2 && e == line.len() && a <= e {
+                x1 += 1;
+            }
+            let (x0, x1) = (x0.saturating_sub(shift).min(cols), x1.saturating_sub(shift).min(cols));
+            let y = 1 + row;
+            if y >= g.rows {
+                break;
+            }
+            for x in x0..x1 {
+                g.cells[y * cols + x].attr = attr::VIEW | attr::REVERSE;
+            }
+        }
+    }
+
+    pub fn draw(&mut self, g: &mut Grid) {        let rows = g.rows;
         let cols = g.cols;
         self.height = rows.saturating_sub(2).max(1);
         self.width = cols.max(1);
         g.clear(attr::NORMAL);
         // 本文（見出しの % のため、表示した最後の行と、最後まで見えたかを先に求める）
         let mut body: Vec<String> = Vec::with_capacity(self.height);
+        let mut shown = Vec::with_capacity(self.height);
         let mut last = self.top;
         let mut at_end = false;
         if self.wrap {
@@ -533,6 +699,7 @@ impl Viewer {
                 let off = off.min(line.len());
                 let e = row_end(&line, off, self.width);
                 body.push(visible_text(&line[off..e], 0, cols));
+                shown.push((l, off, e));
                 last = l;
                 pos = if e < line.len() {
                     Some((l, e))
@@ -550,6 +717,7 @@ impl Viewer {
                     break;
                 }
                 body.push(visible_text(&self.line(li), self.left, cols));
+                shown.push((li, 0, usize::MAX));
                 last = li;
             }
             at_end = last + 1 >= self.line_count();
@@ -578,6 +746,12 @@ impl Viewer {
         for (row, s) in body.iter().enumerate() {
             g.put(0, 1 + row, s, attr::VIEW, cols);
         }
+        self.shown = shown;
+        // ドラッグ中にスクロールしたら、今の表示でマウスの位置まで選択を伸ばし直す
+        if let Some((c, r)) = self.drag_at {
+            self.extend_to(c, r);
+        }
+        self.draw_selection(g);
         // フッタ
         let y = rows - 1;
         g.fill(0, y, cols, ' ', attr::HELP);
@@ -814,6 +988,91 @@ mod tests {
         v.left = 1000;
         v.draw(&mut g);
         assert!(t.elapsed() < std::time::Duration::from_millis(500), "{:?}", t.elapsed());
+    }
+
+    /// 反転している桁（行ごと）
+    fn reversed(g: &Grid, y: usize) -> Vec<usize> {
+        (0..g.cols).filter(|&x| g.cells[y * g.cols + x].attr & attr::REVERSE != 0).collect()
+    }
+
+    #[test]
+    fn mouse_selection_and_copy_text() {
+        let text = "abc\tdef\r\n日本語のテキスト\r\nxyz\r\n";
+        let mut v = Viewer::from_bytes("a.txt".into(), text.as_bytes().to_vec(), text.len() as u64);
+        let mut g = Grid::new(40, 10);
+        v.draw(&mut g);
+        // クリックしただけでは選ばない（Ctrl+C は今までどおり次頁）
+        v.mouse_down(1, 1);
+        v.mouse_up();
+        assert_eq!(v.selected_text(), None);
+        // 1 行の中：押した文字と離した文字の両方を含む。タブの上は「\t」
+        v.mouse_down(1, 1);
+        v.mouse_drag(9, 1); // 「abc」+ タブ（3〜7 桁）+「de」の e
+        v.mouse_up();
+        assert_eq!(v.selected_text().as_deref(), Some("bc\tde"));
+        v.draw(&mut g);
+        assert_eq!(reversed(&g, 1), (1..10).collect::<Vec<_>>());
+        // 全角：右半分を押しても、その文字から
+        v.mouse_down(3, 2); // 「本」の右半分
+        v.mouse_drag(6, 2); // 「の」の左半分
+        assert_eq!(v.selected_text().as_deref(), Some("本語の"));
+        // 後ろから前へ：行をまたぐと CRLF で区切る。行の終わりより右は行末まで
+        v.mouse_down(1, 3);
+        v.mouse_drag(30, 1);
+        v.mouse_up();
+        assert_eq!(v.selected_text().as_deref(), Some("\r\n日本語のテキスト\r\nxy"));
+        v.draw(&mut g);
+        assert_eq!(reversed(&g, 1), vec![11], "続く行の改行の分だけ（abc+タブ+def の後ろ）");
+        assert_eq!(reversed(&g, 2), (0..17).collect::<Vec<_>>());
+        assert_eq!(reversed(&g, 3), vec![0, 1]);
+        // 本文より下まで引っ張ると最後の行の終わりまで
+        v.mouse_down(0, 3);
+        v.mouse_drag(0, 8);
+        assert_eq!(v.selected_text().as_deref(), Some("xyz"));
+        // 文字コードを変えると選択は消える
+        v.key_char('L');
+        assert_eq!(v.selected_text(), None);
+    }
+
+    #[test]
+    fn mouse_selection_wrapped_and_scrolled() {
+        // 折り返し：2 段目を押すと、その段の文字の位置になる
+        let line: String = ('a'..='z').collect();
+        let text = format!("{line}\n");
+        let mut v = Viewer::from_bytes("w.txt".into(), text.as_bytes().to_vec(), text.len() as u64);
+        let mut g = Grid::new(10, 6);
+        v.draw(&mut g);
+        v.mouse_down(2, 2); // 2 段目の 3 文字目 = m
+        v.mouse_drag(1, 3); // 3 段目の 2 文字目 = v
+        assert_eq!(v.selected_text().as_deref(), Some("mnopqrstuv"));
+        // 折り返さず横にずらしているとき
+        let mut v = Viewer::from_bytes("w.txt".into(), text.as_bytes().to_vec(), text.len() as u64).wrapped(false);
+        v.draw(&mut g);
+        v.key_vk(windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_RIGHT, false, false); // 8 桁右へ
+        v.draw(&mut g);
+        v.mouse_down(0, 1);
+        v.mouse_drag(2, 1);
+        assert_eq!(v.selected_text().as_deref(), Some("ijk"));
+        v.draw(&mut g);
+        assert_eq!(reversed(&g, 1), vec![0, 1, 2]);
+        // 下へはみ出してドラッグするとスクロールして選択を伸ばす
+        let text: String = (1..=50).map(|i| format!("line{i}\n")).collect();
+        let mut v = Viewer::from_bytes("l.txt".into(), text.as_bytes().to_vec(), text.len() as u64);
+        let mut g = Grid::new(20, 6); // 本文 4 行
+        v.draw(&mut g);
+        v.mouse_down(0, 1);
+        v.mouse_drag(0, 5);
+        v.draw(&mut g);
+        v.mouse_drag(0, 5);
+        v.draw(&mut g);
+        v.mouse_up();
+        assert_eq!(v.top, 2);
+        assert_eq!(v.selected_text().unwrap().lines().last(), Some("line6"));
+        // 選んでいなければ Ctrl+C は次頁
+        let mut v = Viewer::from_bytes("l.txt".into(), text.as_bytes().to_vec(), text.len() as u64);
+        v.draw(&mut g);
+        v.key_vk(0x43, true, false);
+        assert_eq!(v.top, 3);
     }
 
     fn body(v: &mut Viewer, cols: usize, rows: usize) -> Vec<String> {
