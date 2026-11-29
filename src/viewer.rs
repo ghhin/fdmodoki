@@ -339,8 +339,12 @@ impl Viewer {
 
     fn start_prompt(&mut self, p: Prompt) {
         self.prompt = p;
-        let hist = if p == Prompt::Line { Vec::new() } else { self.search_hist.clone() };
-        self.searching = Some(LineEdit::new("", hist));
+        // 検索は前回の文字列を全選択して始める（そのまま Enter で同じ語、打てば置き換え）
+        self.searching = Some(if p == Prompt::Line {
+            LineEdit::new("", Vec::new())
+        } else {
+            LineEdit::new("", self.search_hist.clone()).recall_last()
+        });
     }
 
     fn toggle_hex(&mut self) {
@@ -1154,10 +1158,23 @@ mod tests {
         assert_eq!(v.top, 2);
         assert_eq!(v.take_new_search().as_deref(), Some("three"));
         assert_eq!(v.take_new_search(), None);
-        // ↑ で直前の検索、もう一度 ↑ で前から渡された履歴
+        // f で前回の文字列が全選択で入っていて、そのまま Enter で同じ語を検索
         v.set_top(0);
         v.key_char('f');
+        assert_eq!(v.searching.as_ref().unwrap().text(), "three");
+        v.key_char('\r');
+        assert_eq!(v.top, 2);
+        // 打つと置き換わる
+        v.set_top(0);
+        v.key_char('f');
+        v.key_char('t');
+        assert_eq!(v.searching.as_ref().unwrap().text(), "t");
+        v.key_char('\x1b');
+        // ↑ でその前の履歴、↓ で前回の文字列に戻る
+        v.key_char('f');
         v.key_vk(VK_UP, false, false);
+        assert_eq!(v.searching.as_ref().unwrap().text(), "old");
+        v.key_vk(0x28 /* VK_DOWN */, false, false);
         assert_eq!(v.searching.as_ref().unwrap().text(), "three");
         v.key_vk(VK_UP, false, false);
         assert_eq!(v.searching.as_ref().unwrap().text(), "old");

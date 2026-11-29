@@ -44,6 +44,16 @@ impl LineEdit {
         self
     }
 
+    /// 履歴の最後（前回の入力）を全選択した状態で始める。↑ はその 1 つ前から
+    pub fn recall_last(mut self) -> Self {
+        if let Some(last) = self.hist.last().cloned() {
+            self.set(&last);
+            self.hist_idx = Some(self.hist.len() - 1);
+            self.fresh = true;
+        }
+        self
+    }
+
     pub fn text(&self) -> String {
         self.buf.iter().collect()
     }
