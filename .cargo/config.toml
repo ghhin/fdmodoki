@@ -1,0 +1,5 @@
+# MSVC 版の Rust でビルドしたときも C のランタイムを exe に取り込み、
+# VCRUNTIME140.dll（Visual C++ 再頒布可能パッケージ）が無い Windows でも
+# exe 1 つで動くようにする。GNU 版はもともと Windows 標準の msvcrt.dll だけを使う。
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]

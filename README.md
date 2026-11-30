@@ -74,7 +74,8 @@ WinFD が長く更新されていないため、現在の Windows で安定し�
 - **Windows 10 / 11（64bit）**：Windows 専用です（Win32 API と、音声・動画の再生に Windows.Media を使います）。ほかの OS ではビルドできません
 - **Rust 1.95 以降**：依存ライブラリ（delharc など）がこの版を求めます（`Cargo.toml` の `rust-version`。作者が確認しているのは 1.100）。次のどちらかを使います
   - **MSVC 版**（`x86_64-pc-windows-msvc`。[rustup](https://rustup.rs/) の既定）：リンカとして **Visual Studio Build Tools**（または Visual Studio）の「C++ によるデスクトップ開発」が必要です（MSVC のリンカ link.exe と Windows SDK のライブラリ）。rustup-init の途中で入れるよう案内されます
-  - **GNU 版**（`x86_64-pc-windows-gnu`。`rustup toolchain install stable-x86_64-pc-windows-gnu` や Chocolatey の `rust` など）：リンカ（MinGW の gcc / ld）は Rust に同梱されているので、ほかに入れるものはありません
+  - **GNU 版**（`x86_64-pc-windows-gnu`）：リンカ（MinGW の gcc / ld）は Rust に同梱されているので、ほかに入れるものはありません。Visual Studio を入れたくない PC 向けです
+  - Rust は [rustup](https://rustup.rs/)（`scoop install rustup` などでも可）で入れておくと、両方を入れて切り替えられます（下の「MSVC 版と GNU 版の切り替え」）。Chocolatey の `rust` パッケージなど rustup を使わない入れ方では切り替えられません
 - **インターネット接続（最初のビルドのとき）**：依存ライブラリを crates.io から取ってきます。一度取ってくれば、以後はオフラインでもビルドできます（先に `cargo fetch` しておけば `cargo build --release --offline` も可）
 
 C / C++ のコンパイラ、rc.exe、windres、CMake などは要りません（依存ライブラリはすべて Rust だけで書かれたもので、アイコンも `build.rs` が自分でリソースを作って埋め込みます）。
@@ -85,7 +86,38 @@ C / C++ のコンパイラ、rc.exe、windres、CMake などは要りません�
 rustc -vV
 ```
 
-`host:` が `...-msvc` なら MSVC 版、`...-gnu` なら GNU 版です。
+`host:` が `...-msvc` なら MSVC 版、`...-gnu` なら GNU 版です（rustup なら `rustup show` でも、入っている版と今使われる版が分かります）。
+
+### MSVC 版と GNU 版の切り替え（rustup）
+
+まだ入っていない方を入れます（GNU 版の例。MSVC 版なら `gnu` を `msvc` に）：
+
+```powershell
+rustup toolchain install stable-x86_64-pc-windows-gnu
+```
+
+切り替え方は 3 通りあります。
+
+- いつも使う版を切り替える（ほかのプロジェクトにも効く）
+  ```powershell
+  rustup default stable-x86_64-pc-windows-gnu
+  ```
+- このディレクトリでだけ切り替える（fdmodoki のフォルダで実行。`rustup override unset` で元に戻る）
+  ```powershell
+  rustup override set stable-x86_64-pc-windows-gnu
+  ```
+- 1 回だけその版でビルドする
+  ```powershell
+  cargo +stable-x86_64-pc-windows-gnu build --release
+  cargo +stable-x86_64-pc-windows-msvc build --release
+  ```
+
+どれも出力先は同じ `target\release\fdmodoki.exe` です（版を変えると全部ビルドし直しになります）。両方の exe を残したいときは、ターゲットを指定してビルドすると `target\x86_64-pc-windows-gnu\release\fdmodoki.exe` のように分かれます：
+
+```powershell
+rustup target add x86_64-pc-windows-gnu
+cargo build --release --target x86_64-pc-windows-gnu
+```
 
 ### ビルドのしかた
 
@@ -93,7 +125,7 @@ rustc -vV
 cargo build --release
 ```
 
-`target\release\fdmodoki.exe` ができます（最適化と LTO をかけるので数分かかることがあります。`cargo build` だけなら速く終わる代わりに `target\debug\fdmodoki.exe` は遅い版です）。使うときに要るのはこの exe だけで、設定などのファイルは初回起動時に作られます（ただし MSVC 版でビルドした exe は Visual C++ のランタイム `VCRUNTIME140.dll` を使います。多くの PC には入っていますが、無ければ Microsoft の「Visual C++ 再頒布可能パッケージ」を入れてください）。起動時の引数にディレクトリを指定できます。
+`target\release\fdmodoki.exe` ができます（最適化と LTO をかけるので数分かかることがあります。`cargo build` だけなら速く終わる代わりに `target\debug\fdmodoki.exe` は遅い版です）。使うときに要るのはこの exe だけで、設定などのファイルは初回起動時に作られます。MSVC 版・GNU 版のどちらでビルドしても、Windows 10 / 11 に最初から入っている DLL だけを使うので、インストールしたばかりの Windows にコピーしてもそのまま動きます（MSVC 版は `.cargo\config.toml` の `crt-static` の設定で C のランタイムを exe に取り込み、Visual C++ 再頒布可能パッケージ（`VCRUNTIME140.dll`）を要らなくしています。GNU 版は Windows 標準の `msvcrt.dll` を使います。環境変数 `RUSTFLAGS` を設定しているとこの設定が使われないので注意）。起動時の引数にディレクトリを指定できます。
 
 アイコン（`assets\fdmodoki.ico`、16x16 と 32x32）はビルドのときに exe に埋め込まれ、エクスプローラやデスクトップでの表示と、ウィンドウの左上・タスクバーに使われます（`build.rs`。MSVC 版では .res、GNU 版では .rsrc セクションを持つオブジェクトを作ってリンカに渡します）。
 
