@@ -147,6 +147,58 @@ cargo test --release
 - ネットワークドライブの UNC 変換：$env:FDMODOKI_TEST_NETDRIVE='Z:'（割り当て済みのドライブ）
 - 実物の画像の読み込み：$env:FDMODOKI_SAMPLE_IMAGES='画像を置いたフォルダ'（下の階層も含め、画像をすべて読み込めるか確かめる）
 
+### 小さい NTFS ボリューム・FAT32 ボリュームでの試験
+
+容量不足（コピー先がいっぱいになったとき、上書き先を壊さず途中のファイルも残さないか）と、FAT32（NTFS の新しい削除・名前変更の方式が使えないときの経路）の試験には、それ用のドライブが要ります。仮想ディスク（VHDX ファイル）で作れば、実際のディスクを分ける必要はありません。
+
+- 小さい NTFS：**1 GB 未満**にしてください。試験は「容量より大きいファイル」を作ってコピーするので、1 GB 以上だと失敗します。64 MB で十分です
+- FAT32：64 MB 程度にします
+- 試験はそのドライブに一時フォルダを作り、終わると消します。ほかのファイルには触れませんが、念のため試験専用のドライブにしてください
+
+#### 作り方（最初の 1 回。管理者の PowerShell で）
+
+作る場所（例 `C:\fdtest`）とドライブ文字（例 `T:` と `U:`）は、空いているものに変えてください。
+
+```powershell
+New-Item -ItemType Directory -Force C:\fdtest
+$cmds = 'create vdisk file="C:\fdtest\small.vhdx" maximum=64 type=expandable',
+        'select vdisk file="C:\fdtest\small.vhdx"', 'attach vdisk', 'create partition primary',
+        'format fs=ntfs quick label=FDSMALL', 'assign letter=T',
+        'create vdisk file="C:\fdtest\fat.vhdx" maximum=64 type=expandable',
+        'select vdisk file="C:\fdtest\fat.vhdx"', 'attach vdisk', 'create partition primary',
+        'format fs=fat32 quick label=FDFAT', 'assign letter=U'
+$cmds | Set-Content C:\fdtest\make.txt
+diskpart /s C:\fdtest\make.txt
+```
+
+`T:`（NTFS）と `U:`（FAT32）ができます。`Get-Volume -DriveLetter T,U` で確かめられます。
+
+#### 再起動したあと
+
+仮想ディスクは再起動すると外れます。管理者の PowerShell でつなぎ直します（エクスプローラで .vhdx をダブルクリックしても同じです）。ドライブ文字は普通は前と同じものが付きます（付かなければ「ディスクの管理」で付け直してください）。
+
+```powershell
+Mount-DiskImage -ImagePath C:\fdtest\small.vhdx, C:\fdtest\fat.vhdx
+```
+
+外すとき：
+
+```powershell
+Dismount-DiskImage -ImagePath C:\fdtest\small.vhdx, C:\fdtest\fat.vhdx
+```
+
+要らなくなったら、外してから `C:\fdtest` を消せば元どおりです。
+
+#### 試験の実行
+
+```powershell
+$env:FDMODOKI_TEST_SMALL='T:'
+$env:FDMODOKI_TEST_FAT='U:'
+cargo test --release -- --nocapture
+```
+
+環境変数を設定しないか、そのドライブが無いときは、この試験は「省略」と出して何もしません（失敗にはなりません）。試験の実行は管理者でなくてもできます。
+
 ## キー操作（WinFD 互換）
 
 英字キーは大文字小文字を区別しません。`?` か `F1` で一覧を表示します。
