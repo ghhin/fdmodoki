@@ -301,60 +301,105 @@ cargo test --release -- --nocapture
 - 保存するときは、内容ごとのまとまり（表示・一覧の並び順・色・背景画像・ビューア・操作・起動と移動・クイックアクセス・終了時に自動で保存する値）の順に、見出しと説明を付けて書き直します。値の意味が変わっていない行は `1` / `0` や `"` 付きのパスのような書き方のまま残ります。自分で書いたコメントはすぐ後ろの設定と一緒に移り、`; bg_image=...` のように設定をコメントにした行はその設定のすぐ後ろに置きます。fdmodoki が使っていない設定（書き間違いなど）は末尾にまとめて残します
 - 不明な設定・おかしな値（範囲外の数値も含む）・「キー=値」になっていない行・同じ設定が 2 回ある場合は、起動時と読み直したときにステータス行に赤字で「設定ファイル 12 行目: …」と知らせます。おかしな値は無視して既定値を使い、書き間違えた行は直せるように消さずに残します
 
+初めて終了したときに書かれる内容の例です（背景画像・クイックアクセスを設定し、終了時のディレクトリとウィンドウの値が入ったところ。ほかは既定値）：
+
 ```ini
+; fdmodoki 設定ファイル
+[fdmodoki]
+
+; ---- 表示 ----
+; フォント名
 font=BIZ UDゴシック
+; 文字の大きさ (8〜72)
 font_size=16
-editor=notepad.exe
+; 一覧の列数 (1〜9。数字キーで切り替え)
 columns=2
-sort=name
-show_hidden=true
-show_system=true
-confirm_quit=true
-; 画像ビューアの全体表示で、ウィンドウより小さい画像を拡大する（既定は拡大しない）
-image_enlarge=false
-; テキストビューアで読む上限 (MB、1〜2048)
-view_limit_mb=64
-; テキストビューアで長い行を画面の幅で折り返す (true / false。ビューアの W で切り替え)
-view_wrap=true
-; 上限より大きいファイルを Enter / V で開いたとき
-;   head = 先頭だけ表示 / ask = その都度選ぶ / editor = エディタで開く / assoc = 関連付けで開く
-view_large=head
-; Q キーの動作：quit = 終了 / quick = クイックアクセス（終了は Ctrl+Q）
-q_key=quit
-; 削除でごみ箱へ移す (true / false。false なら完全に消して元に戻せない)
-delete_recycle=true
-; ホームディレクトリ（Ctrl+Home で移動。空ならルートへ）
-home_dir=
-; 起動時にホームディレクトリから始める（false なら前回終了時の場所）
-start_in_home=false
-; Enter で音声・動画を fdmodoki で再生する（false なら関連付けで開く）
-media_play=true
-; 背景画像（空なら無し）
-bg_image=C:\Users\me\Pictures\bg.png
-; 背景画像の輝度 (0〜100 %。小さいほど暗く、文字が読みやすい)
-bg_brightness=30
-; 背景画像の表示方法：center = 中央 / fit = ウィンドウいっぱい（縦横比を保持） / tile = タイル（Shift+B で切り替え）
-bg_mode=tile
-; 背景画像を表示する（B で切り替え）
-bg_show=true
 ; 右上の時計の書式（空なら表示しない）
 ;   yyyy = 年 / yy = 年の下 2 桁 / MM = 月 / dd = 日 / hh = 時 / mm = 分 / ss = 秒　例 hh:mm:ss、MM/dd hh:mm
 clock=hh:mm
-; ディレクトリの移動履歴を覚えておく数 (0〜1000。0 なら残さない)。L の ↑↓、Ctrl+BS で使う
-dir_history=50
-; 一覧の文字色 (R,G,B。例 255,0,255。#FF00FF の形でもよい)
+
+; ---- 一覧の並び順と表示するもの ----
+; 並び順：name / ext / size / date / none
+sort=name
+; 逆順に並べる (true / false)
+sort_reverse=false
+; 属性で分けて並べる (true / false)。S → H → R → 属性なしの順にまとめ、その中でディレクトリ → ファイルの順にソート
+sort_attr=true
+; 隠しファイル（属性 H）を表示する (true / false)
+show_hidden=true
+; システムファイル（属性 S）を表示する (true / false)
+show_system=true
+
+; ---- 一覧の文字色 ----
+; R,G,B（例 255,0,255）か #FF00FF の形
+;   color_dir = ディレクトリ / color_file = ファイル / color_exec = 実行ファイル (exe bat など) / color_system・color_hidden・color_readonly = 属性 S・H・R の付いたもの
+;   属性がいくつも付いていれば S → H → R の順に優先
 color_dir=64,224,255
 color_file=192,192,192
 color_exec=112,255,112
 color_system=255,0,255
 color_hidden=0,0,255
 color_readonly=0,255,0
-; テキストビューアの文字色
+
+; ---- 背景画像 ----
+; 背景画像（空なら無し）。PNG / JPEG / GIF / BMP / WebP / TIFF / MAG など
+bg_image=C:\Users\me\Pictures\bg.png
+; 背景画像の輝度 (0〜100 %。小さいほど暗く、文字が読みやすい)
+bg_brightness=30
+; 背景画像の表示方法（Shift+B で切り替え）
+;   center = 中央に表示 / fit = ウィンドウいっぱいに表示（縦横比を保持） / tile = タイル状に表示
+bg_mode=tile
+; 背景画像を表示する (true / false。B で切り替え)
+bg_show=true
+
+; ---- ビューア・再生 ----
+; テキストビューアで読む上限 (MB、1〜2048)
+view_limit_mb=64
+; 上限より大きいファイルを Enter / V で開いたとき
+;   head = 先頭だけ表示 / ask = その都度選ぶ / editor = エディタで開く / assoc = 関連付けで開く
+view_large=head
+; テキストビューアで長い行を画面の幅で折り返す (true / false。ビューアの W で切り替え)
+view_wrap=true
+; テキストビューアの文字色 (R,G,B か #RRGGBB)
 color_view=192,192,192
+; 画像ビューアの全体表示で、ウィンドウより小さい画像を拡大する (true / false)
+image_enlarge=false
+; Enter で音声・動画を fdmodoki で再生する (true / false。false なら関連付けで開く)
+media_play=true
+
+; ---- 操作 ----
+; エディタ（実行ファイルのパス）
+editor=notepad.exe
+; Q キーの動作：quit = 終了 / quick = クイックアクセス（終了は Ctrl+Q）
+q_key=quit
+; 終了するときに確認する (true / false)
+confirm_quit=true
+; 削除でごみ箱へ移す (true / false。false なら完全に消して元に戻せない)
+delete_recycle=true
+
+; ---- 起動とディレクトリの移動 ----
+; ホームディレクトリ（Ctrl+Home で移動。空ならルートへ）
+home_dir=
+; 起動時にホームディレクトリから始める (true / false。false なら前回終了時の場所)
+start_in_home=false
+; ディレクトリの移動履歴を覚えておく数 (0〜1000。0 なら残さない)。L の ↑↓、Ctrl+BS で使う
+dir_history=50
+
+; ---- クイックアクセス ----
 ; クイックアクセス：quick_キー=ディレクトリ（キーは英数字 1 文字）
 quick_w=C:\work
 ; キーなしのクイックアクセス：quick=ディレクトリ（何行でも）
 quick=D:\projects
+
+; ---- 終了時に自動で保存する値 ----
+; 前回終了時のディレクトリ
+last_dir=C:\work
+; ウィンドウの大きさ（幅・高さ）
+win_w=1280
+win_h=800
+; 終了時のウィンドウの位置 (画面の座標)。その位置に画面が無ければ Windows が決める位置に出す
+win_x=100
+win_y=80
 ```
 
 ## 未実装（今後）
