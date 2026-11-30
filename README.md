@@ -69,11 +69,33 @@ WinFD が長く更新されていないため、現在の Windows で安定し�
 
 ## ビルド
 
+### 必要なもの
+
+- **Windows 10 / 11（64bit）**：Windows 専用です（Win32 API と、音声・動画の再生に Windows.Media を使います）。ほかの OS ではビルドできません
+- **Rust 1.95 以降**：依存ライブラリ（delharc など）がこの版を求めます（`Cargo.toml` の `rust-version`。作者が確認しているのは 1.100）。次のどちらかを使います
+  - **MSVC 版**（`x86_64-pc-windows-msvc`。[rustup](https://rustup.rs/) の既定）：リンカとして **Visual Studio Build Tools**（または Visual Studio）の「C++ によるデスクトップ開発」が必要です（MSVC のリンカ link.exe と Windows SDK のライブラリ）。rustup-init の途中で入れるよう案内されます
+  - **GNU 版**（`x86_64-pc-windows-gnu`。`rustup toolchain install stable-x86_64-pc-windows-gnu` や Chocolatey の `rust` など）：リンカ（MinGW の gcc / ld）は Rust に同梱されているので、ほかに入れるものはありません
+- **インターネット接続（最初のビルドのとき）**：依存ライブラリを crates.io から取ってきます。一度取ってくれば、以後はオフラインでもビルドできます（先に `cargo fetch` しておけば `cargo build --release --offline` も可）
+
+C / C++ のコンパイラ、rc.exe、windres、CMake などは要りません（依存ライブラリはすべて Rust だけで書かれたもので、アイコンも `build.rs` が自分でリソースを作って埋め込みます）。
+
+使っている版の確認：
+
+```powershell
+rustc -vV
+```
+
+`host:` が `...-msvc` なら MSVC 版、`...-gnu` なら GNU 版です。
+
+### ビルドのしかた
+
 ```powershell
 cargo build --release
 ```
 
-`target\release\fdmodoki.exe` ができます。起動時の引数にディレクトリを指定できます。 アイコン（`assets\fdmodoki.ico`、16x16 と 32x32）はビルドのときに exe に埋め込まれ、エクスプローラやデスクトップでの表示と、ウィンドウの左上・タスクバーに使われます（`build.rs`。rc.exe や windres は使わないので Windows SDK は不要。MSVC 版の Rust でも GNU 版（`x86_64-pc-windows-gnu`）でも埋め込まれます）。
+`target\release\fdmodoki.exe` ができます（最適化と LTO をかけるので数分かかることがあります。`cargo build` だけなら速く終わる代わりに `target\debug\fdmodoki.exe` は遅い版です）。使うときに要るのはこの exe だけで、設定などのファイルは初回起動時に作られます（ただし MSVC 版でビルドした exe は Visual C++ のランタイム `VCRUNTIME140.dll` を使います。多くの PC には入っていますが、無ければ Microsoft の「Visual C++ 再頒布可能パッケージ」を入れてください）。起動時の引数にディレクトリを指定できます。
+
+アイコン（`assets\fdmodoki.ico`、16x16 と 32x32）はビルドのときに exe に埋め込まれ、エクスプローラやデスクトップでの表示と、ウィンドウの左上・タスクバーに使われます（`build.rs`。MSVC 版では .res、GNU 版では .rsrc セクションを持つオブジェクトを作ってリンカに渡します）。
 
 ## テスト
 
