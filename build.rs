@@ -220,7 +220,7 @@ fn push_res(res: &mut Vec<u8>, ty: u16, name: u16, flags: u16, data: &[u8]) {
     res.extend_from_slice(&0u32.to_le_bytes()); // Version
     res.extend_from_slice(&0u32.to_le_bytes()); // Characteristics
     res.extend_from_slice(data);
-    while res.len() % 4 != 0 {
+    while !res.len().is_multiple_of(4) {
         res.push(0);
     }
 }

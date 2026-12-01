@@ -776,7 +776,7 @@ mod tests {
                 }
             }
         }
-        assert!(make_lengths(&fib).iter().any(|&l| l == 16));
+        assert!(make_lengths(&fib).contains(&16));
         assert!(make_lengths(&[0, 7, 0]).iter().all(|&l| l == 0));
     }
 

@@ -32,7 +32,8 @@ use super::lha::{self, LhaArchive, LhaErr};
 
 /// 作成中の書庫
 enum Out {
-    Zip(ZipWriter<BufWriter<File>>),
+    // ZipWriter は 8 KB 余りあって大きいので Box に入れる
+    Zip(Box<ZipWriter<BufWriter<File>>>),
     Lha(LhaArchive),
     Tar(tar::Builder<TarSink>),
 }
@@ -50,7 +51,7 @@ impl Out {
 /// tar の書き込み先（そのまま / gzip で圧縮）
 enum TarSink {
     Plain(BufWriter<File>),
-    Gz(flate2::write::GzEncoder<BufWriter<File>>),
+    Gz(Box<flate2::write::GzEncoder<BufWriter<File>>>),
 }
 
 impl Write for TarSink {
@@ -788,11 +789,11 @@ impl Worker {
         let mut out = match archive_format(&target.to_string_lossy()) {
             Some(ArchiveFormat::Lha) => Out::Lha(LhaArchive::new(file)),
             Some(ArchiveFormat::Tar) => Out::Tar(tar::Builder::new(TarSink::Plain(BufWriter::with_capacity(CHUNK, file)))),
-            Some(ArchiveFormat::TarGz) => Out::Tar(tar::Builder::new(TarSink::Gz(flate2::write::GzEncoder::new(
+            Some(ArchiveFormat::TarGz) => Out::Tar(tar::Builder::new(TarSink::Gz(Box::new(flate2::write::GzEncoder::new(
                 BufWriter::with_capacity(CHUNK, file),
                 flate2::Compression::default(),
-            )))),
-            _ => Out::Zip(ZipWriter::new(BufWriter::with_capacity(CHUNK, file)).set_auto_large_file()),
+            ))))),
+            _ => Out::Zip(Box::new(ZipWriter::new(BufWriter::with_capacity(CHUNK, file)).set_auto_large_file())),
         };
         let mut stop = None;
         for s in sources {

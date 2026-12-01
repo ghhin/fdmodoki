@@ -78,7 +78,7 @@ fn sync_background(st: &mut State) {
 }
 
 thread_local! {
-    static STATE: RefCell<Option<State>> = RefCell::new(None);
+    static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
     static EAT_SYSCHAR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 

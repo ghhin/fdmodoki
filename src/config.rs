@@ -751,10 +751,8 @@ mod tests {
     #[test]
     fn new_file_round_trips() {
         let p = tmp("new");
-        let mut c = Config::default();
-        c.home_dir = r"C:\work".into();
+        let mut c = Config { home_dir: r"C:\work".into(), media_play: false, ..Config::default() };
         c.quick.insert('W', r"C:\work".into());
-        c.media_play = false;
         c.save_to(&p);
         let r = Config::load_from(&p);
         assert!(r.warnings.is_empty(), "{:?}", r.warnings);

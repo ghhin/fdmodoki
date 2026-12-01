@@ -225,8 +225,11 @@ impl Grid {
 // ---------------------------------------------------------------------------
 // 文字幅
 
+/// 文字の幅を測る関数（フォントを選んだウィンドウ側から渡す）
+type Measurer = Box<dyn Fn(char) -> usize>;
+
 thread_local! {
-    static MEASURER: RefCell<Option<Box<dyn Fn(char) -> usize>>> = RefCell::new(None);
+    static MEASURER: RefCell<Option<Measurer>> = RefCell::new(None);
     static WIDTH_CACHE: RefCell<HashMap<char, u8>> = RefCell::new(HashMap::new());
 }
 

@@ -3078,8 +3078,11 @@ mod tests {
             .collect()
     }
 
-    /// 書庫の全項目を delharc で読む: (生の名前, 方式, ヘッダーレベル, OS, 中身)
-    fn lha_entries(p: &Path) -> Vec<(Vec<u8>, String, u8, u8, Vec<u8>)> {
+    /// (生の名前, 方式, ヘッダーレベル, OS, 中身)
+    type LhaEntry = (Vec<u8>, String, u8, u8, Vec<u8>);
+
+    /// 書庫の全項目を delharc で読む
+    fn lha_entries(p: &Path) -> Vec<LhaEntry> {
         use std::io::Read as _;
         let mut rd = delharc::parse_file(p).unwrap();
         let mut v = Vec::new();
@@ -3278,7 +3281,7 @@ mod tests {
                 let n = 1 + (r[(k + 1) % 64] as usize * 37 + k * 11) % 3000;
                 match kind {
                     0 => v.extend(noise(n, i * 1000 + k as u32)),
-                    1 => v.extend(std::iter::repeat(r[(k + 2) % 64]).take(n)),
+                    1 => v.extend(std::iter::repeat_n(r[(k + 2) % 64], n)),
                     2 if v.len() > 10 => {
                         let from = (r[(k + 3) % 64] as usize * 131) % v.len();
                         let len = n.min(v.len() - from);

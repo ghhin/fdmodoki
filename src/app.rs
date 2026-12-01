@@ -3219,7 +3219,7 @@ impl App {
     fn draw_progress(&self, g: &mut Grid) {
         let Some(job) = &self.job else { return };
         let p = job.progress.lock().unwrap_or_else(|e| e.into_inner());
-        let w = (g.cols - 4).min(76).max(30);
+        let w = (g.cols - 4).clamp(30, 76);
         let h = 9;
         let x = (g.cols - w) / 2;
         let y = (g.rows.saturating_sub(h)) / 2;
@@ -3297,7 +3297,7 @@ impl App {
                     g.put(x + 2, y + 1 + r, &format!("[{}] {}", key, it.label), a, w - 4);
                 }
             }
-            Modal::Message { title, lines, top, error } => {
+            Modal::Message { title, lines, top, .. } => {
                 let w = lines.iter().map(|l| str_width(l)).max().unwrap_or(10).max(str_width(title) + 4).max(30) + 6;
                 let w = w.min(cols - 2);
                 // 長い行（パス + エラー理由）は折り返して全文を表示する
@@ -3305,7 +3305,7 @@ impl App {
                 let h = (lines.len() + 3).min(rows - 2);
                 let x = (cols - w) / 2;
                 let y = rows.saturating_sub(h) / 2;
-                let a = if *error { attr::DIALOG } else { attr::DIALOG };
+                let a = attr::DIALOG;
                 g.frame(x, y, w, h, a, title);
                 let body = h - 3;
                 if *top + body > lines.len() {
@@ -3822,9 +3822,7 @@ mod tests {
         std::fs::write(d.join("b.txt"), "B").unwrap();
         std::fs::write(d.join("c.md"), "C").unwrap();
         std::fs::write(d.join("pic.png"), "PNG").unwrap();
-        let mut cfg = Config::default();
-        cfg.last_dir = disp_path(&d);
-        cfg.confirm_quit = true;
+        let cfg = Config { last_dir: disp_path(&d), confirm_quit: true, ..Config::default() };
         let mut app = App::new(cfg);
         // 試験では本物の設定ファイルに触らない
         app.cfg_path = d.join("fdmodoki.ini");
@@ -4744,7 +4742,7 @@ mod tests {
         app.save_config();
         assert!(h.is_dir());
         std::fs::remove_dir(&h).unwrap();
-        crate::config::save_history(&h, &[other.clone()]);
+        crate::config::save_history(&h, std::slice::from_ref(&other));
         app.save_config();
         assert_eq!(crate::config::load_history(&h).unwrap(), vec![other.clone(), disp_path(&root)]);
     }

@@ -206,10 +206,10 @@ pub fn resolve(base: &Path, input: &str) -> PathBuf {
     }
     if p.is_absolute() {
         normalize(p)
-    } else if expanded.starts_with('\\') {
+    } else if let Some(rest) = expanded.strip_prefix('\\') {
         // ルート相対
         let root: PathBuf = base.components().take(2).collect();
-        normalize(&root.join(&expanded[1..]))
+        normalize(&root.join(rest))
     } else {
         normalize(&base.join(p))
     }
@@ -377,7 +377,7 @@ pub fn sort_entries(v: &mut [Entry], key: SortKey, reverse: bool, by_attr: bool)
 
 /// ワイルドカード（`*`, `?`）。`;` または空白区切りで複数指定可。大文字小文字無視。
 pub fn mask_match(mask: &str, name: &str) -> bool {
-    let pats: Vec<&str> = mask.split(|c| c == ';' || c == ' ').filter(|s| !s.is_empty()).collect();
+    let pats: Vec<&str> = mask.split([';', ' ']).filter(|s| !s.is_empty()).collect();
     if pats.is_empty() {
         return true;
     }
@@ -418,7 +418,7 @@ pub fn commas(n: u64) -> String {
     let s = n.to_string();
     let mut out = String::new();
     for (i, c) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i) % 3 == 0 {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(c);
@@ -542,7 +542,7 @@ pub fn fmt_time_long(t: Option<SystemTime>) -> String {
 /// 年月日は - / . 区切り、時刻は : 区切り（秒は省略可）。正しくない日時は None
 pub fn parse_local_time(s: &str) -> Option<SystemTime> {
     let s = s.trim();
-    let (date, time) = match s.split_once(|c: char| c == ' ' || c == 'T') {
+    let (date, time) = match s.split_once([' ', 'T']) {
         Some((d, t)) => (d, t.trim()),
         None => (s, ""),
     };
@@ -614,6 +614,25 @@ pub fn drives() -> Vec<char> {
     (0..26).filter(|i| mask & (1 << i) != 0).map(|i| (b'A' + i as u8) as char).collect()
 }
 
+/// ネットワーク上（ネットワークドライブ・UNC パス）か。ここはごみ箱が使えない
+pub fn is_remote(p: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetVolumePathNameW};
+    const DRIVE_REMOTE: u32 = 4;
+    let s = p.as_os_str().to_string_lossy();
+    if s.starts_with(r"\\?\UNC\") || (s.starts_with(r"\\") && !s.starts_with(r"\\?\") && !s.starts_with(r"\\.\")) {
+        return true;
+    }
+    let w: Vec<u16> = p.as_os_str().encode_wide().chain([0]).collect();
+    let mut root = [0u16; 1024];
+    unsafe {
+        if GetVolumePathNameW(w.as_ptr(), root.as_mut_ptr(), root.len() as u32) == 0 {
+            return false;
+        }
+        GetDriveTypeW(root.as_ptr()) == DRIVE_REMOTE
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -650,24 +669,5 @@ mod tests {
         assert_eq!(commas(1234567), "1,234,567");
         assert_eq!(commas(12), "12");
         assert_eq!(human(1536), "1.5K");
-    }
-}
-
-/// ネットワーク上（ネットワークドライブ・UNC パス）か。ここはごみ箱が使えない
-pub fn is_remote(p: &Path) -> bool {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetVolumePathNameW};
-    const DRIVE_REMOTE: u32 = 4;
-    let s = p.as_os_str().to_string_lossy();
-    if s.starts_with(r"\\?\UNC\") || (s.starts_with(r"\\") && !s.starts_with(r"\\?\") && !s.starts_with(r"\\.\")) {
-        return true;
-    }
-    let w: Vec<u16> = p.as_os_str().encode_wide().chain([0]).collect();
-    let mut root = [0u16; 1024];
-    unsafe {
-        if GetVolumePathNameW(w.as_ptr(), root.as_mut_ptr(), root.len() as u32) == 0 {
-            return false;
-        }
-        GetDriveTypeW(root.as_ptr()) == DRIVE_REMOTE
     }
 }

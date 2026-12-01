@@ -139,7 +139,7 @@ fn detect(data: &[u8]) -> (Enc, bool) {
     // Shift_JIS と EUC-JP のどちらがエラーが少ないか
     let (_, sj_err) = encoding_rs::SHIFT_JIS.decode_without_bom_handling(sample);
     let (_, euc_err) = encoding_rs::EUC_JP.decode_without_bom_handling(sample);
-    if euc_err == false && sj_err {
+    if !euc_err && sj_err {
         (Enc::EucJp, false)
     } else if !sj_err {
         (Enc::Sjis, false)

@@ -54,10 +54,13 @@ impl Mode {
     }
 }
 
+/// 画面に合わせた背景（幅, 高さ, 表示方法, BGRX）
+type Scaled = (u32, u32, Mode, Rc<Vec<u8>>);
+
 pub struct Background {
     pic: Picture,
     /// 画面に合わせた背景（幅, 高さ, 表示方法, BGRX）
-    cache: RefCell<Option<(u32, u32, Mode, Rc<Vec<u8>>)>>,
+    cache: RefCell<Option<Scaled>>,
 }
 
 impl Background {

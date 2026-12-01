@@ -2,6 +2,9 @@
 
 use std::cell::RefCell;
 
+/// 縮小した画像（幅, 高さ, BGRX）
+type Scaled = (u32, u32, std::rc::Rc<Vec<u8>>);
+
 /// 表示用に読み込んだ画像（BGRX の上から下の並び。透明部分は背景色と合成済み）
 pub struct Picture {
     pub w: u32,
@@ -12,7 +15,7 @@ pub struct Picture {
     /// 形式の名前（表示用）
     pub format: String,
     /// 縮小した画像のキャッシュ（幅, 高さ, BGRX）
-    cache: RefCell<Option<(u32, u32, std::rc::Rc<Vec<u8>>)>>,
+    cache: RefCell<Option<Scaled>>,
 }
 
 /// 透明部分を合成する背景色
@@ -83,7 +86,7 @@ pub fn fit_size(pic_w: u32, pic_h: u32, aspect: u32, aw: i32, ah: i32, actual: b
 fn decode_common(name: &str, data: &[u8]) -> Result<Picture, String> {
     use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader};
     let mut rd = ImageReader::new(std::io::Cursor::new(data));
-    if let Some(f) = ImageFormat::from_path(name).ok() {
+    if let Ok(f) = ImageFormat::from_path(name) {
         rd.set_format(f);
     }
     let rd = rd.with_guessed_format().map_err(|e| e.to_string())?;
@@ -319,7 +322,7 @@ pub mod tests {
         let mut bits = 0usize;
         for row in &fb {
             for &v in row {
-                if bits % 8 == 0 {
+                if bits.is_multiple_of(8) {
                     a.push(0u8);
                 }
                 if v != 0 {
@@ -460,7 +463,7 @@ pub mod tests {
             assert_eq!((pic.w, pic.h), (5, 3), "{}", ext);
             if ext != "gif" {
                 // 不透明な点はそのまま（B G R）
-                assert_eq!(&pic.bgrx[(1 * 5 + 2) * 4..(1 * 5 + 2) * 4 + 3], &[7, 100, 100], "{}", ext);
+                assert_eq!(&pic.bgrx[(5 + 2) * 4..(5 + 2) * 4 + 3], &[7, 100, 100], "{}", ext);
             }
             if ext == "png" {
                 // 透明な点は背景色
