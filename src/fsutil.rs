@@ -633,6 +633,73 @@ pub fn is_remote(p: &Path) -> bool {
     }
 }
 
+/// パスのあるボリュームのルート（`C:\` など。フォルダにマウントしたボリュームならそのフォルダ）。
+/// マウントマネージャに登録されていないボリューム（LMDisk の RAM ディスクなど）では
+/// GetVolumePathNameW が失敗したり途中のフォルダを返したりするので、
+/// 本当のマウントポイントと確かめられないときはドライブ文字のルートにする
+pub fn volume_root(p: &Path) -> Option<String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{GetVolumeNameForVolumeMountPointW, GetVolumePathNameW};
+    let w: Vec<u16> = p.as_os_str().encode_wide().chain([0]).collect();
+    let mut root = [0u16; 1024];
+    let mut guid = [0u16; 64];
+    let found = unsafe { GetVolumePathNameW(w.as_ptr(), root.as_mut_ptr(), root.len() as u32) } != 0;
+    let found = found.then(|| {
+        let n = root.iter().position(|&c| c == 0).unwrap_or(root.len());
+        String::from_utf16_lossy(&root[..n])
+    });
+    if found.is_some() && unsafe { GetVolumeNameForVolumeMountPointW(root.as_ptr(), guid.as_mut_ptr(), guid.len() as u32) } != 0 {
+        return found;
+    }
+    let s = p.as_os_str().to_string_lossy();
+    let b = s.strip_prefix(r"\\?\").unwrap_or(&s).as_bytes();
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        return Some(format!("{}:\\", (b[0] as char).to_ascii_uppercase()));
+    }
+    found
+}
+
+/// このルートのボリュームにごみ箱があるか。
+/// マウントマネージャに登録されていないボリューム（LMDisk の RAM ディスクなど）や
+/// ネットワーク上ではごみ箱が使えず、問い合わせが失敗する
+pub fn root_has_recycle_bin(root: &str) -> bool {
+    use windows_sys::Win32::UI::Shell::{SHQUERYRBINFO, SHQueryRecycleBinW};
+    let w: Vec<u16> = root.encode_utf16().chain([0]).collect();
+    let mut info: SHQUERYRBINFO = unsafe { std::mem::zeroed() };
+    info.cbSize = std::mem::size_of::<SHQUERYRBINFO>() as u32;
+    unsafe { SHQueryRecycleBinW(w.as_ptr(), &mut info) >= 0 }
+}
+
+/// ボリュームごとに「ごみ箱があるか」を覚えておく（問い合わせはごみ箱の中身を数えるので、項目ごとにはしない）
+#[derive(Default)]
+pub struct RecycleBins(std::collections::HashMap<String, bool>);
+
+impl RecycleBins {
+    /// ごみ箱へ移せる場所か。ネットワーク上やごみ箱の無いボリュームなら false。
+    /// ボリュームが分からないときは true（移すときに断られ、完全には消さない）
+    pub fn has(&mut self, p: &Path) -> bool {
+        if is_remote(p) {
+            return false;
+        }
+        let Some(root) = volume_root(p) else { return true };
+        *self.0.entry(root).or_insert_with_key(|r| root_has_recycle_bin(r))
+    }
+
+    /// ごみ箱の無い（ネットワーク上ではない）ボリュームのルート。重複なし
+    pub fn missing<'a>(&mut self, ps: impl IntoIterator<Item = &'a PathBuf>) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for p in ps {
+            if is_remote(p) || self.has(p) {
+                continue;
+            }
+            if let Some(r) = volume_root(p).filter(|r| !out.contains(r)) {
+                out.push(r);
+            }
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

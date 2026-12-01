@@ -1977,9 +1977,11 @@ impl App {
         if t.is_empty() {
             return;
         }
-        // ネットワーク上のものはごみ箱が使えないので完全に削除する
+        // ネットワーク上のものや、ごみ箱の無いドライブ（LMDisk の RAM ディスクなど）のものは
+        // ごみ箱が使えないので完全に削除する
         let remote = self.cfg.delete_recycle && t.iter().any(|p| fsutil::is_remote(p));
-        let recycle = self.cfg.delete_recycle && !remote;
+        let no_bin = if self.cfg.delete_recycle { fsutil::RecycleBins::default().missing(&t) } else { Vec::new() };
+        let recycle = self.cfg.delete_recycle && !remote && no_bin.is_empty();
         let head = if recycle {
             format!("次の {} 項目をごみ箱へ移します", t.len())
         } else {
@@ -1988,6 +1990,10 @@ impl App {
         let mut lines = Vec::new();
         if remote {
             lines.push("ネットワークドライブのためごみ箱に移動できません".into());
+        }
+        if !no_bin.is_empty() {
+            let roots: Vec<&str> = no_bin.iter().map(|r| r.strip_prefix(r"\\?\").unwrap_or(r)).collect();
+            lines.push(format!("{} にはごみ箱が無いためごみ箱に移動できません", roots.join(" ")));
         }
         lines.push(head);
         lines.push(String::new());
@@ -2758,8 +2764,10 @@ impl App {
         match purpose {
             ConfirmPurpose::Quit => return Outcome::Quit,
             ConfirmPurpose::Delete(t) => {
-                // 全部ネットワーク上（ごみ箱が使えない）なら初めから完全な削除にする（完了の表示も「削除」）
-                let recycle = self.cfg.delete_recycle && !t.iter().all(|p| fsutil::is_remote(p));
+                // 全部ごみ箱が使えない場所（ネットワーク上・ごみ箱の無いドライブ）なら
+                // 初めから完全な削除にする（完了の表示も「削除」）
+                let mut bins = fsutil::RecycleBins::default();
+                let recycle = self.cfg.delete_recycle && t.iter().any(|p| bins.has(p));
                 let kind = if recycle { JobKind::Recycle } else { JobKind::Delete };
                 self.start_job(kind, t, None, None)
             }
@@ -4925,6 +4933,24 @@ mod tests {
         assert!(app.cfg.delete_recycle);
         app.confirm_delete(vec![PathBuf::from(format!("{}\\nothing-here.txt", drv.trim_end_matches('\\')))], "削除");
         assert!(attr_of(&mut app, "ネットワークドライブのためごみ箱に移動できません").is_some());
+        assert!(attr_of(&mut app, "完全に削除します").is_some());
+        assert_eq!(attr_of(&mut app, "[N] いいえ"), Some(attr::CURSOR));
+    }
+
+    /// ごみ箱の無いドライブ（LMDisk の RAM ディスクなど）のものは、完全に削除すると確認に出す
+    /// （FDMODOKI_TEST_NOBIN_DRIVE='L:' のときだけ）
+    #[test]
+    fn delete_on_drive_without_recycle_bin_says_not_recycled() {
+        let Ok(drv) = std::env::var("FDMODOKI_TEST_NOBIN_DRIVE") else {
+            eprintln!("省略: FDMODOKI_TEST_NOBIN_DRIVE が未設定");
+            return;
+        };
+        let drv = drv.trim_end_matches('\\').to_uppercase();
+        let (_t, mut app) = setup("nobindel");
+        assert!(app.cfg.delete_recycle);
+        app.confirm_delete(vec![PathBuf::from(format!("{}\\nothing-here.txt", drv))], "削除");
+        let sc = screen(&mut app);
+        assert!(sc.contains(&format!("{}\\ にはごみ箱が無いためごみ箱に移動できません", drv)), "{}", sc);
         assert!(attr_of(&mut app, "完全に削除します").is_some());
         assert_eq!(attr_of(&mut app, "[N] いいえ"), Some(attr::CURSOR));
     }

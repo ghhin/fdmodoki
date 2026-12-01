@@ -300,7 +300,7 @@ impl Job {
         let progress = Arc::new(Mutex::new(Progress { phase: "集計中".into(), ..Default::default() }));
         let cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = channel();
-        let mut w = Worker { kind, progress: progress.clone(), cancel: cancel.clone(), answers: rx, policy: None, rename_rule: None, sel };
+        let mut w = Worker { kind, progress: progress.clone(), cancel: cancel.clone(), answers: rx, policy: None, rename_rule: None, sel, bins: Default::default() };
         let d = dest.clone();
         std::thread::spawn(move || {
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| w.run(sources, d)));
@@ -751,6 +751,8 @@ struct Worker {
     rename_rule: Option<RenameRule>,
     /// 解凍する項目の指定（なければすべて）
     sel: Option<UnpackSel>,
+    /// ボリュームごとのごみ箱の有無
+    bins: crate::fsutil::RecycleBins,
 }
 
 enum Flow {
@@ -830,8 +832,8 @@ impl Worker {
             if self.cancelled() {
                 return;
             }
-            // ごみ箱へは選んだ項目ごとに移す（ネットワーク上のものは完全に削除するので中身も数える）
-            if self.kind == JobKind::Recycle && !crate::fsutil::is_remote(s) {
+            // ごみ箱へは選んだ項目ごとに移す（ネットワーク上やごみ箱の無いドライブのものは完全に削除するので中身も数える）
+            if self.kind == JobKind::Recycle && self.bins.has(s) {
                 files += 1;
                 continue;
             }
@@ -1530,13 +1532,13 @@ impl Worker {
 
     // ---------------------------------------------------------------- recycle
 
-    /// ごみ箱へ移す。ネットワーク上のもの（ごみ箱が無い）は完全に削除する（確認ダイアログでその旨を出している）。
+    /// ごみ箱へ移す。ネットワーク上のものやごみ箱の無いドライブのものは完全に削除する（確認ダイアログでその旨を出している）。
     /// ほかにごみ箱に入らないもの（大きすぎるなど）は、黙って完全に消さないよう消さずに失敗にする
     fn recycle(&mut self, p: &Path) -> Flow {
         if self.cancelled() {
             return Flow::Abort;
         }
-        if crate::fsutil::is_remote(p) {
+        if !self.bins.has(p) {
             return self.delete(p);
         }
         match probe(p) {
@@ -1716,6 +1718,7 @@ mod tests {
             policy: None,
             rename_rule: None,
             sel: None,
+            bins: Default::default(),
         };
         (w, tx)
     }
@@ -1802,6 +1805,29 @@ mod tests {
         write(&d.path("sub").join("y.txt"), "y");
         let p = run_job(JobKind::Recycle, vec![f.clone(), d.path("sub")], None, overwrite);
         // ファイル 1 + ディレクトリの中身 1 + ディレクトリ 1
+        assert_eq!((p.ok_files, p.failed, p.total_files), (3, 0, 3), "{:?}", p.errors);
+        assert!(!f.exists() && !d.path("sub").exists());
+    }
+
+    /// 普通のドライブにはごみ箱がある。ごみ箱の無いドライブ（LMDisk の RAM ディスクなど）では完全に削除する。
+    /// 後者は FDMODOKI_TEST_NOBIN_DRIVE='L:' のときだけ
+    #[test]
+    fn recycle_deletes_on_drive_without_recycle_bin() {
+        let d = TempDir::new("rcybin");
+        assert!(crate::fsutil::RecycleBins::default().has(&d.0));
+        let Ok(drv) = std::env::var("FDMODOKI_TEST_NOBIN_DRIVE") else {
+            eprintln!("省略: FDMODOKI_TEST_NOBIN_DRIVE が未設定");
+            return;
+        };
+        let d = TempDir::new_in(&PathBuf::from(format!("{}\\", drv.trim_end_matches('\\'))), "rcynobin");
+        let mut bins = crate::fsutil::RecycleBins::default();
+        assert!(!bins.has(&d.0));
+        assert_eq!(bins.missing(std::slice::from_ref(&d.0)).len(), 1);
+        let f = d.path("del.txt");
+        write(&f, "x");
+        std::fs::create_dir_all(d.path("sub")).unwrap();
+        write(&d.path("sub").join("y.txt"), "y");
+        let p = run_job(JobKind::Recycle, vec![f.clone(), d.path("sub")], None, overwrite);
         assert_eq!((p.ok_files, p.failed, p.total_files), (3, 0, 3), "{:?}", p.errors);
         assert!(!f.exists() && !d.path("sub").exists());
     }
