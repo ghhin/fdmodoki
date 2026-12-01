@@ -219,7 +219,7 @@ cargo test --release -- --nocapture
 | Shift+D / Shift+F4 | ディレクトリ削除 |
 | R / F5 | 名前変更（マークしてあれば連続して変更） |
 | K / Shift+F5 | ディレクトリ作成 |
-| P / Shift+F10 | 圧縮（.zip / .lzh / .tar / .tar.gz（.tgz）。マークがあればマークしたものを。既定の拡張子は前回作った形式） |
+| P / Shift+F10 | 圧縮（.zip / .lzh / .tar / .tar.gz（.tgz）。マークがあればマークしたものを。既定の拡張子は前回作った形式。名前には `L:\work\a.zip` や `..\a.zip` のようにパスも書け、Tab でディレクトリ名を補完できる。作成先のディレクトリは作らない） |
 | U / F10 | 解凍（zip lzh lha tar tar.gz tgz 7z rar tar.bz2 tar.xz cab iso など） |
 | N | 新しい空のファイル |
 | E / Shift+F8 / Shift+Enter | エディタで編集 |

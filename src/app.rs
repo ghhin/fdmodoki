@@ -2238,7 +2238,7 @@ impl App {
         let edit = LineEdit::new(&name, self.hist(Hist::Name)).with_pos(pos);
         self.modal = Some(Modal::Input {
             title: "圧縮".into(),
-            hint: format!("{} を圧縮する書庫の名前（.zip / .lzh / .tar / .tar.gz）:", what),
+            hint: format!("{} を圧縮する書庫の名前（.zip / .lzh / .tar / .tar.gz。パスも可）:", what),
             edit,
             purpose: InputPurpose::PackName,
             hist: Hist::Name,
@@ -2468,15 +2468,7 @@ impl App {
 
     /// 入力欄の Tab 補完。パスを入れる欄ではディレクトリ、コマンドラインではファイルも候補にする
     fn complete_input(&mut self, edit: &mut LineEdit, purpose: &InputPurpose, back: bool) {
-        let (dirs_only, quote) = match purpose {
-            InputPurpose::ChangeDir
-            | InputPurpose::CopyDest
-            | InputPurpose::MoveDest
-            | InputPurpose::UnpackDest(_)
-            | InputPurpose::ArcExtract(..) => (true, false),
-            InputPurpose::Command | InputPurpose::Exec => (false, true),
-            _ => return,
-        };
+        let Some((dirs_only, quote)) = completion_of(purpose) else { return };
         if !edit.complete(back, quote, |w| self.path_candidates(w, dirs_only)) {
             self.set_info("補完できる名前がありません".into());
         }
@@ -3256,14 +3248,15 @@ impl App {
         let job_label = self.job.as_ref().map(|j| j.kind.label()).unwrap_or("コピー");
         let Some(m) = self.modal.as_mut() else { return };
         match m {
-            Modal::Input { title, hint, edit, .. } => {
+            Modal::Input { title, hint, edit, purpose, .. } => {
                 let w = (cols - 4).min(90).max(30.min(cols));
                 let x = (cols - w) / 2;
                 let y = rows / 2 - 3;
                 g.frame(x, y, w, 5, attr::DIALOG, title);
                 g.put(x + 2, y + 1, &truncate_left(hint, w - 4), attr::DIALOG, w - 4);
                 edit.draw(g, x + 2, y + 2, w - 4);
-                g.put(x + 2, y + 3, "Enter:決定 Esc:取消 ↑↓:履歴 Ctrl+V:貼付", attr::DIM, w - 4);
+                let help = if completion_of(purpose).is_some() { "Enter:決定 Esc:取消 Tab:補完 ↑↓:履歴 Ctrl+V:貼付" } else { "Enter:決定 Esc:取消 ↑↓:履歴 Ctrl+V:貼付" };
+                g.put(x + 2, y + 3, help, attr::DIM, w - 4);
             }
             Modal::Confirm { title, lines, yes, .. } => {
                 const HELP: &str = "←→:選択  Enter:決定  Esc:いいえ";
@@ -3516,6 +3509,19 @@ const CONFLICT_RENAME: usize = 3;
 const CONFLICT_SKIP: usize = 5;
 
 /// 選べる決め方か。コピー元と同じファイルには上書きできないので名前変更とスキップだけ
+/// Tab 補完ができる入力欄なら (ディレクトリだけか, 空白区切りで "…" を使うか)
+fn completion_of(purpose: &InputPurpose) -> Option<(bool, bool)> {
+    match purpose {
+        InputPurpose::ChangeDir
+        | InputPurpose::CopyDest
+        | InputPurpose::MoveDest
+        | InputPurpose::UnpackDest(_)
+        | InputPurpose::PackName
+        | InputPurpose::ArcExtract(..) => Some((true, false)),
+        InputPurpose::Command | InputPurpose::Exec => Some((false, true)),
+        _ => None,
+    }
+}
 fn conflict_ok(same: bool, i: usize) -> bool {
     !same || i == CONFLICT_RENAME || i == CONFLICT_SKIP
 }
@@ -4431,6 +4437,23 @@ mod tests {
         typed(&mut app, "\x15x.7z\r");
         assert!(app.status.as_ref().unwrap().0.contains("ZIP"));
         assert!(!t.0.join("x.7z").exists());
+        // 名前にパスを書いて別の場所に作れる。ディレクトリ名は Tab で補完（名前の前で補完すると後ろの名前は残る）
+        std::fs::create_dir_all(t.0.join("outbox")).unwrap();
+        goto(&mut app, "b.txt");
+        key(&mut app, 'p');
+        press(&mut app, VK_HOME, false, false, None);
+        let root = disp_path(&fsutil::normalize(&t.0));
+        typed(&mut app, &format!("{}\\outb\t", root));
+        let Some(Modal::Input { edit, .. }) = &app.modal else { panic!() };
+        assert_eq!(edit.text(), format!("{}\\outbox\\b.zip", root));
+        typed(&mut app, "\r");
+        wait_job(&mut app);
+        assert!(t.0.join("outbox").join("b.zip").is_file(), "{:?}", app.status.as_ref().map(|s| &s.0));
+        // 作成先のディレクトリが無ければ作らない
+        key(&mut app, 'p');
+        typed(&mut app, "\x15nowhere\\c.zip\r");
+        assert!(app.status.as_ref().unwrap().0.contains("作成先のディレクトリがありません"));
+        assert!(!t.0.join("nowhere").exists());
         // U: 書庫でなければ案内だけ
         goto(&mut app, "b.txt");
         key(&mut app, 'u');
