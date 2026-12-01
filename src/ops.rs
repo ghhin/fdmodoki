@@ -297,10 +297,20 @@ impl Job {
 
     /// `sel` があれば書庫（zip / lzh）の選んだ項目だけを解凍する
     pub fn start_with(kind: JobKind, sources: Vec<PathBuf>, dest: Option<PathBuf>, sel: Option<UnpackSel>) -> Job {
+        Job::spawn(kind, sources, dest, sel, Vec::new())
+    }
+
+    /// ごみ箱へ移す。`permanent` は確認画面で完全な削除に同意を得た項目（ネットワーク上・ごみ箱の無いドライブのもの）。
+    /// ほかの項目は、ごみ箱へ入らなければ消さずに失敗にする（確認のあとで判定が変わっても完全には消さない）
+    pub fn start_recycle(sources: Vec<PathBuf>, permanent: Vec<PathBuf>) -> Job {
+        Job::spawn(JobKind::Recycle, sources, None, None, permanent)
+    }
+
+    fn spawn(kind: JobKind, sources: Vec<PathBuf>, dest: Option<PathBuf>, sel: Option<UnpackSel>, permanent: Vec<PathBuf>) -> Job {
         let progress = Arc::new(Mutex::new(Progress { phase: "集計中".into(), ..Default::default() }));
         let cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = channel();
-        let mut w = Worker { kind, progress: progress.clone(), cancel: cancel.clone(), answers: rx, policy: None, rename_rule: None, sel, bins: Default::default() };
+        let mut w = Worker { kind, progress: progress.clone(), cancel: cancel.clone(), answers: rx, policy: None, rename_rule: None, sel, permanent };
         let d = dest.clone();
         std::thread::spawn(move || {
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| w.run(sources, d)));
@@ -751,8 +761,8 @@ struct Worker {
     rename_rule: Option<RenameRule>,
     /// 解凍する項目の指定（なければすべて）
     sel: Option<UnpackSel>,
-    /// ボリュームごとのごみ箱の有無
-    bins: crate::fsutil::RecycleBins,
+    /// ごみ箱へ移すとき、完全な削除に同意を得た項目
+    permanent: Vec<PathBuf>,
 }
 
 enum Flow {
@@ -833,7 +843,7 @@ impl Worker {
                 return;
             }
             // ごみ箱へは選んだ項目ごとに移す（ネットワーク上やごみ箱の無いドライブのものは完全に削除するので中身も数える）
-            if self.kind == JobKind::Recycle && self.bins.has(s) {
+            if self.kind == JobKind::Recycle && !self.permanent.contains(s) {
                 files += 1;
                 continue;
             }
@@ -1532,13 +1542,14 @@ impl Worker {
 
     // ---------------------------------------------------------------- recycle
 
-    /// ごみ箱へ移す。ネットワーク上のものやごみ箱の無いドライブのものは完全に削除する（確認ダイアログでその旨を出している）。
-    /// ほかにごみ箱に入らないもの（大きすぎるなど）は、黙って完全に消さないよう消さずに失敗にする
+    /// ごみ箱へ移す。確認画面で完全な削除に同意を得たもの（ネットワーク上・ごみ箱の無いドライブのもの）は完全に削除する。
+    /// ほかにごみ箱に入らないもの（大きすぎる・あとからごみ箱が使えなくなったなど）は、
+    /// 黙って完全に消さないよう消さずに失敗にする
     fn recycle(&mut self, p: &Path) -> Flow {
         if self.cancelled() {
             return Flow::Abort;
         }
-        if !self.bins.has(p) {
+        if self.permanent.iter().any(|q| q == p) {
             return self.delete(p);
         }
         match probe(p) {
@@ -1718,7 +1729,7 @@ mod tests {
             policy: None,
             rename_rule: None,
             sel: None,
-            bins: Default::default(),
+            permanent: Vec::new(),
         };
         (w, tx)
     }
@@ -1734,7 +1745,10 @@ mod tests {
     }
 
     fn run_job_sel(kind: JobKind, src: Vec<PathBuf>, dest: Option<PathBuf>, sel: Option<UnpackSel>, answer: impl Fn(&Question) -> Answer) -> Progress {
-        let job = Job::start_with(kind, src, dest, sel);
+        finish_job(Job::start_with(kind, src, dest, sel), answer)
+    }
+
+    fn finish_job(job: Job, answer: impl Fn(&Question) -> Answer) -> Progress {
         let t0 = Instant::now();
         loop {
             let q = {
@@ -1803,7 +1817,8 @@ mod tests {
         write(&f, "x");
         std::fs::create_dir_all(d.path("sub")).unwrap();
         write(&d.path("sub").join("y.txt"), "y");
-        let p = run_job(JobKind::Recycle, vec![f.clone(), d.path("sub")], None, overwrite);
+        let both = vec![f.clone(), d.path("sub")];
+        let p = finish_job(Job::start_recycle(both.clone(), both), overwrite);
         // ファイル 1 + ディレクトリの中身 1 + ディレクトリ 1
         assert_eq!((p.ok_files, p.failed, p.total_files), (3, 0, 3), "{:?}", p.errors);
         assert!(!f.exists() && !d.path("sub").exists());
@@ -1827,9 +1842,16 @@ mod tests {
         write(&f, "x");
         std::fs::create_dir_all(d.path("sub")).unwrap();
         write(&d.path("sub").join("y.txt"), "y");
-        let p = run_job(JobKind::Recycle, vec![f.clone(), d.path("sub")], None, overwrite);
-        assert_eq!((p.ok_files, p.failed, p.total_files), (3, 0, 3), "{:?}", p.errors);
-        assert!(!f.exists() && !d.path("sub").exists());
+        let both = vec![f.clone(), d.path("sub")];
+        // 完全な削除に同意を得ていなければ、ごみ箱へ入らないので消さない
+        let p = finish_job(Job::start_recycle(both.clone(), Vec::new()), overwrite);
+        assert_eq!((p.ok_files, p.failed), (0, 2), "{:?}", p.errors);
+        assert!(p.errors.iter().all(|e| e.contains("削除しませんでした")), "{:?}", p.errors);
+        assert!(f.exists() && d.path("sub").join("y.txt").exists());
+        // 同意を得たものだけ完全に削除する
+        let p = finish_job(Job::start_recycle(both, vec![f.clone()]), overwrite);
+        assert_eq!((p.ok_files, p.failed), (1, 1), "{:?}", p.errors);
+        assert!(!f.exists() && d.path("sub").join("y.txt").exists());
     }
 
     /// 集計中・Windows の処理の前に中断されていれば、ごみ箱へ移さない（ごみ箱は使わないので常に動く）

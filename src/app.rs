@@ -50,7 +50,8 @@ enum InputPurpose {
 }
 
 enum ConfirmPurpose {
-    Delete(Vec<PathBuf>),
+    /// 削除する項目と、そのうち完全な削除に同意を得たもの（確認画面で決めた削除のしかたを、実行時に変えない）
+    Delete { targets: Vec<PathBuf>, permanent: Vec<PathBuf> },
     Quit,
     CreateDest { kind: JobKind, sources: Vec<PathBuf>, dest: PathBuf, sel: Option<UnpackSel> },
     CancelJob,
@@ -1980,8 +1981,12 @@ impl App {
         // ネットワーク上のものや、ごみ箱の無いドライブ（LMDisk の RAM ディスクなど）のものは
         // ごみ箱が使えないので完全に削除する
         let remote = self.cfg.delete_recycle && t.iter().any(|p| fsutil::is_remote(p));
-        let no_bin = if self.cfg.delete_recycle { fsutil::RecycleBins::default().missing(&t) } else { Vec::new() };
-        let recycle = self.cfg.delete_recycle && !remote && no_bin.is_empty();
+        let mut bins = fsutil::RecycleBins::default();
+        let no_bin = if self.cfg.delete_recycle { bins.missing(&t) } else { Vec::new() };
+        // 完全に削除するもの。ごみ箱へ移すものは、あとでごみ箱が使えないと分かっても完全には消さない
+        let permanent: Vec<PathBuf> =
+            if self.cfg.delete_recycle { t.iter().filter(|p| !bins.has(p)).cloned().collect() } else { t.clone() };
+        let recycle = permanent.is_empty();
         let head = if recycle {
             format!("次の {} 項目をごみ箱へ移します", t.len())
         } else {
@@ -2007,7 +2012,7 @@ impl App {
         lines.push(String::new());
         lines.push("よろしいですか？".into());
         // 完全に消すときは元に戻せないので、既定は「いいえ」。ごみ箱へ移すときは「はい」
-        self.modal = Some(Modal::Confirm { title: title.into(), lines, purpose: ConfirmPurpose::Delete(t), yes: recycle });
+        self.modal = Some(Modal::Confirm { title: title.into(), lines, purpose: ConfirmPurpose::Delete { targets: t, permanent }, yes: recycle });
     }
 
     /// R / F5: 名前変更。マークしてあれば順に連続して変更する
@@ -2763,13 +2768,15 @@ impl App {
     fn confirm_done(&mut self, purpose: ConfirmPurpose) -> Outcome {
         match purpose {
             ConfirmPurpose::Quit => return Outcome::Quit,
-            ConfirmPurpose::Delete(t) => {
-                // 全部ごみ箱が使えない場所（ネットワーク上・ごみ箱の無いドライブ）なら
-                // 初めから完全な削除にする（完了の表示も「削除」）
-                let mut bins = fsutil::RecycleBins::default();
-                let recycle = self.cfg.delete_recycle && t.iter().any(|p| bins.has(p));
-                let kind = if recycle { JobKind::Recycle } else { JobKind::Delete };
-                self.start_job(kind, t, None, None)
+            ConfirmPurpose::Delete { targets, permanent } => {
+                // 確認画面で決めたとおりにする。全部完全な削除なら初めから「削除」（完了の表示も「削除」）
+                if permanent.len() == targets.len() {
+                    self.start_job(JobKind::Delete, targets, None, None)
+                } else {
+                    crate::ops::RECYCLE_OWNER.store(self.hwnd, std::sync::atomic::Ordering::Relaxed);
+                    self.job = Some(Job::start_recycle(targets, permanent));
+                    crate::start_timer(self.hwnd);
+                }
             }
             ConfirmPurpose::CreateDest { kind, sources, dest, sel } => match std::fs::create_dir_all(&dest) {
                 Ok(()) => self.start_job(kind, sources, Some(dest), sel),
@@ -3976,7 +3983,7 @@ mod tests {
         assert!(app.modal.is_none());
         assert!(app.status.as_ref().unwrap().0.contains("Shift+D"));
         key(&mut app, 'D');
-        assert!(matches!(app.modal, Some(Modal::Confirm { purpose: ConfirmPurpose::Delete(_), .. })));
+        assert!(matches!(app.modal, Some(Modal::Confirm { purpose: ConfirmPurpose::Delete { .. }, .. })));
         typed(&mut app, "n");
         assert!(t.0.join("sub").exists());
     }
@@ -4336,10 +4343,13 @@ mod tests {
         app.confirm_delete(vec![f.clone()], "削除");
         assert!(attr_of(&mut app, "ごみ箱へ移します").is_some());
         assert_eq!(attr_of(&mut app, "[Y] はい"), Some(attr::CURSOR));
+        // 確認画面で決めた削除のしかた（完全に削除するものは無し）を持っておき、実行時に判定し直さない
+        assert!(matches!(&app.modal, Some(Modal::Confirm { purpose: ConfirmPurpose::Delete { permanent, .. }, .. }) if permanent.is_empty()));
         app.on_char('n');
         // 完全に消すとき：元に戻せないので既定は「いいえ」。Enter では消さない
         app.cfg.delete_recycle = false;
         app.confirm_delete(vec![f.clone()], "削除");
+        assert!(matches!(&app.modal, Some(Modal::Confirm { purpose: ConfirmPurpose::Delete { permanent, .. }, .. }) if permanent == &vec![f.clone()]));
         assert!(attr_of(&mut app, "完全に削除します").is_some());
         assert_eq!(attr_of(&mut app, "[N] いいえ"), Some(attr::CURSOR));
         app.on_char('\r');
@@ -4948,7 +4958,10 @@ mod tests {
         let drv = drv.trim_end_matches('\\').to_uppercase();
         let (_t, mut app) = setup("nobindel");
         assert!(app.cfg.delete_recycle);
-        app.confirm_delete(vec![PathBuf::from(format!("{}\\nothing-here.txt", drv))], "削除");
+        let p = PathBuf::from(format!("{}\\nothing-here.txt", drv));
+        app.confirm_delete(vec![p.clone(), app.cwd.join("a.txt")], "削除");
+        // 完全に削除するのは L: のものだけ。ほかはごみ箱へ移す（入らなければ消さない）
+        assert!(matches!(&app.modal, Some(Modal::Confirm { purpose: ConfirmPurpose::Delete { permanent, .. }, .. }) if permanent == &vec![p.clone()]));
         let sc = screen(&mut app);
         assert!(sc.contains(&format!("{}\\ にはごみ箱が無いためごみ箱に移動できません", drv)), "{}", sc);
         assert!(attr_of(&mut app, "完全に削除します").is_some());
