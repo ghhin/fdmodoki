@@ -488,19 +488,57 @@ fn set_attrs_handle(f: &File, attrs: u32) -> io::Result<()> {
 
 /// ハンドルが指している実体の完全パス（`\\?\C:\...` / `\\?\UNC\...` 形式。リンク・短い名前は解決済み）
 fn final_path(f: &File) -> io::Result<PathBuf> {
+    const VOLUME_NAME_DOS: u32 = 0;
+    const VOLUME_NAME_NT: u32 = 2;
+    match final_path_as(f, VOLUME_NAME_DOS) {
+        Ok(p) => Ok(PathBuf::from(p)),
+        // マウントマネージャに登録されていないボリューム（RAM ディスクのドライバなど）は、
+        // ドライブ文字の形で返せずに失敗する。NT のデバイス名（\Device\…）で受け取り、
+        // それを指しているドライブ文字を探して置き換える
+        Err(e) => {
+            let Ok(nt) = final_path_as(f, VOLUME_NAME_NT) else { return Err(e) };
+            dos_path_of_nt(&nt.to_string_lossy()).ok_or(e)
+        }
+    }
+}
+
+fn final_path_as(f: &File, flags: u32) -> io::Result<OsString> {
     use std::os::windows::ffi::OsStringExt;
     let mut buf = vec![0u16; 512];
     loop {
-        // FILE_NAME_NORMALIZED | VOLUME_NAME_DOS
-        let n = unsafe { GetFinalPathNameByHandleW(raw(f), buf.as_mut_ptr(), buf.len() as u32, 0) } as usize;
+        // FILE_NAME_NORMALIZED（0）| flags
+        let n = unsafe { GetFinalPathNameByHandleW(raw(f), buf.as_mut_ptr(), buf.len() as u32, flags) } as usize;
         if n == 0 {
             return Err(io::Error::last_os_error());
         }
         if n < buf.len() {
-            return Ok(PathBuf::from(OsString::from_wide(&buf[..n])));
+            return Ok(OsString::from_wide(&buf[..n]));
         }
         buf.resize(n + 1, 0);
     }
+}
+
+/// `\Device\…\dir` を、そのデバイスを指しているドライブ文字の `\\?\X:\dir` にする（見つからなければ None）
+fn dos_path_of_nt(nt: &str) -> Option<PathBuf> {
+    use windows_sys::Win32::Storage::FileSystem::QueryDosDeviceW;
+    for d in crate::fsutil::drives() {
+        let name: Vec<u16> = format!("{}:", d).encode_utf16().chain(Some(0)).collect();
+        let mut buf = vec![0u16; 1024];
+        let n = unsafe { QueryDosDeviceW(name.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
+        if n == 0 {
+            continue;
+        }
+        // 複数の名前が \0 区切りで返る。最初のものが今の割り当て
+        let dev = String::from_utf16_lossy(buf[..n].split(|&c| c == 0).next().unwrap_or(&[]));
+        if dev.is_empty() || dev.len() > nt.len() || !nt.is_char_boundary(dev.len()) {
+            continue;
+        }
+        let (head, rest) = nt.split_at(dev.len());
+        if head.eq_ignore_ascii_case(&dev) && (rest.is_empty() || rest.starts_with('\\')) {
+            return Some(PathBuf::from(format!(r"\\?\{}:{}", d, if rest.is_empty() { "\\" } else { rest })));
+        }
+    }
+    None
 }
 
 /// ハンドルの対象を `new_path`（完全パス）へ名前変更する。既存があれば失敗する。
@@ -1716,6 +1754,21 @@ mod tests {
 
     fn overwrite(_: &Question) -> Answer {
         Answer::Resolve { res: Resolution::Overwrite, all: false }
+    }
+
+    /// ドライブ文字の形で実体のパスを返せないボリューム（マウントマネージャに登録されていない RAM ディスクなど）の
+    /// ための NT デバイス名 → ドライブ文字の変換が、普通のドライブでも同じ結果になる
+    #[test]
+    fn nt_device_path_maps_back_to_drive_letter() {
+        let d = TempDir::new("ntpath");
+        std::fs::create_dir_all(d.path("sub")).unwrap();
+        let f = hold_dir(&d.path("sub"), true).unwrap();
+        let dos = PathBuf::from(final_path_as(&f, 0).unwrap());
+        let nt = final_path_as(&f, 2).unwrap().to_string_lossy().to_string();
+        assert!(nt.starts_with(r"\Device\"), "{}", nt);
+        assert_eq!(dos_path_of_nt(&nt).as_deref(), Some(dos.as_path()));
+        assert_eq!(final_path(&f).unwrap(), dos);
+        assert_eq!(dos_path_of_nt(r"\Device\NoSuchDevice-fdmodoki\x"), None);
     }
 
     /// ごみ箱へ移す。本当のごみ箱に入るので FDMODOKI_TEST_RECYCLE があるときだけ
