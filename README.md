@@ -99,14 +99,19 @@ rustup toolchain install stable-x86_64-pc-windows-gnu
 切り替え方は 3 通りあります。
 
 - いつも使う版を切り替える（ほかのプロジェクトにも効く）
+
   ```powershell
   rustup default stable-x86_64-pc-windows-gnu
   ```
+
 - このディレクトリでだけ切り替える（fdmodoki のフォルダで実行。`rustup override unset` で元に戻る）
+
   ```powershell
   rustup override set stable-x86_64-pc-windows-gnu
   ```
+
 - 1 回だけその版でビルドする
+
   ```powershell
   cargo +stable-x86_64-pc-windows-gnu build --release
   cargo +stable-x86_64-pc-windows-msvc build --release
@@ -206,7 +211,7 @@ cargo test --release -- --nocapture
 ### ファイル操作
 
 | キー | 動作 |
-|---|---|
+| --- | --- |
 | A / Shift+F1 | 属性変更（読込専用・隠し・システム・アーカイブ。複数なら ON / OFF / そのまま。D で更新日時を変更） |
 | C / F3 （Shift+C） | コピー（マークがあればマークしたものを）。コピー先に `D:` だけを指定すると、D: ドライブで今いる（最後にいた）ディレクトリへ。新しく作ったディレクトリの日時はコピー元に合わせる |
 | M / Shift+F3 （Shift+M） | 移動 |
@@ -229,7 +234,7 @@ cargo test --release -- --nocapture
 ### 移動・表示
 
 | キー | 動作 |
-|---|---|
+| --- | --- |
 | ↑↓←→ / Ctrl+E Ctrl+X | カーソル移動（↑↓ / Ctrl+E Ctrl+X は先頭・最後で反対側へ） |
 | Ctrl+S / Ctrl+D | 左 / 右の列へ（行けなければ先頭 / 最後へ） |
 | PgUp PgDn / Shift+↑↓ / Ctrl+R Ctrl+C | ページ移動 |
@@ -253,7 +258,7 @@ cargo test --release -- --nocapture
 ### マーク
 
 | キー | 動作 |
-|---|---|
+| --- | --- |
 | Space | マークして次へ |
 | Tab | カーソルを動かさずにマーク |
 | Home | ファイル全部にマーク（ディレクトリは除く）。何かマークしてあれば全解除 |
@@ -266,7 +271,7 @@ cargo test --release -- --nocapture
 ### その他
 
 | キー | 動作 |
-|---|---|
+| --- | --- |
 | Q / Shift+F11 / Ctrl+Q / Esc | 終了（設定 `q_key=quick` なら Q はクイックアクセス） |
 | Shift+Esc | 最小化 |
 | Alt+F1 / Alt+F2 / Alt+F3 | 新しいウィンドウ / エクスプローラ / コントロールパネル |
@@ -278,7 +283,7 @@ cargo test --release -- --nocapture
 ### テキストビューア
 
 | キー | 動作 |
-|---|---|
+| --- | --- |
 | F / `^` ・ B / `\` | 次を検索 / 前を検索（`n` `N` で再検索）。検索欄には前回の文字列が全選択で入っていて、そのまま Enter で同じ語を検索、打つと置き換え。Ctrl+V で貼り付け、↑↓ で前に検索した文字列（`%APPDATA%\fdmodoki\search_history.txt` に 50 件まで、検索したときに保存。次に起動したときも使える） |
 | L | 文字コード切替（UTF-8 / Shift_JIS / EUC-JP / UTF-16） |
 | Tab | 16 進表示 |
