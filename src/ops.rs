@@ -92,6 +92,8 @@ pub struct Question {
     pub dst_info: FileInfo,
     /// コピー元と同じファイル（上書き不可、名前変更かスキップのみ）
     pub same: bool,
+    /// 同名のディレクトリ（選んだディレクトリのコピー・移動先）。決め方は名前変更・中へ・スキップだけ
+    pub dir: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -310,7 +312,7 @@ impl Job {
         let progress = Arc::new(Mutex::new(Progress { phase: "集計中".into(), ..Default::default() }));
         let cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = channel();
-        let mut w = Worker { kind, progress: progress.clone(), cancel: cancel.clone(), answers: rx, policy: None, rename_rule: None, sel, permanent };
+        let mut w = Worker { kind, progress: progress.clone(), cancel: cancel.clone(), answers: rx, policy: None, rename_rule: None, dir_policy: None, dir_rename_rule: None, sel, permanent };
         let d = dest.clone();
         std::thread::spawn(move || {
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| w.run(sources, d)));
@@ -618,7 +620,7 @@ fn is_within_str(child: &Path, parent: &Path) -> bool {
 }
 
 /// ディレクトリ `src` を `dest` へコピー／移動してよいか（自分自身の配下・同じ場所を拒否）
-fn check_not_into_self(src: &Path, dest: &Path, target: &Path) -> Result<(), String> {
+fn check_not_into_self(src: &Path, dest: &Path, target: Option<&Path>) -> Result<(), String> {
     let sid = file_id(src).map_err(|e| format!("コピー元を確認できません: {}", err_text(&e)))?;
     let canon = std::fs::canonicalize(dest).map_err(|e| format!("コピー先を確認できません: {}", err_text(&e)))?;
     // リンクを解決したコピー先の祖先にコピー元が含まれていないか
@@ -633,6 +635,7 @@ fn check_not_into_self(src: &Path, dest: &Path, target: &Path) -> Result<(), Str
             return Err("自分自身の中へはコピー／移動できません".into());
         }
     }
+    let Some(target) = target else { return Ok(()) };
     match probe(target) {
         Ok(Some(_)) => {
             if let Ok(tid) = file_id(target) {
@@ -759,6 +762,9 @@ struct Worker {
     policy: Option<Resolution>,
     /// 「以降全て」で選んだ名前を変えてコピーの決め方
     rename_rule: Option<RenameRule>,
+    /// 同名のディレクトリの「以降全て」（中へ＝Overwrite か Skip）と名前の決め方。ファイルとは別に持つ
+    dir_policy: Option<Resolution>,
+    dir_rename_rule: Option<RenameRule>,
     /// 解凍する項目の指定（なければすべて）
     sel: Option<UnpackSel>,
     /// ごみ箱へ移すとき、完全な削除に同意を得た項目
@@ -881,10 +887,23 @@ impl Worker {
                         self.item_fail(format!("{}: ルートは対象にできません", disp_path(s)));
                         continue;
                     };
-                    let target = dest.join(name);
+                    let mut target = dest.join(name);
                     match probe(s) {
                         Ok(Some(m)) if kind_of(&m) == Kind::Dir => {
-                            if let Err(msg) = check_not_into_self(s, dest, &target) {
+                            if let Err(msg) = check_not_into_self(s, dest, None) {
+                                self.item_fail(format!("{}: {}", disp_path(s), msg));
+                                continue;
+                            }
+                            // 同名のディレクトリがあれば、名前を変えるか中へかスキップかを尋ねる
+                            target = match self.decide_dir(s, &target) {
+                                Ok(Some(t)) => t,
+                                Ok(None) => continue,
+                                Err(()) => {
+                                    self.cancel.store(true, Ordering::Relaxed);
+                                    break;
+                                }
+                            };
+                            if let Err(msg) = check_not_into_self(s, dest, Some(&target)) {
                                 self.item_fail(format!("{}: {}", disp_path(s), msg));
                                 continue;
                             }
@@ -989,6 +1008,110 @@ impl Worker {
 
     // ------------------------------------------------------------ 上書き判断
 
+    /// UI に問い合わせて答えを待つ（中断されたら Abort）
+    fn ask(&mut self, q: Question) -> Answer {
+        self.p().question = Some(q);
+        let ans = loop {
+            match self.answers.recv_timeout(std::time::Duration::from_millis(200)) {
+                Ok(a) => break a,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if self.cancelled() {
+                        break Answer::Abort;
+                    }
+                }
+                Err(_) => break Answer::Abort,
+            }
+        };
+        self.p().question = None;
+        ans
+    }
+
+    /// 選んだディレクトリのコピー・移動先に同名のディレクトリがある（同じ場所へのコピーも）とき、
+    /// 名前を変える・中へコピー（移動）する・スキップするかを尋ねる。
+    /// 戻り値は書き込む先（None ならスキップ・失敗を報告済み、Err は中止）
+    fn decide_dir(&mut self, src: &Path, target: &Path) -> Result<Option<PathBuf>, ()> {
+        let mut dst = target.to_path_buf();
+        let orig = dst.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let sid = file_id(src).ok();
+        let mut rule_tried = false;
+        loop {
+            let md = match probe(&dst) {
+                Ok(None) => return Ok(Some(dst)),
+                Ok(Some(m)) => m,
+                Err(e) => {
+                    self.item_fail(format!("{}: コピー先を確認できません: {}", disp_path(&dst), err_text(&e)));
+                    return Ok(None);
+                }
+            };
+            // 同名のファイル・リンクは、書き込むときに報告する
+            if kind_of(&md) != Kind::Dir {
+                return Ok(Some(dst));
+            }
+            let same = match (&sid, file_id(&dst)) {
+                (Some(a), Ok(b)) => id_eq(a, &b),
+                _ => path_eq(src, &dst),
+            };
+            if !rule_tried {
+                rule_tried = true;
+                if let Some(rule) = &self.dir_rename_rule {
+                    if let Ok(n) = rule.apply(&orig) {
+                        if n != orig {
+                            dst = dst.with_file_name(n);
+                            continue;
+                        }
+                    }
+                }
+            }
+            if !same {
+                match self.dir_policy {
+                    Some(Resolution::Skip) => {
+                        self.item_skip(src);
+                        return Ok(None);
+                    }
+                    Some(_) => return Ok(Some(dst)),
+                    None => {}
+                }
+            }
+            let info = |m: Option<Metadata>| FileInfo { size: 0, modified: m.and_then(|m| m.modified().ok()) };
+            let ans = self.ask(Question {
+                src: src.to_path_buf(),
+                dst: dst.clone(),
+                src_info: info(std::fs::metadata(src).ok()),
+                dst_info: info(Some(md)),
+                same,
+                dir: true,
+            });
+            match ans {
+                Answer::Abort => return Err(()),
+                Answer::Rename { rule, all } => {
+                    let cur = dst.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                    match rule.apply(&cur) {
+                        Ok(n) => {
+                            if all && rule.reusable() {
+                                self.dir_rename_rule = Some(rule);
+                                self.dir_policy = None;
+                            }
+                            dst = dst.with_file_name(n);
+                        }
+                        Err(e) => self.note_error(format!("{}: {}", cur, e)),
+                    }
+                }
+                Answer::Resolve { res, all } => {
+                    let res = if res == Resolution::Skip || same { Resolution::Skip } else { Resolution::Overwrite };
+                    if all && !same {
+                        self.dir_policy = Some(res);
+                        self.dir_rename_rule = None;
+                    }
+                    if res == Resolution::Skip {
+                        self.item_skip(src);
+                        return Ok(None);
+                    }
+                    return Ok(Some(dst));
+                }
+            }
+        }
+    }
+
     /// info はコピー元が実ファイルでないとき（書庫の中身など）の大きさ・日時
     fn decide(&mut self, src: &Path, dst: &Path, src_snap: Option<&Snapshot>, info: Option<&FileInfo>) -> Decision {
         let mut dst = dst.to_path_buf();
@@ -1043,25 +1166,14 @@ impl Worker {
                 }
             }
             // UI に問い合わせ
-            self.p().question = Some(Question {
+            let ans = self.ask(Question {
                 src: src.to_path_buf(),
                 dst: dst.clone(),
                 src_info: src_info.clone(),
                 dst_info: FileInfo { size: dsnap.size, modified: dsnap.modified },
                 same,
+                dir: false,
             });
-            let ans = loop {
-                match self.answers.recv_timeout(std::time::Duration::from_millis(200)) {
-                    Ok(a) => break a,
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                        if self.cancelled() {
-                            break Answer::Abort;
-                        }
-                    }
-                    Err(_) => break Answer::Abort,
-                }
-            };
-            self.p().question = None;
             match ans {
                 Answer::Abort => return Decision::Abort,
                 Answer::Rename { rule, all } => {
@@ -1728,6 +1840,8 @@ mod tests {
             answers: rx,
             policy: None,
             rename_rule: None,
+            dir_policy: None,
+            dir_rename_rule: None,
             sel: None,
             permanent: Vec::new(),
         };
@@ -2721,6 +2835,7 @@ mod tests {
                 src_info: FileInfo { size: 0, modified: None },
                 dst_info: FileInfo { size: 0, modified: None },
                 same: false,
+                dir: false,
             })
         });
         assert!(p.errors.is_empty(), "{:?}", p.errors);
@@ -3135,14 +3250,96 @@ mod tests {
         write(&dst.join("tree").join("a.txt"), "OLD");
         let dirs = [dst.join("tree"), dst.clone()];
         let swapped = Mutex::new(Vec::new());
+        // 同名のディレクトリを尋ねている間（まだ中へ書いていない）はここでは見ない。下の別の試験で確かめる
         let p = run_job(JobKind::Copy, vec![d.path("tree")], Some(dst.clone()), |q| {
-            swapped.lock().unwrap().extend(try_swap(&dirs, &outside));
+            if !q.dir {
+                swapped.lock().unwrap().extend(try_swap(&dirs, &outside));
+            }
             overwrite(q)
         });
         assert!(swapped.lock().unwrap().is_empty(), "差し替えできた: {:?}", swapped.lock().unwrap());
         assert_eq!((p.ok_files, p.failed), (2, 0), "{:?}", p.errors);
         assert_eq!(read(&dst.join("tree").join("b.txt")), "B");
         assert!(std::fs::read_dir(&outside).unwrap().next().is_none());
+    }
+
+    /// 同名のディレクトリを尋ねている間にリンクへ差し替えられても、その先へは書き込まない
+    #[test]
+    fn dir_conflict_swapped_to_link_writes_nothing_outside() {
+        let d = TempDir::new("swapdq");
+        let outside = d.path("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::create_dir_all(d.path("tree")).unwrap();
+        write(&d.path("tree").join("a.txt"), "NEW");
+        let dst = d.path("dst");
+        std::fs::create_dir_all(dst.join("tree")).unwrap();
+        let dirs = [dst.join("tree")];
+        let swapped = Mutex::new(Vec::new());
+        let p = run_job(JobKind::Copy, vec![d.path("tree")], Some(dst.clone()), |q| {
+            if q.dir {
+                swapped.lock().unwrap().extend(try_swap(&dirs, &outside));
+            }
+            overwrite(q)
+        });
+        if swapped.lock().unwrap().is_empty() {
+            eprintln!("省略: リンクを作れない（作成権限が無い）");
+            return;
+        }
+        assert_eq!((p.ok_files, p.failed), (0, 1), "{:?}", p.errors);
+        assert!(std::fs::read_dir(&outside).unwrap().next().is_none());
+    }
+
+    /// 選んだディレクトリのコピー・移動先に同名のディレクトリがあれば尋ねる。
+    /// 同じ場所へのコピーは名前を変えるかしないかだけ。中へを選べば今までどおり中へコピーする
+    #[test]
+    fn dir_conflict_asks_rename_into_or_skip() {
+        let d = TempDir::new("dirq");
+        std::fs::create_dir_all(d.path("tree").join("sub")).unwrap();
+        write(&d.path("tree").join("a.txt"), "A");
+        write(&d.path("tree").join("sub").join("b.txt"), "B");
+        let rename = |name: &str| Answer::Rename { rule: RenameRule::new(name, "tree", Case::Keep).unwrap(), all: false };
+        // 同じ場所へ：名前を変えてコピー
+        let asked = Mutex::new(Vec::new());
+        let p = run_job(JobKind::Copy, vec![d.path("tree")], Some(d.0.clone()), |q| {
+            asked.lock().unwrap().push((q.dir, q.same));
+            rename("tree2")
+        });
+        assert_eq!(*asked.lock().unwrap(), vec![(true, true)]);
+        assert_eq!((p.ok_files, p.failed), (2, 0), "{:?}", p.errors);
+        assert_eq!(read(&d.path("tree2").join("sub").join("b.txt")), "B");
+        // 同じ場所へ：上書き（中へ）は選べず、しないことになる
+        let p = run_job(JobKind::Copy, vec![d.path("tree")], Some(d.0.clone()), overwrite);
+        assert_eq!((p.ok_files, p.failed, p.skipped), (0, 0, 1), "{:?}", p.errors);
+        // 別の場所の同名：しない
+        let dst = d.path("dst");
+        std::fs::create_dir_all(dst.join("tree")).unwrap();
+        write(&dst.join("tree").join("a.txt"), "OLD");
+        let skip = |_: &Question| Answer::Resolve { res: Resolution::Skip, all: false };
+        let p = run_job(JobKind::Copy, vec![d.path("tree")], Some(dst.clone()), skip);
+        assert_eq!((p.ok_files, p.skipped), (0, 1), "{:?}", p.errors);
+        assert_eq!(read(&dst.join("tree").join("a.txt")), "OLD");
+        // 別の場所の同名：中へ（中の同名のファイルは個別に尋ねる）
+        let asked = Mutex::new(Vec::new());
+        let p = run_job(JobKind::Copy, vec![d.path("tree")], Some(dst.clone()), |q| {
+            asked.lock().unwrap().push(q.dir);
+            overwrite(q)
+        });
+        assert_eq!(*asked.lock().unwrap(), vec![true, false]);
+        assert_eq!((p.ok_files, p.failed), (2, 0), "{:?}", p.errors);
+        assert_eq!(read(&dst.join("tree").join("a.txt")), "A");
+        // 移動でも名前を変えられる（同じボリュームなら名前の変更だけ）
+        let p = run_job(JobKind::Move, vec![d.path("tree2")], Some(d.0.clone()), |_| rename("tree3"));
+        assert_eq!(p.failed, 0, "{:?}", p.errors);
+        assert!(!d.path("tree2").exists() && d.path("tree3").join("sub").join("b.txt").exists());
+        // 以降全て：2 つ目からは尋ねない
+        std::fs::create_dir_all(d.path("x")).unwrap();
+        std::fs::create_dir_all(dst.join("x")).unwrap();
+        let n = Mutex::new(0);
+        let p = run_job(JobKind::Copy, vec![d.path("tree"), d.path("x")], Some(dst.clone()), |q| {
+            *n.lock().unwrap() += 1;
+            if q.dir { Answer::Resolve { res: Resolution::Skip, all: true } } else { overwrite(q) }
+        });
+        assert_eq!((*n.lock().unwrap(), p.skipped), (1, 2), "{:?}", p.errors);
     }
 
     #[test]

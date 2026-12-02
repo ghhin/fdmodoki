@@ -967,7 +967,7 @@ impl App {
         if let Some(q) = question {
             if self.modal.is_none() {
                 // 初めは「同名はコピーしない」（Enter で何も壊さない）。以降は前に選んだもの
-                let sel = if conflict_ok(q.same, self.conflict_sel) { self.conflict_sel } else { CONFLICT_SKIP };
+                let sel = if conflict_ok(&q, self.conflict_sel) { self.conflict_sel } else { CONFLICT_SKIP };
                 self.modal = Some(Modal::Conflict { q, sel, btn: 0 });
             }
         }
@@ -1092,7 +1092,7 @@ impl App {
                         VK_UP | VK_DOWN => {
                             let step = if vk == VK_UP { n - 1 } else { 1 };
                             let mut i = (*sel + step) % n;
-                            while !conflict_ok(q.same, i) {
+                            while !conflict_ok(q, i) {
                                 i = (i + step) % n;
                             }
                             *sel = i;
@@ -2210,8 +2210,8 @@ impl App {
         } else {
             format!("{} 項目", t.len())
         };
-        let init = self.history.get(&Hist::Dest).and_then(|v| v.last()).cloned().unwrap_or_else(|| disp_path(&self.cwd));
-        let edit = LineEdit::new(&init, self.hist(Hist::Dest)).selected();
+        // 初めは今のディレクトリ（前に使った行き先は ↑ で出す）
+        let edit = LineEdit::new(&disp_path(&self.cwd), self.hist(Hist::Dest)).selected();
         let purpose = if kind == JobKind::Copy { InputPurpose::CopyDest } else { InputPurpose::MoveDest };
         self.modal = Some(Modal::Input {
             title: kind.label().into(),
@@ -2278,8 +2278,8 @@ impl App {
             .collect();
         let sel = UnpackSel { base: a.dir.clone(), picks };
         let archive = a.path.clone();
-        let init = self.history.get(&Hist::Dest).and_then(|v| v.last()).cloned().unwrap_or_else(|| disp_path(&self.cwd));
-        let edit = LineEdit::new(&init, self.hist(Hist::Dest)).selected();
+        // 初めは今のディレクトリ（前に使った行き先は ↑ で出す）
+        let edit = LineEdit::new(&disp_path(&self.cwd), self.hist(Hist::Dest)).selected();
         self.modal = Some(Modal::Input {
             title: "解凍".into(),
             hint: format!("{} の解凍先:", what),
@@ -2450,7 +2450,7 @@ impl App {
                     }
                     c => {
                         let sel = match CONFLICT_OPTS.iter().position(|o| o.0 == c) {
-                            Some(i) if conflict_ok(q.same, i) => i,
+                            Some(i) if conflict_ok(&q, i) => i,
                             _ => sel,
                         };
                         self.modal = Some(Modal::Conflict { q, sel, btn });
@@ -2723,7 +2723,11 @@ impl App {
             _ => {
                 // 名前を変えてコピー：名前を入れてもらう（拡張子の前にカーソル）
                 let name = file_name_of(&q.dst);
-                let pos = name.rfind('.').filter(|i| *i > 0).map(|i| name[..i].chars().count()).unwrap_or(name.chars().count());
+                let pos = name
+                    .rfind('.')
+                    .filter(|i| *i > 0 && !q.dir)
+                    .map(|i| name[..i].chars().count())
+                    .unwrap_or(name.chars().count());
                 let edit = LineEdit::new(&name, vec![]).with_pos(pos);
                 self.modal = Some(Modal::RenameCopy { q, all, sel, edit, case: 0 });
                 return;
@@ -3384,7 +3388,8 @@ impl App {
                 let h = lines.len() + 2;
                 let x = (cols - w) / 2;
                 let y = rows.saturating_sub(h) / 2;
-                g.frame(x, y, w, h, attr::DIALOG, &format!("同名のファイル（{}）", job_label));
+                let what = if q.dir { "ディレクトリ" } else { "ファイル" };
+                g.frame(x, y, w, h, attr::DIALOG, &format!("同名の{}（{}）", what, job_label));
                 let iw = w - 4;
                 let name = file_name_of(&q.dst);
                 // 日時・サイズ。新しい方・大きい方を強調する
@@ -3392,20 +3397,24 @@ impl App {
                     g.put(x + 2, yy, label, attr::DIALOG, 10);
                     let a = |hi: bool| if hi { attr::DIALOG_HI } else { attr::DIALOG };
                     g.put(x + 12, yy, fsutil::fmt_time_long(i.modified).trim(), a(i.modified > o.modified), 21);
-                    g.put(x + 35, yy, &format!("{:>15} バイト", fsutil::commas(i.size)), a(i.size > o.size), iw.saturating_sub(33));
+                    if !q.dir {
+                        g.put(x + 35, yy, &format!("{:>15} バイト", fsutil::commas(i.size)), a(i.size > o.size), iw.saturating_sub(33));
+                    }
                 };
                 for (n, l) in lines.into_iter().enumerate() {
                     let yy = y + 1 + n;
                     match l {
                         L::Msg if q.same => {
-                            g.put(x + 2, yy, &format!("コピー元と同じファイルです（上書きできません）: {}", name), attr::DIALOG_HI, iw);
+                            g.put(x + 2, yy, &format!("コピー元と同じ{}です（上書きできません）: {}", what, name), attr::DIALOG_HI, iw);
                         }
                         L::Msg => {
-                            g.put(x + 2, yy, &format!("コピー先に '{}' ファイルがあります", name), attr::DIALOG, iw);
+                            g.put(x + 2, yy, &format!("コピー先に '{}' {}があります", name, what), attr::DIALOG, iw);
                         }
                         L::Header => {
                             g.put(x + 12, yy, "更新日時", attr::DIALOG, iw);
-                            g.put(x + 45, yy, "サイズ", attr::DIALOG, iw.saturating_sub(43));
+                            if !q.dir {
+                                g.put(x + 45, yy, "サイズ", attr::DIALOG, iw.saturating_sub(43));
+                            }
                         }
                         L::Src => row(g, yy, "コピー元", &q.src_info, &q.dst_info),
                         L::Arrow => {
@@ -3415,7 +3424,9 @@ impl App {
                         L::Blank => {}
                         L::Opt(i) => {
                             let (k, label) = CONFLICT_OPTS[i];
-                            let a = if !conflict_ok(q.same, i) { attr::DIM } else if i == *sel { attr::DIALOG_HI } else { attr::DIALOG };
+                            let into = format!("ディレクトリの中へ{}（中の同名のファイルは個別に確認）", job_label);
+                            let label = if q.dir && i == CONFLICT_OVERWRITE { into.as_str() } else { label };
+                            let a = if !conflict_ok(q, i) { attr::DIM } else if i == *sel { attr::DIALOG_HI } else { attr::DIALOG };
                             let dot = if i == *sel { "●" } else { "○" };
                             g.put(x + 6, yy, &format!("{} {}({})", dot, label, k), a, iw - 4);
                         }
@@ -3521,9 +3532,9 @@ const CONFLICT_OPTS: [(char, &str); 6] = [
     ('N', "同名はコピーしない"),
 ];
 const CONFLICT_RENAME: usize = 3;
+const CONFLICT_OVERWRITE: usize = 4;
 const CONFLICT_SKIP: usize = 5;
 
-/// 選べる決め方か。コピー元と同じファイルには上書きできないので名前変更とスキップだけ
 /// Tab 補完ができる入力欄なら (ディレクトリだけか, 空白区切りで "…" を使うか)
 fn completion_of(purpose: &InputPurpose) -> Option<(bool, bool)> {
     match purpose {
@@ -3537,8 +3548,13 @@ fn completion_of(purpose: &InputPurpose) -> Option<(bool, bool)> {
         _ => None,
     }
 }
-fn conflict_ok(same: bool, i: usize) -> bool {
-    !same || i == CONFLICT_RENAME || i == CONFLICT_SKIP
+/// 選べる決め方か。コピー元と同じものには上書きできないので名前変更とスキップだけ
+fn conflict_ok(q: &Question, i: usize) -> bool {
+    if q.same {
+        return i == CONFLICT_RENAME || i == CONFLICT_SKIP;
+    }
+    // 同名のディレクトリは、名前を変える・中へ・しないだけ
+    !q.dir || matches!(i, CONFLICT_RENAME | CONFLICT_OVERWRITE | CONFLICT_SKIP)
 }
 
 /// 名前を変えてコピーの大文字・小文字
@@ -4364,7 +4380,7 @@ mod tests {
 
         // 上書き確認：初めは「同名はコピーしない」、OK ボタンを選んでいる
         let info = || crate::ops::FileInfo { size: 1, modified: None };
-        let q = crate::ops::Question { src: t.0.join("a.txt"), dst: t.0.join("c.md"), src_info: info(), dst_info: info(), same: false };
+        let q = crate::ops::Question { src: t.0.join("a.txt"), dst: t.0.join("c.md"), src_info: info(), dst_info: info(), same: false, dir: false };
         app.modal = Some(Modal::Conflict { q: q.clone(), sel: CONFLICT_SKIP, btn: 0 });
         assert_eq!(attr_of(&mut app, "● 同名はコピーしない(N)"), Some(attr::DIALOG_HI));
         assert_eq!(attr_of(&mut app, "OK(Y)"), Some(attr::CURSOR));
@@ -4403,6 +4419,29 @@ mod tests {
         assert_eq!(attr_of(&mut app, "○ 上書きコピー(O)"), Some(attr::DIM));
         app.on_char('o');
         assert!(matches!(app.modal, Some(Modal::Conflict { sel: CONFLICT_SKIP, .. })));
+        press(&mut app, VK_UP, false, false, None);
+        assert!(matches!(app.modal, Some(Modal::Conflict { sel: CONFLICT_RENAME, .. })));
+        // 同名のディレクトリ：名前を変える・中へ・しないだけ
+        let qd = crate::ops::Question { src: t.0.join("sub"), dst: t.0.join("sub.v1"), dir: true, ..q.clone() };
+        app.modal = Some(Modal::Conflict { q: qd.clone(), sel: CONFLICT_SKIP, btn: 0 });
+        assert!(attr_of(&mut app, "同名のディレクトリ").is_some());
+        assert!(attr_of(&mut app, "'sub.v1' ディレクトリがあります").is_some());
+        assert_eq!(attr_of(&mut app, "○ 新しい日付をコピー(U)"), Some(attr::DIM));
+        assert!(attr_of(&mut app, "ディレクトリの中へ").is_some());
+        assert!(!screen(&mut app).contains("              1 バイト"));
+        press(&mut app, VK_UP, false, false, None);
+        assert!(matches!(app.modal, Some(Modal::Conflict { sel: CONFLICT_OVERWRITE, .. })));
+        press(&mut app, VK_UP, false, false, None);
+        assert!(matches!(app.modal, Some(Modal::Conflict { sel: CONFLICT_RENAME, .. })));
+        press(&mut app, VK_UP, false, false, None);
+        assert!(matches!(app.modal, Some(Modal::Conflict { sel: CONFLICT_SKIP, .. })));
+        app.on_char('r');
+        app.on_char('\r');
+        let Some(Modal::RenameCopy { edit, .. }) = &app.modal else { panic!() };
+        assert_eq!(edit.text(), "sub.v1");
+        // 同じディレクトリなら、中へも選べない
+        app.modal = Some(Modal::Conflict { q: crate::ops::Question { same: true, ..qd }, sel: CONFLICT_SKIP, btn: 0 });
+        assert!(attr_of(&mut app, "コピー元と同じディレクトリです").is_some());
         press(&mut app, VK_UP, false, false, None);
         assert!(matches!(app.modal, Some(Modal::Conflict { sel: CONFLICT_RENAME, .. })));
         // 画面が低くても、ボタンと選んでいる仕方は見える
@@ -4811,8 +4850,11 @@ mod tests {
         assert_eq!(h.iter().filter(|d| d.eq_ignore_ascii_case(&disp_path(&sub))).count(), 1);
         assert_eq!(h.last().map(String::as_str), Some(disp_path(&sub).as_str()));
         assert_eq!(h[h.len() - 2], r"X:\dest");
-        // 初期値は、前回入力した行き先
+        // 初期値は、前に入力した行き先があっても今いる場所（前の行き先は ↑ で出す）
         key(&mut app, 'm');
+        let Some(Modal::Input { edit, .. }) = &app.modal else { panic!() };
+        assert_eq!(edit.text(), disp_path(&root));
+        press(&mut app, VK_UP, false, false, None);
         let Some(Modal::Input { edit, .. }) = &app.modal else { panic!() };
         assert_eq!(edit.text(), disp_path(&sub));
     }
