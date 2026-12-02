@@ -1062,15 +1062,14 @@ impl Worker {
                     }
                 }
             }
-            if !same {
-                match self.dir_policy {
-                    Some(Resolution::Skip) => {
-                        self.item_skip(src);
-                        return Ok(None);
-                    }
-                    Some(_) => return Ok(Some(dst)),
-                    None => {}
+            // 「以降全て」：しないは同じ場所でも効く。中へは同じディレクトリには使わない
+            match self.dir_policy {
+                Some(Resolution::Skip) => {
+                    self.item_skip(src);
+                    return Ok(None);
                 }
+                Some(_) if !same => return Ok(Some(dst)),
+                _ => {}
             }
             let info = |m: Option<Metadata>| FileInfo { size: 0, modified: m.and_then(|m| m.modified().ok()) };
             let ans = self.ask(Question {
@@ -1098,7 +1097,7 @@ impl Worker {
                 }
                 Answer::Resolve { res, all } => {
                     let res = if res == Resolution::Skip || same { Resolution::Skip } else { Resolution::Overwrite };
-                    if all && !same {
+                    if all {
                         self.dir_policy = Some(res);
                         self.dir_rename_rule = None;
                     }
@@ -1160,10 +1159,11 @@ impl Worker {
                     }
                 }
             }
-            if !same {
-                if let Some(pol) = self.policy {
-                    return apply(pol, dst, dsnap);
-                }
+            // 「以降全て」：しないは同じファイルにも効く。上書きの仕方は同じファイルには使わない
+            match self.policy {
+                Some(Resolution::Skip) if same => return Decision::Skip,
+                Some(pol) if !same => return apply(pol, dst, dsnap),
+                _ => {}
             }
             // UI に問い合わせ
             let ans = self.ask(Question {
@@ -1195,6 +1195,10 @@ impl Worker {
                 Answer::Resolve { res, all } => {
                     if same {
                         if res == Resolution::Skip {
+                            if all {
+                                self.policy = Some(res);
+                                self.rename_rule = None;
+                            }
                             return Decision::Skip;
                         }
                         return Decision::Fail(format!("{}: コピー元と同じファイルには上書きできません", disp_path(&dst)));
@@ -3340,6 +3344,39 @@ mod tests {
             if q.dir { Answer::Resolve { res: Resolution::Skip, all: true } } else { overwrite(q) }
         });
         assert_eq!((*n.lock().unwrap(), p.skipped), (1, 2), "{:?}", p.errors);
+        // 同じ場所へ 2 つ：しないの以降全ては 2 つ目にも効く（コピーも移動も）
+        for kind in [JobKind::Copy, JobKind::Move] {
+            let n = Mutex::new(0);
+            let p = run_job(kind, vec![d.path("tree"), d.path("x")], Some(d.0.clone()), |_| {
+                *n.lock().unwrap() += 1;
+                Answer::Resolve { res: Resolution::Skip, all: true }
+            });
+            assert_eq!((*n.lock().unwrap(), p.skipped, p.failed), (1, 2, 0), "{:?}", p.errors);
+        }
+        // 中への以降全ては、同じディレクトリには使わない（尋ねる）
+        let asked = Mutex::new(Vec::new());
+        let p = run_job(JobKind::Copy, vec![d.path("x"), dst.join("tree")], Some(dst.clone()), |q| {
+            asked.lock().unwrap().push(q.same);
+            if q.same { Answer::Resolve { res: Resolution::Skip, all: false } } else { Answer::Resolve { res: Resolution::Overwrite, all: true } }
+        });
+        assert_eq!(*asked.lock().unwrap(), vec![false, true], "{:?}", p.errors);
+        assert_eq!((p.skipped, p.failed), (1, 0), "{:?}", p.errors);
+    }
+
+    /// 同じファイルへのコピーでも、しないの以降全ては 2 つ目に効く
+    #[test]
+    fn same_file_skip_all_asks_once() {
+        let d = TempDir::new("sameskip");
+        write(&d.path("a.txt"), "A");
+        write(&d.path("b.txt"), "B");
+        let n = Mutex::new(0);
+        let p = run_job(JobKind::Copy, vec![d.path("a.txt"), d.path("b.txt")], Some(d.0.clone()), |q| {
+            assert!(q.same);
+            *n.lock().unwrap() += 1;
+            Answer::Resolve { res: Resolution::Skip, all: true }
+        });
+        assert_eq!((*n.lock().unwrap(), p.skipped, p.failed), (1, 2, 0), "{:?}", p.errors);
+        assert_eq!(read(&d.path("a.txt")), "A");
     }
 
     #[test]
