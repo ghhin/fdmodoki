@@ -228,9 +228,95 @@ impl Ctx {
         })
     }
 
+    /// 引数全体を展開する（$R・$K だけの語は無くなる）
+    fn expand(&self, t: &str, files: &[Item], shell: Shell) -> Result<String, String> {
+        let mut args = String::new();
+        for (gap, w) in words(t) {
+            let out = if opts(w).any(|o| matches!(o, Opt::Marks(..))) {
+                // $XT.doc のような語は、語ごとファイルの数だけ並べる
+                files.iter().map(|f| self.word(w, Some(f), shell)).collect::<Result<Vec<_>, _>>()?.join(" ")
+            } else {
+                self.word(w, None, shell)?
+            };
+            if !out.is_empty() {
+                args.push_str(gap);
+                args.push_str(&out);
+            }
+        }
+        Ok(args.trim().to_string())
+    }
+
+    /// 渡す名前に、この文字のどれかを含むものがあれば返す
+    fn find_char(&self, t: &str, files: &[Item], chars: &[char]) -> Result<Option<String>, String> {
+        for p in parts(t) {
+            if let Part::Opt(o, short) = p {
+                let files: Vec<Option<&Item>> = if matches!(o, Opt::Marks(..)) { files.iter().map(Some).collect() } else { vec![None] };
+                for f in files {
+                    let v = self.value(o, short, f)?;
+                    if v.contains(chars) {
+                        return Ok(Some(v));
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// cmd.exe の引数。/c の後ろは cmd が外側の " を外してから読むので、外した後に名前が " で囲まれているようにする
+    fn cmd_args(&self, t: &str, files: &[Item]) -> Result<String, String> {
+        let low = t.to_ascii_lowercase();
+        let Some(i) = ["/c", "/k", "/r"].iter().filter_map(|s| low.find(s)).min() else {
+            return self.expand(t, files, Shell::Cmd);
+        };
+        let body = &t[i + 2..];
+        if opts(body).all(|o| matches!(o, Opt::NoAsk | Opt::Keep)) {
+            return self.expand(t, files, Shell::Cmd);
+        }
+        if delayed_expansion(&low[..i]) {
+            if let Some(v) = self.find_char(body, files, &['!'])? {
+                return Err(format!("遅延展開（/v:on など）が有効な cmd には、! を含む名前を安全に渡せません: {}", v));
+            }
+        }
+        if rereads(body) {
+            if let Some(v) = self.find_char(body, files, &['%', '!', '^', '&'])? {
+                return Err(format!("call・start・cmd を使うコマンドには、% ! ^ & を含む名前を安全に渡せません: {}", v));
+            }
+        }
+        // 全体を 1 組の " で囲んであれば、その中身がコマンド。ただし "C:\my tool\x.exe" のような実行ファイルの名前は囲んだまま
+        let ws: Vec<&str> = words(body).into_iter().map(|w| w.1).filter(|w| !matches!(self.only_flags(w), Ok(true))).collect();
+        let body = match ws[..] {
+            [w] if w.len() >= 2 && w.starts_with('"') && w.ends_with('"') => {
+                let inner = &w[1..w.len() - 1];
+                let is_exe = !inner.contains('"') && find_program(&self.cwd.join(self.raw(inner, files.first())?)).is_some();
+                if is_exe { w } else { inner }
+            }
+            _ => body,
+        };
+        let inner = self.expand(body, files, Shell::Cmd)?;
+        // /s は「必ず外側の " だけを外す」
+        Ok(format!("{} /s {} \"{}\"", self.expand(&t[..i], files, Shell::Cmd)?, &t[i..i + 2], inner).trim_start().to_string())
+    }
+
+    /// $R・$K だけの語か
+    fn only_flags(&self, w: &str) -> Result<bool, String> {
+        Ok(opts(w).all(|o| matches!(o, Opt::NoAsk | Opt::Keep)) && self.raw(w, None)?.is_empty())
+    }
+
+    /// " を付けずに展開する
+    fn raw(&self, t: &str, file: Option<&Item>) -> Result<String, String> {
+        let mut s = String::new();
+        for p in parts(t) {
+            match p {
+                Part::Text(t) => s.push_str(t),
+                Part::Opt(o, short) => s.push_str(&self.value(o, short, file)?),
+            }
+        }
+        Ok(s)
+    }
+
     /// 語を 1 つ展開する。空白などを含む名前は " で囲む（すでに "…" の中なら重ねない）。
-    /// shell なら、名前の中の %…% を cmd が環境変数として展開しないようにする（" で囲んでも展開される）
-    fn word(&self, w: &str, file: Option<&Item>, shell: bool) -> Result<String, String> {
+    /// cmd.exe を通るなら、名前の中の %…% を cmd が環境変数として展開しないようにする（" で囲んでも展開される）
+    fn word(&self, w: &str, file: Option<&Item>, shell: Shell) -> Result<String, String> {
         let has_q = w.contains('"');
         let (mut out, mut in_q, mut wrap) = (String::new(), false, false);
         for p in parts(w) {
@@ -242,11 +328,12 @@ impl Ctx {
                 Part::Opt(o, short) => {
                     let mut v = self.value(o, short, file)?;
                     let quote = needs_quote(&v);
-                    if shell {
+                    if shell != Shell::None {
                         // %cd:~,% は空になるので、前の % だけが残る
                         v = v.replace('%', "%%cd:~,%");
                     }
-                    if quote && has_q && !in_q {
+                    // cmd では >$F のような書き方もあるので、語全体ではなく名前だけを囲む
+                    if quote && !in_q && (has_q || shell == Shell::Cmd) {
                         out.push_str(&quoted(&v));
                     } else {
                         wrap |= !has_q && quote;
@@ -361,11 +448,29 @@ fn shell_of(prog: &str) -> Shell {
     }
 }
 
-/// cmd /c の後ろが " で始まるか。cmd はこのとき外側の " を外すので、名前を囲んだ " が効かなくなる
-fn cmd_strips_quotes(args: &str) -> bool {
-    let a = args.to_ascii_lowercase();
-    let at = ["/c", "/k", "/r"].iter().filter_map(|s| a.find(s)).min();
-    at.is_some_and(|i| a[i + 2..].trim_start().starts_with('"'))
+/// cmd が !…! も展開するか（遅延展開）。switches は /c より前の部分（小文字）で、/v が無ければレジストリの設定
+fn delayed_expansion(switches: &str) -> bool {
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD};
+    if let Some(i) = switches.rfind("/v") {
+        return !switches[i + 2..].starts_with(":off");
+    }
+    let (key, name) = (fsutil::wz(r"Software\Microsoft\Command Processor"), fsutil::wz("DelayedExpansion"));
+    [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE]
+        .into_iter()
+        .find_map(|root| {
+            let (mut v, mut size) = (0u32, 4u32);
+            let p = &mut v as *mut u32 as *mut _;
+            let r = unsafe { RegGetValueW(root, key.as_ptr(), name.as_ptr(), RRF_RT_REG_DWORD, std::ptr::null_mut(), p, &mut size) };
+            (r == 0).then_some(v == 1)
+        })
+        .unwrap_or(false)
+}
+
+/// コマンドの中でもう一度 cmd に読ませるもの（名前の特別な文字が、そこでまた解釈される）
+fn rereads(body: &str) -> bool {
+    body.to_ascii_lowercase()
+        .split(|c: char| !(c.is_alphanumeric() || matches!(c, '.' | '_' | '-')))
+        .any(|w| matches!(w, "call" | "start" | "cmd" | "cmd.exe"))
 }
 
 /// メニューのアイコンを取り出すファイル（分からない・ネットワーク上なら None）
@@ -406,13 +511,7 @@ pub fn plan(template: &str, ctx: &Ctx) -> Result<Plan, String> {
     }
     let mut runs = Vec::new();
     for files in chunks {
-        let mut prog = String::new();
-        for p in parts(prog_t) {
-            match p {
-                Part::Text(s) => prog.push_str(s),
-                Part::Opt(o, short) => prog.push_str(&ctx.value(o, short, files.first())?),
-            }
-        }
+        let prog = ctx.raw(prog_t, files.first())?;
         // $C などで選んだファイルそのものを動かすときは、今のディレクトリのもの
         let prog = if opts(prog_t).next().is_some() {
             disp_path(&fsutil::normalize(&ctx.cwd.join(&prog)))
@@ -423,35 +522,13 @@ pub fn plan(template: &str, ctx: &Ctx) -> Result<Plan, String> {
         if shell == Shell::Batch && prog.matches('%').count() > 1 {
             return Err(format!("パスに % を含むバッチファイルは安全に実行できません: {}", prog));
         }
-        let mut args = String::new();
-        for (gap, w) in words(args_t) {
-            let out = if opts(w).any(|o| matches!(o, Opt::Marks(..))) {
-                // $XT.doc のような語は、語ごとファイルの数だけ並べる
-                files.iter().map(|f| ctx.word(w, Some(f), shell != Shell::None)).collect::<Result<Vec<_>, _>>()?.join(" ")
-            } else {
-                ctx.word(w, None, shell != Shell::None)?
-            };
-            // $R・$K だけの語は無くなる
-            if !out.is_empty() {
-                args.push_str(gap);
-                args.push_str(&out);
+        if shell == Shell::Batch && delayed_expansion("") {
+            if let Some(v) = ctx.find_char(args_t, files, &['!'])? {
+                return Err(format!("遅延展開が有効な設定（レジストリ）なので、! を含む名前をバッチファイルに安全に渡せません: {}", v));
             }
         }
-        // 外側の " を外されると、名前の & から後ろが別のコマンドとして動く
-        if shell == Shell::Cmd && cmd_strips_quotes(&args) {
-            for p in parts(args_t) {
-                if let Part::Opt(o, short) = p {
-                    let files: Vec<Option<&Item>> = if matches!(o, Opt::Marks(..)) { files.iter().map(Some).collect() } else { vec![None] };
-                    for f in files {
-                        let v = ctx.value(o, short, f)?;
-                        if v.contains(['&', '^']) {
-                            return Err(format!("& や ^ を含む名前は cmd /c \"…\" に安全に渡せません（バッチファイルにして下さい）: {}", v));
-                        }
-                    }
-                }
-            }
-        }
-        runs.push(Run { prog, args: args.trim().to_string() });
+        let args = if shell == Shell::Cmd { ctx.cmd_args(args_t, files)? } else { ctx.expand(args_t, files, shell)? };
+        runs.push(Run { prog, args });
     }
     let dropped = if group == Some(Group::First) { ctx.targets.len().saturating_sub(PER_RUN) } else { 0 };
     let keep = opts(&t).any(|o| o == Opt::Keep);
@@ -606,11 +683,34 @@ mod tests {
         let one = Ctx { cwd: d.clone(), cur: None, targets: vec![item("a&md hacked& %OS%.txt")] };
         assert_eq!(run("cmd /d /c echo $T >tmp.txt & ren tmp.txt log.txt", &one), ["a&md hacked& %OS%.txt"]);
         assert!(!d.join("hacked").exists() && !d.join("hacked&").exists());
-        // 外側の " が外される書き方では、& を含む名前を渡さない
-        for t in ["cmd /c \"type $T & pause\"", "cmd /c $T", "cmd /c \"type \"$T\" & pause\""] {
-            assert!(plan(t, &one).unwrap_err().contains("安全に渡せません"), "{}", t);
+        // コマンド全体を " で囲んだ書き方、名前を " で囲んだ書き方、つなげた書き方、実行ファイルを " で囲んだ書き方
+        let name = "a b&md hacked& %OS%!CD!^.txt";
+        std::fs::write(d.join(name), "OK\r\n").unwrap();
+        let here = Ctx { cwd: d.clone(), cur: Some(item(name)), targets: vec![item(name)] };
+        for t in [
+            r#"cmd /d /c "type $F >tmp.txt & ren tmp.txt log.txt" $R"#,
+            r#"cmd /d /c "type "$F" >tmp.txt & ren tmp.txt log.txt""#,
+            r#"cmd /d /c type "$P\$C" >tmp.txt & ren tmp.txt log.txt"#,
+            r#"cmd /d /c type $P\$T >tmp.txt & ren tmp.txt log.txt"#,
+            r#"cmd /d /v:off /c "<$F findstr O >tmp.txt & ren tmp.txt log.txt""#,
+        ] {
+            assert_eq!(run(t, &here), ["OK"], "{}", t);
         }
-        assert!(plan("cmd /c \"type $T & pause\"", &ctx(&["a.txt"])).is_ok());
+        assert_eq!(run(&format!("cmd /d /c {} $T", b), &here), [name]);
+        assert_eq!(run(&format!("cmd /d /c {} \"$T\" x", b), &here), [name, "x"]);
+        let b_run = Ctx { cwd: d.clone(), cur: Some(item("r&un.bat")), targets: vec![] };
+        for (t, want) in [("cmd /c $F", true), ("cmd /c \"$F\"", true), ("cmd /c \"$P\\$C\"", true)] {
+            let a = plan(t, &b_run).unwrap().runs.remove(0).args;
+            assert_eq!(a == format!("/s /c \"{}\"", b), want, "{}", a);
+        }
+        assert!(!d.join("hacked").exists() && !d.join("hacked&").exists());
+        // 遅延展開・もう一度読まれる書き方では、特別な文字を含む名前を渡さない
+        for t in ["cmd /v:on /c echo $C", "cmd /V /c \"echo $C\"", "cmd /v:off /v:on /c echo $T", "cmd /c call x.bat $C", "cmd /c \"cmd /c echo $C\""] {
+            assert!(plan(t, &here).unwrap_err().contains("安全に渡せません"), "{}", t);
+            assert!(plan(t, &ctx(&["Mark 01.dat"])).is_ok(), "{}", t);
+        }
+        // 名前を渡さないコマンドは書いたまま
+        assert_eq!(plan("cmd /c \"dir & pause\" $R", &here).unwrap().runs[0].args, "/c \"dir & pause\"");
         // exe には % をそのまま渡す
         assert_eq!(args("$T", &ctx(&["%CD%.txt"])), ["%CD%.txt"]);
         std::thread::sleep(std::time::Duration::from_millis(200));
