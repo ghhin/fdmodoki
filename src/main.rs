@@ -91,7 +91,7 @@ thread_local! {
 /// $K で起動したプログラム。ウィンドウは起動してしばらく後に出るので、その間だけ見張る
 struct Front {
     prog: String,
-    /// 起動したプロセス（$TA・$M なら全部）
+    /// 起動したプロセス（$TA・$M なら全部）と、見つけたその子孫
     roots: Vec<Root>,
     until: std::time::Instant,
 }
@@ -100,7 +100,7 @@ struct Front {
 struct Root {
     pid: u32,
     start: u64,
-    _handle: std::os::windows::io::OwnedHandle,
+    handle: std::os::windows::io::OwnedHandle,
 }
 fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
     STATE.with(|s| s.try_borrow_mut().ok().and_then(|mut s| s.as_mut().map(f)))
@@ -212,7 +212,7 @@ fn shell_execute_process(hwnd: isize, prog: &str, args: &str, dir: &Path, show: 
             return Ok(None);
         }
         let handle = std::os::windows::io::OwnedHandle::from_raw_handle(info.hProcess as _);
-        Ok(start_time(info.hProcess).map(|start| Root { pid: GetProcessId(info.hProcess), start, _handle: handle }))
+        Ok(start_time(info.hProcess).map(|start| Root { pid: GetProcessId(info.hProcess), start, handle }))
     }
 }
 /// プロセスが始まった時刻
@@ -232,6 +232,7 @@ fn keep_front(hwnd: HWND) -> bool {
     FRONT.with(|f| {
         let mut f = f.borrow_mut();
         let Some(w) = f.as_mut().filter(|w| Instant::now() < w.until) else { return false };
+        w.find_children();
         let fg = unsafe { GetForegroundWindow() };
         let mut pid = 0;
         let tid = unsafe { GetWindowThreadProcessId(fg, &mut pid) };
@@ -265,50 +266,62 @@ fn switch_keys() -> bool {
     [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_TAB, VK_LWIN, VK_RWIN].iter().fold(false, |p, &k| p | (unsafe { GetAsyncKeyState(k as i32) } != 0))
 }
 
-/// 起動したプロセスかその子か、同じプログラムか（すでに動いていたものが代わりに前に出ることもある）
-fn started_by(pid: u32, w: &Front) -> bool {
-    if w.roots.iter().any(|r| r.pid == pid) {
-        return true;
-    }
-    let Some((start, image)) = process_info(pid) else { return false };
-    // cmd は別のことに使われているものもあるので、同じプログラムというだけでは対象にしない
-    let image = image.to_lowercase();
-    if image == w.prog.to_lowercase() && !image.ends_with("\\cmd.exe") {
-        return true;
-    }
-    let parents = parent_pids();
-    let (mut p, mut born) = (pid, start);
-    for _ in 0..32 {
-        let Some(&parent) = parents.get(&p) else { return false };
-        if let Some(r) = w.roots.iter().find(|r| r.pid == parent) {
-            return born >= r.start;
+impl Front {
+    /// 起動したプロセスの子孫を覚える。間のプロセスが終わると親子関係をたどれなくなるので、見張っている間ずっと調べておく
+    fn find_children(&mut self) {
+        if self.roots.is_empty() {
+            return;
         }
-        // 親が終わった後に同じ PID が使い回されていれば、そのプロセスのほうが新しい
-        match process_info(parent) {
-            Some((t, _)) if t <= born => (p, born) = (parent, t),
-            _ => return false,
+        let parents = parent_pids();
+        // 増えなくなるまで（子の子も見つける）
+        loop {
+            let known = self.roots.len();
+            for (&pid, parent) in &parents {
+                let Some(born) = self.roots.iter().find(|r| r.pid == *parent).map(|r| r.start) else { continue };
+                if self.roots.iter().any(|r| r.pid == pid) {
+                    continue;
+                }
+                // 前に同じ PID だった別のプロセスの子は、親より古い
+                self.roots.extend(open_process(pid).filter(|p| p.start >= born));
+            }
+            if self.roots.len() == known {
+                return;
+            }
         }
     }
-    false
 }
 
-/// プロセスが始まった時刻と、実行ファイルのパス
-fn process_info(pid: u32) -> Option<(u64, String)> {
+/// 起動したプロセスかその子孫か、同じプログラムか（すでに動いていたものが代わりに前に出ることもある）
+fn started_by(pid: u32, w: &Front) -> bool {
+    // cmd は別のことに使われているものもあるので、同じプログラムというだけでは対象にしない
+    w.roots.iter().any(|r| r.pid == pid)
+        || open_process(pid).is_some_and(|p| {
+            let image = image_path(&p).to_lowercase();
+            image == w.prog.to_lowercase() && !image.ends_with("\\cmd.exe")
+        })
+}
+
+fn open_process(pid: u32) -> Option<Root> {
+    use std::os::windows::io::FromRawHandle;
     use windows_sys::Win32::System::Threading::*;
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if h.is_null() {
             return None;
         }
-        let start = start_time(h);
-        let mut buf = [0u16; 1024];
-        let mut n = buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut n) != 0;
-        CloseHandle(h);
-        Some((start?, if ok { String::from_utf16_lossy(&buf[..n as usize]) } else { String::new() }))
+        let handle = std::os::windows::io::OwnedHandle::from_raw_handle(h as _);
+        start_time(h).map(|start| Root { pid, start, handle })
     }
 }
 
+/// 実行ファイルのパス
+fn image_path(p: &Root) -> String {
+    use std::os::windows::io::AsRawHandle;
+    let mut buf = [0u16; 1024];
+    let mut n = buf.len() as u32;
+    let ok = unsafe { windows_sys::Win32::System::Threading::QueryFullProcessImageNameW(p.handle.as_raw_handle() as _, 0, buf.as_mut_ptr(), &mut n) } != 0;
+    if ok { String::from_utf16_lossy(&buf[..n as usize]) } else { String::new() }
+}
 /// 動いているプロセスの PID → 親の PID
 fn parent_pids() -> std::collections::HashMap<u32, u32> {
     use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
@@ -1223,7 +1236,7 @@ mod tests {
         let start = |args: &str| shell_execute_process(0, &cmd, args, &sys, SW_HIDE).unwrap().unwrap();
         let child = |pid: u32| {
             for _ in 0..200 {
-                let found = parent_pids().into_iter().find(|&(p, parent)| parent == pid && process_info(p).is_some_and(|i| i.1.eq_ignore_ascii_case(&ping)));
+                let found = parent_pids().into_iter().find(|&(p, parent)| parent == pid && open_process(p).is_some_and(|i| image_path(&i).eq_ignore_ascii_case(&ping)));
                 if let Some((p, _)) = found {
                     return p;
                 }
@@ -1231,16 +1244,18 @@ mod tests {
             }
             panic!("子が見つからない");
         };
-        let w = front(&cmd, Some(start("/d /c ping -n 6 127.0.0.1")));
+        let mut w = front(&cmd, Some(start("/d /c ping -n 9 127.0.0.1")));
         let root = w.roots[0].pid;
         let kid = child(root);
+        w.find_children();
         assert!(started_by(root, &w) && started_by(kid, &w));
         // 後から始まっても、関係のないものは対象にしない（同じ cmd でも）
-        let mut other = std::process::Command::new(&cmd).args(["/d", "/c", "ping -n 6 127.0.0.1 >nul"]).creation_flags(0x0800_0000).spawn().unwrap();
+        let mut other = std::process::Command::new(&cmd).args(["/d", "/c", "ping -n 9 127.0.0.1 >nul"]).creation_flags(0x0800_0000).spawn().unwrap();
         let other_kid = child(other.id());
+        w.find_children();
         assert!(!started_by(other.id(), &w) && !started_by(other_kid, &w) && !started_by(std::process::id(), &w));
         // 起動した cmd が先に終わっても、その子と分かる
-        let w = front(&cmd, Some(start("/d /c start \"\" /b ping -n 6 127.0.0.1")));
+        let mut w = front(&cmd, Some(start("/d /c start \"\" /b ping -n 9 127.0.0.1")));
         let kid2 = child(w.roots[0].pid);
         for _ in 0..100 {
             if !parent_pids().contains_key(&w.roots[0].pid) {
@@ -1248,7 +1263,25 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
+        w.find_children();
         assert!(started_by(kid2, &w) && !started_by(kid, &w) && !started_by(other_kid, &w));
+        // 間の cmd が終わっても、その先の子と分かる
+        let mut w = front(&cmd, Some(start("/d /c \"cmd /d /c \"ping -n 2 127.0.0.1 & start /b ping -n 5 127.0.0.1\" & ping -n 5 127.0.0.1\"")));
+        let root3 = w.roots[0].pid;
+        let mut mid = None;
+        let mut orphan = None;
+        for _ in 0..300 {
+            w.find_children();
+            let parents = parent_pids();
+            mid = mid.or(parents.iter().find(|&(p, parent)| *parent == root3 && open_process(*p).is_some_and(|i| image_path(&i).eq_ignore_ascii_case(&cmd))).map(|(p, _)| *p));
+            if let Some(m) = mid.filter(|m| !parents.contains_key(m)) {
+                orphan = parents.iter().find(|&(_, parent)| *parent == m).map(|(p, _)| *p);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(started_by(orphan.expect("間の cmd が終わり、その子が残る"), &w));
+        assert!(!started_by(other_kid, &w) && !started_by(std::process::id(), &w));
         // すでに動いていた同じプログラム
         assert!(started_by(kid, &front(&ping.to_uppercase(), None)) && !started_by(root, &front(&cmd, None)));
         assert!(shell_execute_process(0, "x:\\no such.exe", "", &sys, SW_HIDE).is_err());
