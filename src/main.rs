@@ -336,11 +336,12 @@ impl Renderer {
                     let (fg, bgc) = grid::color(a);
                     SetTextColor(mem, rgb(fg));
                     SetBkColor(mem, rgb(bgc));
+                    // 右端の桁と最下行は、1 文字に満たない余りまで同じ背景で塗る（最大化などで余りが出る）
                     let rc = RECT {
                         left: start as i32 * self.cell_w,
                         top: y as i32 * self.cell_h,
-                        right: x as i32 * self.cell_w,
-                        bottom: (y as i32 + 1) * self.cell_h,
+                        right: if x >= g.cols { w.max(x as i32 * self.cell_w) } else { x as i32 * self.cell_w },
+                        bottom: if y + 1 == g.rows { h.max((y as i32 + 1) * self.cell_h) } else { (y as i32 + 1) * self.cell_h },
                     };
                     if bg_image.is_some() && bgc == PALETTE[0].1 {
                         SetBkMode(mem, TRANSPARENT as _);
@@ -543,6 +544,32 @@ fn min_window_size(hwnd: HWND, r: &Renderer) -> (i32, i32) {
     }
 }
 
+/// 枠を除いた長さが cell の倍数になるように切り詰めた長さ（1 文字分は残す）
+fn snap_len(len: i32, frame: i32, cell: i32) -> i32 {
+    frame + ((len - frame) / cell).max(1) * cell
+}
+
+/// 枠のドラッグ中の大きさ rc を文字単位にそろえる。動かしている辺（edge は WM_SIZING の WMSZ_*）だけを動かす
+fn snap_sizing(rc: &mut RECT, edge: u32, frame: (i32, i32), cell: (i32, i32)) {
+    let w = snap_len(rc.right - rc.left, frame.0, cell.0);
+    let h = snap_len(rc.bottom - rc.top, frame.1, cell.1);
+    match edge {
+        WMSZ_LEFT | WMSZ_TOPLEFT | WMSZ_BOTTOMLEFT => rc.left = rc.right - w,
+        WMSZ_RIGHT | WMSZ_TOPRIGHT | WMSZ_BOTTOMRIGHT => rc.right = rc.left + w,
+        _ => {}
+    }
+    match edge {
+        WMSZ_TOP | WMSZ_TOPLEFT | WMSZ_TOPRIGHT => rc.top = rc.bottom - h,
+        WMSZ_BOTTOM | WMSZ_BOTTOMLEFT | WMSZ_BOTTOMRIGHT => rc.bottom = rc.top + h,
+        _ => {}
+    }
+}
+
+/// 設定に書く 96 DPI での長さ。切り捨てると次の起動で 1 ピクセル縮んで 1 行減ることがあるので切り上げる
+fn to_96(len: i32, dpi: u32) -> i32 {
+    (len * 96 + dpi as i32 - 1) / dpi as i32
+}
+
 /// 文字を大きくしたなどで最小の大きさより小さくなっていれば広げる
 fn ensure_min_size(hwnd: HWND) {
     let Some((mw, mh)) = with_state(|st| min_window_size(hwnd, &st.r)) else { return };
@@ -591,6 +618,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_SIZE => {
             invalidate(hwnd);
             0
+        }
+        WM_SIZING => {
+            // 半端な大きさにして端に何も表示できない余りが出ないように、文字単位で変える
+            if let Some(cell) = with_state(|st| (st.r.cell_w, st.r.cell_h)) {
+                let mut wr: RECT = std::mem::zeroed();
+                let mut cr: RECT = std::mem::zeroed();
+                GetWindowRect(hwnd, &mut wr);
+                GetClientRect(hwnd, &mut cr);
+                let frame = (wr.right - wr.left - cr.right, wr.bottom - wr.top - cr.bottom);
+                snap_sizing(&mut *(lp as *mut RECT), wp as u32, frame, cell);
+            }
+            1
         }
         WM_KEYUP | WM_SYSKEYUP => {
             sync_shift(hwnd, None);
@@ -770,8 +809,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             GetWindowRect(hwnd, &mut wr);
             with_state(|st| {
                 if IsZoomed(hwnd) == 0 && IsIconic(hwnd) == 0 {
-                    st.app.cfg.win_w = (wr.right - wr.left) * 96 / st.r.dpi as i32;
-                    st.app.cfg.win_h = (wr.bottom - wr.top) * 96 / st.r.dpi as i32;
+                    st.app.cfg.win_w = to_96(wr.right - wr.left, st.r.dpi);
+                    st.app.cfg.win_h = to_96(wr.bottom - wr.top, st.r.dpi);
                     st.app.cfg.win_x = Some(wr.left);
                     st.app.cfg.win_y = Some(wr.top);
                 }
@@ -933,6 +972,63 @@ mod tests {
 
     fn rc(l: i32, t: i32, r: i32, b: i32) -> RECT {
         RECT { left: l, top: t, right: r, bottom: b }
+    }
+
+    #[test]
+    fn sizing_snaps_dragged_edges_to_cells() {
+        let t = |r: &RECT| (r.left, r.top, r.right, r.bottom);
+        let (frame, cell) = ((16, 39), (8, 18));
+        // 下の辺：高さだけがそろい、幅と上の辺は動かない
+        let mut r = rc(100, 50, 1003, 50 + 39 + 18 * 30 + 17);
+        snap_sizing(&mut r, WMSZ_BOTTOM, frame, cell);
+        assert_eq!(t(&r), (100, 50, 1003, 50 + 39 + 18 * 30));
+        // 左上の角：右と下の辺は動かない
+        let mut r = rc(100, 50, 100 + 16 + 8 * 100 + 5, 50 + 39 + 18 * 30 + 1);
+        snap_sizing(&mut r, WMSZ_TOPLEFT, frame, cell);
+        assert_eq!(t(&r), (105, 51, 100 + 16 + 8 * 100 + 5, 50 + 39 + 18 * 30 + 1));
+        // そろっていれば変えない
+        let b = t(&r);
+        snap_sizing(&mut r, WMSZ_BOTTOMRIGHT, frame, cell);
+        assert_eq!(t(&r), b);
+    }
+
+    #[test]
+    fn saved_size_does_not_shrink() {
+        for dpi in [96u32, 120, 144, 168, 192] {
+            for len in 600..1400 {
+                let s = to_96(len, dpi);
+                let back = s * dpi as i32 / 96;
+                assert!(back >= len && back <= len + 2, "{} {} {}", dpi, len, back);
+                assert_eq!(to_96(back, dpi), s);
+            }
+        }
+    }
+
+    /// 1 文字に満たない余りも、右端の桁・最下行と同じ背景で塗る
+    #[test]
+    fn remainder_is_painted_like_the_edge_cells() {
+        let r = Renderer::new("MS Gothic", 16, 96);
+        let mut g = Grid::new(10, 3);
+        let a = (0..=255u8).find(|&a| grid::color(a).1 != PALETTE[0].1).unwrap();
+        for c in &mut g.cells[20..] {
+            c.attr = a;
+        }
+        g.cells[9].attr = a;
+        let (w, h) = (10 * r.cell_w + r.cell_w - 1, 3 * r.cell_h + r.cell_h - 1);
+        unsafe {
+            let screen = GetDC(null_mut());
+            let dc = CreateCompatibleDC(screen);
+            let bmp = CreateCompatibleBitmap(screen, w, h);
+            let old = SelectObject(dc, bmp);
+            r.paint(dc, &g, &rc(0, 0, w, h), None);
+            let (edge, black) = (rgb(grid::color(a).1), rgb(PALETTE[0].1));
+            let got = [GetPixel(dc, 1, h - 1), GetPixel(dc, w - 1, h - 1), GetPixel(dc, w - 1, 1), GetPixel(dc, w - 1, r.cell_h + 1)];
+            SelectObject(dc, old);
+            DeleteObject(bmp);
+            DeleteDC(dc);
+            ReleaseDC(null_mut(), screen);
+            assert_eq!(got, [edge, edge, edge, black]);
+        }
     }
 
     #[test]
