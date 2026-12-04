@@ -282,24 +282,36 @@ impl Ctx {
                 return Err(format!("call・start・cmd を使うコマンドには、% ! ^ & を含む名前を安全に渡せません: {}", v));
             }
         }
-        // 全体を 1 組の " で囲んであれば、その中身がコマンド。ただし "C:\my tool\x.exe" のような実行ファイルの名前は囲んだまま
-        let ws: Vec<&str> = words(body).into_iter().map(|w| w.1).filter(|w| !matches!(self.only_flags(w), Ok(true))).collect();
-        let body = match ws[..] {
-            [w] if w.len() >= 2 && w.starts_with('"') && w.ends_with('"') => {
-                let inner = &w[1..w.len() - 1];
-                let is_exe = !inner.contains('"') && find_program(&self.cwd.join(self.raw(inner, files.first())?)).is_some();
-                if is_exe { w } else { inner }
+        // | の両側は cmd が別の cmd で動かすので、% がもう一度展開される
+        if body.replace("||", "").contains('|') {
+            if let Some(v) = self.find_char(body, files, &['%'])? {
+                return Err(format!("| を使うコマンドには、% を含む名前を安全に渡せません: {}", v));
             }
-            _ => body,
+        }
+        // コマンドを囲む " は、ここで外しておく（"type $F" >out.txt のように後ろに続きがあっても）。
+        // "C:\my tool\x.exe" $F のように、実行ファイルの名前を囲んだものは外さない
+        let body = body.trim();
+        let inner = if body.starts_with('"') && !self.quoted_program(body, files.first())? {
+            self.expand(&strip_command_quotes(body), files, Shell::Cmd)?
+        } else {
+            self.expand(body, files, Shell::Cmd)?
         };
-        let inner = self.expand(body, files, Shell::Cmd)?;
         // /s は「必ず外側の " だけを外す」
         Ok(format!("{} /s {} \"{}\"", self.expand(&t[..i], files, Shell::Cmd)?, &t[i..i + 2], inner).trim_start().to_string())
     }
 
-    /// $R・$K だけの語か
-    fn only_flags(&self, w: &str) -> Result<bool, String> {
-        Ok(opts(w).all(|o| matches!(o, Opt::NoAsk | Opt::Keep)) && self.raw(w, None)?.is_empty())
+    /// 先頭の "…" が実行するファイルの名前か（コマンド全体や前半を囲んだものでなく）
+    fn quoted_program(&self, body: &str, file: Option<&Item>) -> Result<bool, String> {
+        let seg = self.raw(body[1..].split('"').next().unwrap_or(""), file)?;
+        if seg.is_empty() || find_program(&self.cwd.join(&seg)).is_some() {
+            return Ok(!seg.is_empty());
+        }
+        // 見つからなくても C:\my tool\x.exe の形ならファイル名とみなす（C:\my を動かさない）。
+        // C:\x.exe C:\y.bat のように、前の方だけで実行できるものは除く
+        let low = seg.to_ascii_lowercase();
+        let path = low.get(1..3) == Some(":\\") || low.starts_with(r"\\");
+        let exe = [".exe", ".bat", ".cmd", ".com"].iter().any(|e| low.ends_with(e));
+        Ok(path && exe && find_program(Path::new(split_program(&seg, &self.cwd).0)).is_none())
     }
 
     /// " を付けずに展開する
@@ -464,6 +476,22 @@ fn delayed_expansion(switches: &str) -> bool {
             (r == 0).then_some(v == 1)
         })
         .unwrap_or(false)
+}
+
+/// コマンドを囲む " を外す。後ろの " がほかの名前のもの（"type $F" >"out 1.txt"）でなければ、cmd と同じく最初と最後の " になる
+fn strip_command_quotes(b: &str) -> String {
+    let mut q = false;
+    let end = b
+        .find(|c: char| {
+            q ^= c == '"';
+            !q && matches!(c, ' ' | '\t' | '<' | '>' | '&' | '|')
+        })
+        .unwrap_or(b.len());
+    let last = if end > 1 && b[..end].ends_with('"') { end - 1 } else { b.rfind('"').unwrap_or(0) };
+    if last == 0 {
+        return b[1..].to_string();
+    }
+    format!("{}{}", &b[1..last], &b[last + 1..])
 }
 
 /// コマンドの中でもう一度 cmd に読ませるもの（名前の特別な文字が、そこでまた解釈される）
@@ -692,12 +720,31 @@ mod tests {
             r#"cmd /d /c "type "$F" >tmp.txt & ren tmp.txt log.txt""#,
             r#"cmd /d /c type "$P\$C" >tmp.txt & ren tmp.txt log.txt"#,
             r#"cmd /d /c type $P\$T >tmp.txt & ren tmp.txt log.txt"#,
+            r#"cmd /d /c "type $F" >tmp.txt & ren tmp.txt log.txt $R"#,
+            r#"cmd /d /c "type $F">tmp.txt & ren tmp.txt log.txt $R"#,
+            r#"cmd /d /c "type "$F"" >tmp.txt & ren tmp.txt log.txt $R"#,
+            r#"cmd /d /c "type $F" >"tmp 1.txt" & ren "tmp 1.txt" log.txt $R"#,
+            r#"cmd /d /c "type $F">"tmp 1.txt" & ren "tmp 1.txt" "log.txt" $R"#,
             r#"cmd /d /v:off /c "<$F findstr O >tmp.txt & ren tmp.txt log.txt""#,
         ] {
             assert_eq!(run(t, &here), ["OK"], "{}", t);
         }
         assert_eq!(run(&format!("cmd /d /c {} $T", b), &here), [name]);
         assert_eq!(run(&format!("cmd /d /c {} \"$T\" x", b), &here), [name, "x"]);
+        // | では % がもう一度展開されるので、% を含む名前だけ断る
+        let name2 = "a b&md hacked& !CD!^.txt";
+        std::fs::write(d.join(name2), "OK\r\n").unwrap();
+        let here2 = Ctx { cwd: d.clone(), cur: Some(item(name2)), targets: vec![] };
+        for t in [
+            r#"cmd /d /c "type $F | findstr "O" >"tmp 1.txt" & ren "tmp 1.txt" log.txt" $R"#,
+            r#"cmd /d /c "type $F" | findstr "O" >tmp.txt & ren tmp.txt log.txt $R"#,
+        ] {
+            assert_eq!(run(t, &here2), ["OK"], "{}", t);
+            assert!(plan(t, &here).unwrap_err().contains("安全に渡せません"), "{}", t);
+        }
+        assert_eq!(run(&format!("cmd /d /c {}>nul $T", b), &here), [name]);
+        // 見つからない実行ファイルの名前は囲んだまま（途中の空白で切った別のものを動かさない）
+        assert_eq!(plan(r#"cmd /c "C:\no such\x.exe" $C"#, &ctx(&[])).unwrap().runs[0].args, r#"/s /c ""C:\no such\x.exe" Cursor.txt""#);
         let b_run = Ctx { cwd: d.clone(), cur: Some(item("r&un.bat")), targets: vec![] };
         for (t, want) in [("cmd /c $F", true), ("cmd /c \"$F\"", true), ("cmd /c \"$P\\$C\"", true)] {
             let a = plan(t, &b_run).unwrap().runs.remove(0).args;
