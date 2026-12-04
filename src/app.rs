@@ -2339,7 +2339,7 @@ impl App {
 
     fn show_help(&mut self) {
         let lines: Vec<String> = HELP.lines().map(|s| s.to_string()).collect();
-        self.modal = Some(Modal::Message { title: "キー操作一覧".into(), lines, top: 0, error: false });
+        self.modal = Some(Modal::Message { title: format!("キー操作一覧（fdmodoki {}）", env!("CARGO_PKG_VERSION")), lines, top: 0, error: false });
     }
 
     // ------------------------------------------------------------ modal
@@ -3807,6 +3807,7 @@ Ctrl+ホイール / Ctrl+±  文字サイズ        ? F1  このヘルプ
 
 ■ テキストビューア
 F ^  次を検索   B \\  前を検索（前回の語を全選択で表示。↑↓ 履歴、Ctrl+V 貼り付け）   n N  再検索   L  文字コード切替   Tab  16進表示
+Space 次頁  Shift+Space 前頁
 Ctrl+T 先頭  Ctrl+B 最後  Ctrl+R/C 前頁/次頁  Ctrl+N 行指定  Ctrl+M 行マーク  Ctrl+J マーク行へ
 マウスでドラッグして選択 → Ctrl+C  コピー（選んでいないときの Ctrl+C は次頁）   Esc  戻る
 
@@ -4164,6 +4165,33 @@ mod tests {
         assert!(!t.0.join("a.txt").exists());
     }
 
+    /// ビューアの Space は次ページ、Shift+Space は前ページ（続く WM_CHAR の空白で次ページへ戻らない）
+    #[test]
+    fn viewer_shift_space_goes_to_previous_page() {
+        let (t, mut app) = setup("vspace");
+        let text: String = (1..=300).map(|i| format!("line{:03}\n", i)).collect();
+        std::fs::write(t.0.join("long.txt"), text).unwrap();
+        app.reload();
+        goto(&mut app, "long.txt");
+        key(&mut app, 'v');
+        let first = screen(&mut app);
+        assert!(first.contains("line001"));
+        press(&mut app, VK_SPACE, false, false, Some(' '));
+        let second = screen(&mut app);
+        assert!(!second.contains("line001"));
+        press(&mut app, VK_SPACE, false, false, Some(' '));
+        assert!(screen(&mut app) != second);
+        press(&mut app, VK_SPACE, false, true, Some(' '));
+        assert_eq!(screen(&mut app), second);
+        press(&mut app, VK_SPACE, false, true, Some(' '));
+        assert_eq!(screen(&mut app), first);
+        // 検索欄では Shift+Space も空白の入力
+        typed(&mut app, "fa");
+        press(&mut app, VK_SPACE, false, true, Some(' '));
+        typed(&mut app, "b");
+        assert!(screen(&mut app).contains("a b"));
+    }
+
     /// ビューアで検索した文字列は保存され、次に開いたビューアでも ↑ で呼び出せる
     #[test]
     fn viewer_search_history_is_saved() {
@@ -4306,6 +4334,8 @@ mod tests {
         // ヘルプが描画できる
         key(&mut app, '?');
         assert!(screen(&mut app).contains("WinFD"));
+        // 見出しでどの版か分かる
+        assert!(screen(&mut app).contains(&format!("fdmodoki {}", env!("CARGO_PKG_VERSION"))));
         // 未実装の機能はその旨を表示
         typed(&mut app, "\x1b");
         key(&mut app, 't');

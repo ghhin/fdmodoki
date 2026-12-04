@@ -415,6 +415,12 @@ impl Viewer {
             return true;
         }
         match vk {
+            // Space は次ページ（key_char）、Shift+Space は前ページ。続く文字の Space は捨ててもらう
+            VK_SPACE if shift => {
+                self.message.clear();
+                self.scroll(-page);
+                return true;
+            }
             VK_UP if shift => self.scroll(-page),
             VK_DOWN if shift => self.scroll(page),
             VK_UP => self.scroll(-1),

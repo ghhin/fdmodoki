@@ -258,7 +258,7 @@ impl Renderer {
             self.cell_w = sz.cx.max(1);
             self.cell_h = tm.tmHeight.max(1);
             self.ascent = tm.tmAscent;
-            // 曖昧幅文字の判定に実フォントの字形幅を使う
+            // 半角か全角かの判定に実フォントの字形幅を使う
             let mdc = self.mdc as usize;
             let cw = self.cell_w;
             grid::set_measurer(Box::new(move |ch: char| {

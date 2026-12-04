@@ -233,7 +233,7 @@ thread_local! {
     static WIDTH_CACHE: RefCell<HashMap<char, u8>> = RefCell::new(HashMap::new());
 }
 
-/// 実フォントで曖昧幅文字の幅を測る関数を設定する（フォント変更時に呼ぶ）
+/// 実フォントで文字の幅を測る関数を設定する（フォント変更時に呼ぶ）
 pub fn set_measurer(f: Box<dyn Fn(char) -> usize>) {
     MEASURER.with(|m| *m.borrow_mut() = Some(f));
     WIDTH_CACHE.with(|c| c.borrow_mut().clear());
@@ -252,15 +252,21 @@ pub fn char_width(ch: char) -> usize {
         return 1; // 制御文字は置換して表示
     }
     let narrow = ch.width().unwrap_or(1);
-    let cjk = ch.width_cjk().unwrap_or(1);
-    if narrow == cjk {
+    if ch.is_ascii() || narrow != 1 {
         return narrow;
     }
-    // 曖昧幅 (East Asian Ambiguous): 実フォントの字形幅で決める
+    // 全角と決まっていない文字は、フォントによって半角でも全角でも描かれるので実フォントの字形幅で決める。
+    // （width_cjk は Ω・α・Ж などの文字を曖昧幅に含めないので、それとの違いでは選べない）
     if let Some(w) = WIDTH_CACHE.with(|c| c.borrow().get(&ch).copied()) {
         return w as usize;
     }
-    let w = MEASURER.with(|m| m.borrow().as_ref().map(|f| f(ch))).unwrap_or(narrow);
+    // 表示するときは NFC にする（Ω オーム記号 U+2126 → ギリシャ文字 U+03A9）ので、その字形で測る
+    let mut nfc = std::iter::once(ch).nfc();
+    let shown = match (nfc.next(), nfc.next()) {
+        (Some(c), None) => c,
+        _ => ch,
+    };
+    let w = MEASURER.with(|m| m.borrow().as_ref().map(|f| f(shown))).unwrap_or(narrow);
     let w = w.clamp(1, 2);
     WIDTH_CACHE.with(|c| c.borrow_mut().insert(ch, w as u8));
     w
@@ -356,6 +362,26 @@ pub fn fit_name(name: &str, w: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 全角で描くフォントでは Ω・α なども 2 桁と数え、次の文字と重ならない
+    #[test]
+    fn width_follows_font_for_letters_too() {
+        assert_eq!(char_width('Ω'), 1);
+        // MS ゴシックなどのように、ギリシャ文字・キリル文字・①を全角で描くフォント
+        set_measurer(Box::new(|c| if matches!(c, '\u{391}'..='\u{3c9}' | '\u{410}'..='\u{44f}' | '①') { 2 } else { 1 }));
+        for c in ['\u{3a9}', '\u{2126}', 'α', 'Ж', '①', 'あ'] {
+            assert_eq!(char_width(c), 2, "{c:?}");
+        }
+        for c in ['M', 'é', 'ｱ'] {
+            assert_eq!(char_width(c), 1, "{c:?}");
+        }
+        assert_eq!(char_width('\u{301}'), 0);
+        let mut g = Grid::new(10, 1);
+        assert_eq!(g.put(0, 0, "1M\u{2126}な", attr::NORMAL, 10), 6);
+        assert!(g.cells[2].ch == '\u{3a9}' && g.cells[3].cont && g.cells[4].ch == 'な');
+        // 同じスレッドで続けて走る試験に残さない
+        set_measurer(Box::new(|_| 1));
+    }
 
     #[test]
     fn long_names_are_shortened_with_ellipsis() {
