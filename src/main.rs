@@ -4,6 +4,7 @@
 mod app;
 mod background;
 mod config;
+mod extcmd;
 mod fsutil;
 mod grid;
 mod lineedit;
@@ -80,6 +81,8 @@ fn sync_background(st: &mut State) {
 thread_local! {
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
     static EAT_SYSCHAR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Alt を外部コマンドのメニューに使った（離したときにウィンドウのメニューへ移らないようにする）
+    static ALT_USED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
@@ -116,6 +119,10 @@ pub fn clipboard_text() -> Option<String> {
 }
 
 pub fn shell_execute(hwnd: isize, verb: Option<&str>, file: &str, params: Option<&str>, dir: &Path) -> Result<(), String> {
+    shell_execute_show(hwnd, verb, file, params, dir, SW_SHOWNORMAL)
+}
+
+fn shell_execute_show(hwnd: isize, verb: Option<&str>, file: &str, params: Option<&str>, dir: &Path, show: SHOW_WINDOW_CMD) -> Result<(), String> {
     let v = verb.map(wz);
     let f = wz(file);
     let p = params.map(wz);
@@ -127,7 +134,7 @@ pub fn shell_execute(hwnd: isize, verb: Option<&str>, file: &str, params: Option
             f.as_ptr(),
             p.as_ref().map(|x| x.as_ptr()).unwrap_or(null()),
             d.as_ptr(),
-            SW_SHOWNORMAL,
+            show,
         )
     } as isize;
     if r > 32 {
@@ -140,6 +147,23 @@ pub fn shell_execute(hwnd: isize, verb: Option<&str>, file: &str, params: Option
             _ => format!("実行できません (code {})", r),
         })
     }
+}
+
+/// 外部コマンドを起動する。keep なら起動後も fdmodoki を前に出しておく
+pub fn run_external(hwnd: isize, prog: &str, args: &str, dir: &Path, keep: bool) -> Result<(), String> {
+    shell_execute_show(hwnd, None, prog, Some(args).filter(|a| !a.is_empty()), dir, if keep { SW_SHOWNOACTIVATE } else { SW_SHOWNORMAL })?;
+    if keep {
+        unsafe { SetForegroundWindow(hwnd as HWND) };
+    }
+    Ok(())
+}
+
+/// ファイルに入っている小さいアイコン（無ければ 0）
+pub fn file_icon(p: &Path) -> isize {
+    let w = wz(&fsutil::disp_path(p));
+    let mut h: HICON = null_mut();
+    unsafe { windows_sys::Win32::UI::Shell::ExtractIconExW(w.as_ptr(), 0, null_mut(), &mut h, 1) };
+    h as isize
 }
 
 /// クリップボードへ文字列を設定する
@@ -371,6 +395,13 @@ impl Renderer {
             }
             if let Some(pa) = &g.picture {
                 self.draw_picture(mem, pa);
+            }
+            for &(x, y, icon) in &g.icons {
+                // 2 文字分の幅と行の高さに収まる正方形で、真ん中に
+                let d = self.cell_h.min(self.cell_w * 2);
+                let l = x as i32 * self.cell_w + (self.cell_w * 2 - d) / 2;
+                let t = y as i32 * self.cell_h + (self.cell_h - d) / 2;
+                DrawIconEx(mem, l, t, icon as HICON, d, d, 0, null_mut(), DI_NORMAL);
             }
             // キャレット
             if let Some((cx, cy)) = g.caret {
@@ -633,10 +664,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_KEYUP | WM_SYSKEYUP => {
             sync_shift(hwnd, None);
+            if wp as u16 == VK_MENU && ALT_USED.with(|a| a.replace(false)) {
+                return 0;
+            }
             DefWindowProcW(hwnd, msg, wp, lp)
         }
         WM_KILLFOCUS => {
             sync_shift(hwnd, Some(false));
+            // Alt+Tab などでほかのウィンドウへ移ったら、外部コマンドのメニューは閉じる
+            if with_state(|st| st.app.close_ext_menu()) == Some(true) {
+                invalidate(hwnd);
+            }
             DefWindowProcW(hwnd, msg, wp, lp)
         }
         WM_GETMINMAXINFO => {
@@ -658,11 +696,36 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
             let shift = GetKeyState(VK_SHIFT as i32) < 0;
             let alt = msg == WM_SYSKEYDOWN && (lp >> 29) & 1 != 0;
+            let repeat = (lp >> 30) & 1 != 0;
+            // Alt: 外部コマンドのメニュー（押したままの繰り返しは無視）
+            if vk == VK_MENU {
+                if !repeat {
+                    let used = !ctrl && with_state(|st| st.app.on_alt()) == Some(true);
+                    ALT_USED.with(|a| a.set(used));
+                    if used {
+                        invalidate(hwnd);
+                    }
+                }
+                return if ALT_USED.with(|a| a.get()) { 0 } else { DefWindowProcW(hwnd, msg, wp, lp) };
+            }
+            // Alt+英字: 外部コマンド。押し続けても 1 回だけ
+            if alt && (0x41..=0x5A).contains(&vk) && ALT_USED.with(|a| a.get()) {
+                EAT_SYSCHAR.with(|e| e.set(true));
+                if !repeat {
+                    with_state(|st| st.app.on_alt_letter(vk as u8 as char, shift));
+                    invalidate(hwnd);
+                }
+                return 0;
+            }
             // Alt との組み合わせは WinFD の割り当てがあるものだけ受け取る（Alt+F4 などは既定の動作）
             if msg == WM_SYSKEYDOWN
                 && vk != VK_F10
                 && !(alt && matches!(vk, VK_LEFT | VK_RIGHT | VK_RETURN | VK_F1 | VK_F2 | VK_F3 | VK_F5 | VK_F6))
             {
+                // Alt+Space（システムメニュー）など
+                if with_state(|st| st.app.close_ext_menu()) == Some(true) {
+                    invalidate(hwnd);
+                }
                 return DefWindowProcW(hwnd, msg, wp, lp);
             }
             EAT_SYSCHAR.with(|e| e.set(msg == WM_SYSKEYDOWN));

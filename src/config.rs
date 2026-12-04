@@ -43,6 +43,8 @@ pub struct Config {
     pub quick: std::collections::BTreeMap<char, String>,
     /// キーなしのクイックアクセス（一覧でカーソルを合わせて Enter で開く）
     pub quick_dirs: Vec<String>,
+    /// 外部コマンド（Alt のメニュー）：(面 1 か 2, 英字 1 文字・大文字) → (名前, コマンド)
+    pub ext: std::collections::BTreeMap<(u8, char), (String, String)>,
     /// 右上の時計の書式（空なら表示しない）
     pub clock: String,
     /// ディレクトリの移動履歴を覚えておく数（0 なら残さない）
@@ -100,6 +102,7 @@ impl Default for Config {
             delete_recycle: true,
             quick: Default::default(),
             quick_dirs: Vec::new(),
+            ext: Default::default(),
             clock: "hh:mm".into(),
             dir_history: 50,
             color_dir: 0x40E0FF,
@@ -219,6 +222,13 @@ const GROUPS: &[(&str, &[(&str, &str)])] = &[
 /// クイックアクセスの見出しを置く位置（GROUPS のこの番号のまとまりの前）
 const QUICK_AT: usize = 7;
 const QUICK_HEADING: &str = "クイックアクセス";
+const EXT_HEADING: &str = "外部コマンド（Alt のメニュー）";
+const EXT_NOTES: &[&str] = &[
+    "; command1英字=名前,コマンド（command2英字 は Shift を押したときの面。WinFD.CFG の行もそのまま使える）",
+    ";   $F = フルパス / $C = 名前 / $X = 拡張子なしの名前 / $P = ディレクトリ / $D = ドライブ",
+    ";   $T = マークしたもの（10 個まで）/ $TA = 10 個ずつ最後まで / $M = 1 つずつ（$XT $XTA $XM は拡張子なし）",
+    ";   $R = 実行前に追加のオプションを尋ねない / $K = 起動後に fdmodoki を前に出す / 英小文字なら 8.3 形式の名前",
+];
 const UNKNOWN_HEADING: &str = "fdmodoki が使っていない設定（書き間違いなど。直すか消してください）";
 const FILE_HEAD: &str = "; fdmodoki 設定ファイル";
 
@@ -245,9 +255,10 @@ fn is_our_note(t: &str) -> bool {
     t == FILE_HEAD
         || t == QUICK_NOTE
         || t == QUICK_DIRS_NOTE
+        || EXT_NOTES.contains(&t)
         || OLD_NOTES.contains(&t)
         // 見出しは fdmodoki が書く名前のものだけ（ユーザーが同じ形で書いた見出しは残す）
-        || GROUPS.iter().map(|(name, _)| *name).chain([QUICK_HEADING, UNKNOWN_HEADING]).any(|name| t == heading(name))
+        || GROUPS.iter().map(|(name, _)| *name).chain([QUICK_HEADING, EXT_HEADING, UNKNOWN_HEADING]).any(|name| t == heading(name))
         || GROUPS.iter().flat_map(|(_, items)| items.iter()).any(|(_, note)| note.split("\r\n").any(|l| l == t))
 }
 
@@ -258,6 +269,9 @@ fn slot_of(k: &str, v: &str) -> Option<String> {
     }
     if let Some(c) = quick_key(k) {
         return Some(format!("quick_{}", c.to_ascii_lowercase()));
+    }
+    if ext_key(k).is_some() {
+        return Some(k.to_string());
     }
     known_keys().any(|x| x == k).then(|| k.to_string())
 }
@@ -333,6 +347,28 @@ pub fn quick_key(name: &str) -> Option<char> {
     let mut cs = rest.chars();
     let c = cs.next()?;
     if cs.next().is_none() && c.is_ascii_alphanumeric() { Some(c.to_ascii_uppercase()) } else { None }
+}
+
+/// command1a などの設定名から (面, 英字（大文字）) を取り出す
+fn ext_key(name: &str) -> Option<(u8, char)> {
+    match name.strip_prefix("command")?.as_bytes() {
+        [p @ (b'1' | b'2'), c] if c.is_ascii_alphabetic() => Some((p - b'0', c.to_ascii_uppercase() as char)),
+        _ => None,
+    }
+}
+
+fn ext_name(k: &(u8, char)) -> String {
+    format!("command{}{}", k.0, k.1.to_ascii_lowercase())
+}
+
+/// 「名前,コマンド」。WinFD.CFG の行は " が \" と書かれているので直す
+/// （プログラムが \" で始まるのは WinFD の行だけ。ほかの行では C:\dir\" のような \ を変えない）
+fn parse_ext(v: &str) -> Result<(String, String), String> {
+    let (n, c) = v.split_once(',').map(|(n, c)| (n.trim(), c.trim())).unwrap_or_default();
+    if n.is_empty() || c.is_empty() {
+        return Err("名前,コマンド の形で書いてください".into());
+    }
+    Ok((n.to_string(), if c.starts_with("\\\"") { c.replace("\\\"", "\"") } else { c.to_string() }))
 }
 
 fn parse_bool(v: &str) -> Result<bool, String> {
@@ -488,6 +524,14 @@ impl Config {
                     self.quick_dirs.push(v.to_string());
                 }
             }
+            k if k.starts_with("command") => {
+                let key = ext_key(k).ok_or("command の後ろは 1 か 2 と英字 1 文字にしてください（command1a など）")?;
+                if v.is_empty() {
+                    self.ext.remove(&key);
+                } else {
+                    self.ext.insert(key, parse_ext(v)?);
+                }
+            }
             k => {
                 // quick_a=C:\work のように、キー 1 文字ごとに 1 行。値が空なら登録なし
                 let Some(key) = quick_key(k) else {
@@ -622,6 +666,7 @@ impl Config {
             .map(str::to_string)
             .chain(self.quick.keys().map(|c| format!("quick_{}", c.to_ascii_lowercase())))
             .chain(self.quick_dirs.iter().map(|d| format!("quick={}", d.trim().to_lowercase())))
+            .chain(self.ext.keys().map(ext_name))
             .collect();
         let mut orphan_after: Vec<String> = Vec::new();
         let mut orphan_before: Vec<String> = Vec::new();
@@ -629,6 +674,8 @@ impl Config {
             orphan_before.extend(before.remove(slot).unwrap_or_default());
             orphan_after.extend(after.remove(slot).unwrap_or_default());
         }
+        let (orphan_ext, orphan_after): (Vec<String>, Vec<String>) =
+            orphan_after.into_iter().partition(|l| l.trim_start_matches([';', '#', ' ', '\t']).to_ascii_lowercase().starts_with("command"));
         orphan_before.append(&mut trailing);
         let trailing = orphan_before;
 
@@ -676,6 +723,18 @@ impl Config {
                 for l in &orphan_after {
                     put(l);
                 }
+                put("");
+                put(&heading(EXT_HEADING));
+                for l in EXT_NOTES {
+                    put(l);
+                }
+                for (key, (n, c)) in &self.ext {
+                    let k = ext_name(key);
+                    item(&mut put, &k, "", &k, &format!("{},{}", n, c));
+                }
+                for l in &orphan_ext {
+                    put(l);
+                }
             }
             put("");
             put(&heading(name));
@@ -704,7 +763,7 @@ impl Config {
         let Some(old) = old else { return format!("{}={}", k, v) };
         let Some(eq) = old.find('=') else { return format!("{}={}", k, v) };
         let raw = &old[eq + 1..];
-        if k == "quick" || k.starts_with("quick_") {
+        if k == "quick" || k.starts_with("quick_") || ext_key(k).is_some() {
             if raw.trim() == v {
                 return old.to_string();
             }
@@ -866,6 +925,38 @@ mod tests {
         assert!(!text.contains("quick_y="));
         // もう一度保存しても変わらない
         Config::load_from(&p).save_to(&p);
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), text);
+    }
+
+    #[test]
+    fn external_commands() {
+        let p = tmp("ext");
+        // WinFD.CFG の行（大文字のキー、\" 、空の登録）と、fdmodoki の書き方
+        let user = "command1A=\r\n\
+                    command1B=Bz,\\\"C:\\Program Files\\Bz\\Bz.exe\\\" \\\"$F\\\" $R\r\n\
+                    command1m=MPC, C:\\MPC-HC\\mpc.exe $F,x $R\r\n\
+                    ; メモ\r\ncommand2b=list,\"C:\\a b\\x.exe\" \"C:\\dir\\\" $T\r\n\
+                    ; command2z=old,old.exe\r\n\
+                    command3a=x,y\r\ncommand1c=notepad.exe\r\n";
+        std::fs::write(&p, user).unwrap();
+        let mut c = Config::load_from(&p);
+        let get = |c: &Config, k| c.ext.get(&k).map(|(n, c)| (n.clone(), c.clone()));
+        assert_eq!(get(&c, (1, 'B')), Some(("Bz".into(), r#""C:\Program Files\Bz\Bz.exe" "$F" $R"#.into())));
+        assert_eq!(get(&c, (1, 'M')), Some(("MPC".into(), r"C:\MPC-HC\mpc.exe $F,x $R".into())));
+        assert_eq!(get(&c, (2, 'B')), Some(("list".into(), r#""C:\a b\x.exe" "C:\dir\" $T"#.into())), "\\ の後ろの \" はそのまま");
+        assert_eq!((c.ext.len(), c.warnings.len()), (3, 2), "{:?}", c.warnings);
+        c.ext.insert((1, 'Z'), ("z".into(), "z.exe".into()));
+        c.save_to(&p);
+        let text = std::fs::read_to_string(&p).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        let at = |s: &str| lines.iter().position(|l| *l == s).unwrap_or_else(|| panic!("{s} が無い:\n{text}"));
+        assert!(at("; ---- クイックアクセス ----") < at("; ---- 外部コマンド（Alt のメニュー） ----"));
+        assert!(at("command1z=z,z.exe") < at("; メモ") && at("; メモ") + 1 == at("command2b=list,\"C:\\a b\\x.exe\" \"C:\\dir\\\" $T"));
+        assert!(at("; command2z=old,old.exe") < at("; ---- 終了時に自動で保存する値 ----"));
+        // 読み直しても同じ、もう一度保存しても変わらない
+        let again = Config::load_from(&p);
+        assert_eq!(again.ext, c.ext);
+        again.save_to(&p);
         assert_eq!(std::fs::read_to_string(&p).unwrap(), text);
     }
 

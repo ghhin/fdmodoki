@@ -9,6 +9,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_MINIMIZE};
 
 use crate::config::Config;
+use crate::extcmd;
 use crate::fsutil::{self, disp_path, Entry, SortKey};
 use crate::grid::{attr, fit_name, str_width, truncate, truncate_left, Grid};
 use crate::lineedit::{EditResult, LineEdit};
@@ -24,6 +25,7 @@ enum Hist {
     Command,
     Exec,
     Name,
+    ExtArg,
 }
 
 enum InputPurpose {
@@ -45,6 +47,11 @@ enum InputPurpose {
     FindMark,
     /// クイックアクセスに登録するキー（登録するディレクトリ）
     QuickAdd(PathBuf),
+    /// 外部コマンドの登録：名前（今のコマンド）→ コマンド
+    ExtName { key: ExtKey, cmd: String },
+    ExtCommand { key: ExtKey, name: String },
+    /// 外部コマンドに追加するオプション（$R が無いとき）
+    ExtArg { name: String, cmd: String },
     /// 属性変更の更新日時（入力後は属性変更の画面へ戻る）
     AttrDate { targets: Vec<PathBuf>, state: [Option<bool>; 4], multi: bool, prev: Option<std::time::SystemTime> },
 }
@@ -55,7 +62,16 @@ enum ConfirmPurpose {
     Quit,
     CreateDest { kind: JobKind, sources: Vec<PathBuf>, dest: PathBuf, sel: Option<UnpackSel> },
     CancelJob,
+    /// 外部コマンドの登録を消す
+    ExtDelete(ExtKey),
+    /// 外部コマンドを何回も起動する
+    ExtRun { name: String, plan: extcmd::Plan },
 }
+
+/// 外部コマンドの面（1、Shift を押したときは 2）と英字（大文字）
+type ExtKey = (u8, char);
+/// 一度にこれより多く起動するときは確かめる
+const EXT_MANY: usize = 10;
 
 enum MenuPurpose {
     Sort,
@@ -81,6 +97,8 @@ enum Modal {
     /// はい / いいえ の確認。yes は今選んでいるボタン（Enter で決定、←→ / Tab で切り替え）
     Confirm { title: String, lines: Vec<String>, purpose: ConfirmPurpose, yes: bool },
     Menu { title: String, items: Vec<MenuItem>, sel: usize, purpose: MenuPurpose },
+    /// 外部コマンドのメニュー（Alt）。sel は選んでいる英字（0 = A）。Shift を押している間は 2 面目
+    Ext { sel: usize },
     Message { title: String, lines: Vec<String>, top: usize, error: bool },
     /// 上書き確認。sel は選んでいる決め方（CONFLICT_OPTS の位置）、btn は選んでいるボタン（0:OK 1:以降全てOK 2:キャンセル）
     Conflict { q: Question, sel: usize, btn: usize },
@@ -186,6 +204,13 @@ pub struct App {
     /// Shift を押しているか（ファンクションキー欄を Shift+F1〜F12 の表示にする）
     pub shift_down: bool,
     col_w: usize,
+    /// 外部コマンドのメニューで最後に選んだ英字
+    ext_sel: usize,
+    /// 外部コマンドのアイコン（コマンド → HICON。無ければ 0）
+    ext_icons: HashMap<String, isize>,
+    /// 試験では起動せずにここへ記録する
+    #[cfg(test)]
+    ext_log: Vec<(String, String, bool)>,
 }
 
 const LIST_Y: usize = 2;
@@ -249,6 +274,10 @@ impl App {
             list_h: 1,
             shift_down: false,
             col_w: 1,
+            ext_sel: 0,
+            ext_icons: HashMap::new(),
+            #[cfg(test)]
+            ext_log: Vec::new(),
         };
         // 前回までの移動履歴（Ctrl+BS で前回の場所へも戻れる）
         app.visited = crate::config::load_history(&crate::config::history_path(&app.cfg_path)).unwrap_or_default();
@@ -1030,6 +1059,17 @@ impl App {
             }
             return Outcome::None;
         }
+        if let Some(Modal::Ext { sel }) = self.modal {
+            if !alt {
+                self.eat_char = makes_char(vk);
+                if !ctrl {
+                    self.ext_vk(sel, vk, shift);
+                }
+                return Outcome::None;
+            }
+            // Alt+← や Alt+Enter などは、メニューを閉じて今までどおりの操作をする
+            self.modal = None;
+        }
         // クイックアクセスの一覧で Ins: 今のディレクトリを登録（WinFD と同じ）
         if vk == VK_INSERT && matches!(self.modal, Some(Modal::Menu { purpose: MenuPurpose::Quick, .. })) {
             self.modal = None;
@@ -1573,6 +1613,168 @@ impl App {
             sel,
             purpose: MenuPurpose::Quick,
         });
+    }
+
+    // ---- 外部コマンド（Alt のメニュー）
+
+    /// Alt を押した。メニューを開く（開いていれば閉じる）。使えないとき（ビューアや入力中など）は false
+    pub fn on_alt(&mut self) -> bool {
+        if self.close_ext_menu() {
+            return true;
+        }
+        if !self.ext_ready() {
+            return false;
+        }
+        self.status = None;
+        self.open_ext_menu(self.ext_sel);
+        true
+    }
+
+    /// Alt を押したまま英字を押した
+    pub fn on_alt_letter(&mut self, c: char, shift: bool) {
+        if self.ext_ready() {
+            self.status = None;
+            self.ext_run((1 + shift as u8, c));
+        }
+    }
+
+    /// 開いていれば閉じて true
+    pub fn close_ext_menu(&mut self) -> bool {
+        let open = matches!(self.modal, Some(Modal::Ext { .. }));
+        if open {
+            self.modal = None;
+        }
+        open
+    }
+
+    fn ext_ready(&self) -> bool {
+        self.viewer.is_none() && self.image.is_none() && self.job.is_none() && matches!(self.modal, None | Some(Modal::Ext { .. }))
+    }
+
+    fn open_ext_menu(&mut self, sel: usize) {
+        for (_, cmd) in self.cfg.ext.values() {
+            if !self.ext_icons.contains_key(cmd) {
+                let icon = extcmd::icon_file(cmd, &self.cwd).map_or(0, |p| crate::file_icon(&p));
+                self.ext_icons.insert(cmd.clone(), icon);
+            }
+        }
+        self.ext_sel = sel;
+        self.modal = Some(Modal::Ext { sel });
+    }
+
+    /// メニューを開いているときのキー（Alt は離している）
+    fn ext_vk(&mut self, sel: usize, vk: u16, shift: bool) {
+        let key = (1 + shift as u8, (b'A' + sel as u8) as char);
+        let has = self.cfg.ext.contains_key(&key);
+        match vk {
+            VK_UP => self.open_ext_menu((sel + 25) % 26),
+            VK_DOWN => self.open_ext_menu((sel + 1) % 26),
+            VK_LEFT | VK_RIGHT => self.open_ext_menu((sel + 13) % 26),
+            VK_ESCAPE => self.modal = None,
+            VK_RETURN if has => self.ext_run(key),
+            VK_RETURN | VK_INSERT => {
+                let (name, cmd) = self.cfg.ext.get(&key).cloned().unwrap_or_default();
+                self.ext_input_name(key, &name, cmd);
+            }
+            VK_DELETE if has => {
+                self.modal = Some(Modal::Confirm {
+                    title: "確認".into(),
+                    lines: vec![format!("外部コマンド {}「{}」の登録を消しますか？", ext_label(key), self.cfg.ext[&key].0)],
+                    purpose: ConfirmPurpose::ExtDelete(key),
+                    yes: false,
+                });
+            }
+            0x41..=0x5A => self.ext_run((key.0, vk as u8 as char)),
+            _ => {}
+        }
+    }
+
+    fn ext_input_name(&mut self, key: ExtKey, init: &str, cmd: String) {
+        self.modal = Some(Modal::Input {
+            title: format!("外部コマンド {} の登録", ext_label(key)),
+            hint: "メニューに表示する名前:".into(),
+            edit: LineEdit::new(init, vec![]),
+            purpose: InputPurpose::ExtName { key, cmd },
+            hist: Hist::Name,
+        });
+    }
+
+    fn ext_input_command(&mut self, key: ExtKey, name: String, init: &str) {
+        self.modal = Some(Modal::Input {
+            title: format!("外部コマンド {}「{}」の登録", ext_label(key), name),
+            hint: "コマンド（例 C:\\tool\\x.exe $T $R。$ の意味は ? のヘルプに）:".into(),
+            edit: LineEdit::new(init, vec![]),
+            purpose: InputPurpose::ExtCommand { key, name },
+            hist: Hist::Exec,
+        });
+    }
+
+    /// 登録したコマンドを実行する。登録が無ければメニューでその英字を選ぶ
+    fn ext_run(&mut self, key: ExtKey) {
+        let sel = (key.1 as u8 - b'A') as usize;
+        let Some((name, cmd)) = self.cfg.ext.get(&key).cloned() else {
+            self.set_info(format!("外部コマンド {} は登録されていません（Ins で登録）", ext_label(key)));
+            return self.open_ext_menu(sel);
+        };
+        self.ext_sel = sel;
+        self.modal = None;
+        if extcmd::uses_files(&cmd) && self.arc_blocked() {
+            return;
+        }
+        if extcmd::asks(&cmd) {
+            let hint = format!("追加するオプション（空のまま Enter で、そのまま実行）: {}", cmd);
+            self.open_input(&name, &hint, "", InputPurpose::ExtArg { name: name.clone(), cmd }, Hist::ExtArg);
+        } else {
+            self.ext_exec(name, &cmd);
+        }
+    }
+
+    fn ext_exec(&mut self, name: String, cmd: &str) {
+        if extcmd::uses_files(cmd) && self.arc_blocked() {
+            return;
+        }
+        let item = |e: &Entry| extcmd::Item { name: e.name.to_string_lossy().into_owned(), is_dir: e.is_dir };
+        let mut targets: Vec<_> = self.entries.iter().filter(|e| self.marks.contains(&e.name)).map(item).collect();
+        if targets.is_empty() {
+            targets.extend(self.cur().filter(|e| !e.is_parent).map(item));
+        }
+        let ctx = extcmd::Ctx { cwd: self.cwd.clone(), cur: self.cur().map(item), targets };
+        match extcmd::plan(cmd, &ctx) {
+            Err(e) => self.set_error(format!("{}: {}", name, e)),
+            Ok(plan) if plan.runs.len() > EXT_MANY => {
+                self.modal = Some(Modal::Confirm {
+                    title: "確認".into(),
+                    lines: vec![format!("「{}」を {} 回起動します。よろしいですか？", name, plan.runs.len())],
+                    purpose: ConfirmPurpose::ExtRun { name, plan },
+                    yes: false,
+                })
+            }
+            Ok(plan) => self.ext_launch(name, plan),
+        }
+    }
+
+    fn ext_launch(&mut self, name: String, plan: extcmd::Plan) {
+        let n = plan.runs.len();
+        for (i, r) in plan.runs.iter().enumerate() {
+            #[cfg(test)]
+            let res: Result<(), String> = {
+                self.ext_log.push((r.prog.clone(), r.args.clone(), plan.keep));
+                Ok(())
+            };
+            #[cfg(not(test))]
+            let res = crate::run_external(self.hwnd, &r.prog, &r.args, &self.cwd, plan.keep);
+            if let Err(e) = res {
+                let at = if n > 1 { format!("（{} 回のうち {} 回目）", n, i + 1) } else { String::new() };
+                return self.set_error(format!("{}{}: {}: {}", name, at, r.prog, e));
+            }
+        }
+        let times = if n > 1 { format!("（{} 回）", n) } else { String::new() };
+        let dropped = if plan.dropped > 0 {
+            format!("　$T は 10 個までなので、残りの {} 個は渡していません（$TA なら全部）", plan.dropped)
+        } else {
+            String::new()
+        };
+        self.set_info(format!("{} を実行しました{}{}", name, times, dropped));
     }
 
     /// 設定を変えてすぐ保存する（外で書き換えられていれば、先に読み直してから変える）
@@ -2388,11 +2590,12 @@ impl App {
                     InputPurpose::AttrDate { targets, state, multi, prev } => {
                         self.modal = Some(Modal::Attr { targets, state, multi, date: prev })
                     }
+                    InputPurpose::ExtName { .. } | InputPurpose::ExtCommand { .. } => self.open_ext_menu(self.ext_sel),
                     _ => {}
                 },
                 EditResult::Enter => {
                     let text = edit.text();
-                    if !matches!(purpose, InputPurpose::AttrDate { .. } | InputPurpose::QuickAdd(_)) {
+                    if !matches!(purpose, InputPurpose::AttrDate { .. } | InputPurpose::QuickAdd(_) | InputPurpose::ExtName { .. } | InputPurpose::ExtCommand { .. }) {
                         self.push_hist(hist, &text);
                     }
                     self.input_done(purpose, text);
@@ -2425,6 +2628,8 @@ impl App {
                     self.menu_done(purpose, &items[i]);
                 }
             }
+            // キーはすべて on_vk で受け取る
+            Modal::Ext { sel } => self.modal = Some(Modal::Ext { sel }),
             Modal::Message { title, lines, top, error } => {
                 if !matches!(c, '\r' | '\x1b' | ' ' | 'q' | 'Q') {
                     self.modal = Some(Modal::Message { title, lines, top, error });
@@ -2679,6 +2884,27 @@ impl App {
                     _ => self.set_error("キーは英数字 1 文字で指定してください".into()),
                 }
             }
+            InputPurpose::ExtName { key, cmd } => {
+                let name = text.trim();
+                if name.is_empty() || name.contains(',') {
+                    self.set_error("名前を入れて下さい（, は使えません）".into());
+                    return self.ext_input_name(key, name, cmd);
+                }
+                self.ext_input_command(key, name.to_string(), &cmd);
+            }
+            InputPurpose::ExtCommand { key, name } => {
+                let cmd = text.trim().to_string();
+                if cmd.is_empty() {
+                    self.set_error("コマンドを入れて下さい（登録をやめるなら Esc）".into());
+                    return self.ext_input_command(key, name, "");
+                }
+                self.update_cfg(|c| {
+                    c.ext.insert(key, (name.clone(), cmd));
+                });
+                self.set_info(format!("外部コマンド {} に登録しました: {}", ext_label(key), name));
+                self.open_ext_menu((key.1 as u8 - b'A') as usize);
+            }
+            InputPurpose::ExtArg { name, cmd } => self.ext_exec(name, &format!("{} {}", cmd, text.trim())),
             InputPurpose::Mask => {
                 self.mask = text.trim().to_string();
                 self.reload();
@@ -2786,6 +3012,14 @@ impl App {
                 Ok(()) => self.start_job(kind, sources, Some(dest), sel),
                 Err(e) => self.set_error(format!("{}: {}", disp_path(&dest), e)),
             },
+            ConfirmPurpose::ExtDelete(key) => {
+                self.update_cfg(|c| {
+                    c.ext.remove(&key);
+                });
+                self.set_info(format!("外部コマンド {} の登録を消しました", ext_label(key)));
+                self.open_ext_menu(self.ext_sel);
+            }
+            ConfirmPurpose::ExtRun { name, plan } => self.ext_launch(name, plan),
             ConfirmPurpose::CancelJob => {
                 if let Some(j) = &self.job {
                     j.cancel.store(true, Ordering::Relaxed);
@@ -3309,6 +3543,37 @@ impl App {
                     g.put(x + 2, y + 1 + r, &format!("[{}] {}", key, it.label), a, w - 4);
                 }
             }
+            Modal::Ext { sel } => {
+                let page = 1 + self.shift_down as u8;
+                let w = (cols - 2).min(84);
+                // 13 行 × 2 列、選んでいるコマンド、操作の説明。低いときは下の 2 行を省く
+                let h = if rows >= 17 { 17 } else { rows.min(15) };
+                let body = (h - 2).min(13);
+                let x = (cols - w) / 2;
+                let y = (rows - h) / 2;
+                g.frame(x, y, w, h, attr::DIALOG, if page == 1 { "外部コマンド" } else { "外部コマンド（Shift）" });
+                let off = (*sel % 13 + 1).saturating_sub(body);
+                let cw = (w - 3) / 2;
+                for i in (0..26).filter(|i| (off..off + body).contains(&(i % 13))) {
+                    let (cx, cy) = (x + 1 + (i / 13) * (cw + 1), y + 1 + i % 13 - off);
+                    let a = if i == *sel { attr::CURSOR } else { attr::DIALOG };
+                    g.fill(cx, cy, cw, ' ', a);
+                    let c = (b'A' + i as u8) as char;
+                    let shown = if page == 1 { c } else { c.to_ascii_lowercase() };
+                    g.put(cx + 1, cy, &format!("{}:", shown), if i == *sel { a } else { attr::DIALOG_HI }, 2);
+                    if let Some((name, cmd)) = self.cfg.ext.get(&(page, c)) {
+                        if let Some(&icon) = self.ext_icons.get(cmd).filter(|i| **i != 0) {
+                            g.icons.push((cx + 3, cy, icon));
+                        }
+                        g.put(cx + 5, cy, &truncate(name, cw.saturating_sub(6)), a, cw.saturating_sub(5));
+                    }
+                }
+                if h == 17 {
+                    let cmd = self.cfg.ext.get(&(page, (b'A' + *sel as u8) as char)).map_or("（登録なし）", |v| v.1.as_str());
+                    g.put(x + 2, y + 14, &truncate(cmd, w - 4), attr::DIALOG, w - 4);
+                    g.put(x + 2, y + 15, "英字 Enter:実行  Shift:もう 1 面  Ins:登録・変更  Del:削除  Esc:閉じる", attr::DIM, w - 4);
+                }
+            }
             Modal::Message { title, lines, top, .. } => {
                 let w = lines.iter().map(|l| str_width(l)).max().unwrap_or(10).max(str_width(title) + 4).max(30) + 6;
                 let w = w.min(cols - 2);
@@ -3544,10 +3809,16 @@ fn completion_of(purpose: &InputPurpose) -> Option<(bool, bool)> {
         | InputPurpose::UnpackDest(_)
         | InputPurpose::PackName
         | InputPurpose::ArcExtract(..) => Some((true, false)),
-        InputPurpose::Command | InputPurpose::Exec => Some((false, true)),
+        InputPurpose::Command | InputPurpose::Exec | InputPurpose::ExtCommand { .. } | InputPurpose::ExtArg { .. } => Some((false, true)),
         _ => None,
     }
 }
+
+/// 外部コマンドのキーの表示（1 面目は Alt+A、2 面目は Alt+Shift+A）
+fn ext_label(key: ExtKey) -> String {
+    format!("{}{}", if key.0 == 1 { "Alt+" } else { "Alt+Shift+" }, key.1)
+}
+
 /// 選べる決め方か。コピー元と同じものには上書きできないので名前変更とスキップだけ
 fn conflict_ok(q: &Question, i: usize) -> bool {
     if q.same {
@@ -3805,6 +4076,13 @@ O  エクスプローラで開く（fdmodoki 独自）
 B  背景画像の表示・非表示   Shift+B  表示方法（タイル→中央→いっぱい）   画像は設定 bg_image、明るさは bg_brightness
 Ctrl+ホイール / Ctrl+±  文字サイズ        ? F1  このヘルプ
 
+■ 外部コマンド
+Alt  メニューを開く・閉じる（Shift を押している間はもう 1 面）   Alt+英字  Alt+Shift+英字  直接実行
+メニューで  英字 Enter 実行   Ins 登録・変更   Del 削除   Esc 閉じる
+$F フルパス  $C 名前  $X 拡張子なしの名前  $P ディレクトリ  $D ドライブ（カーソル位置のもの）
+$T マークしたもの（10 個まで）  $TA 10 個ずつ何回か  $M 1 つずつ  $XT $XTA $XM 拡張子なし（マークが無ければカーソル位置）
+$R 実行前に追加のオプションを尋ねない  $K 起動後に fdmodoki を前に出す  $$ 文字の $  英小文字（$f など）は 8.3 形式の名前
+
 ■ テキストビューア
 F ^  次を検索   B \\  前を検索（前回の語を全選択で表示。↑↓ 履歴、Ctrl+V 貼り付け）   n N  再検索   L  文字コード切替   Tab  16進表示
 Space 次頁  Shift+Space 前頁
@@ -3930,6 +4208,104 @@ mod tests {
             s.push('\n');
         }
         s
+    }
+
+    #[test]
+    fn external_command_menu() {
+        let (_t, mut app) = setup("ext");
+        let dir = disp_path(&app.cwd);
+        // Alt で開いて、もう一度 Alt か Esc で閉じる
+        assert!(app.on_alt());
+        assert!(screen(&mut app).contains("外部コマンド") && screen(&mut app).contains("Z:"));
+        assert!(app.on_alt() && app.modal.is_none());
+        app.on_alt();
+        key(&mut app, '\x1b');
+        assert!(app.modal.is_none(), "Esc で終了の確認は出ない");
+        // 登録していない英字はメニューでその場所を選ぶだけ。Ins で名前 → コマンド
+        app.on_alt_letter('G', false);
+        assert!(matches!(app.modal, Some(Modal::Ext { sel: 6 })));
+        press(&mut app, VK_INSERT, false, false, None);
+        typed(&mut app, "GV\r");
+        typed(&mut app, "x:\\gv.exe $T $R\r");
+        assert!(matches!(app.modal, Some(Modal::Ext { sel: 6 })), "登録したらメニューへ戻る");
+        assert!(screen(&mut app).contains("x:\\gv.exe $T $R"));
+        assert!(std::fs::read_to_string(&app.cfg_path).unwrap().contains("command1g=GV,x:\\gv.exe $T $R"));
+        // メニューの英字・Alt+英字のどちらでも実行する
+        app.modal = None;
+        goto(&mut app, "a.txt");
+        app.on_alt();
+        key(&mut app, 'g');
+        assert!(app.modal.is_none() && app.cursor == app.entries.iter().position(|e| e.disp == "a.txt").unwrap());
+        goto(&mut app, "b.txt");
+        app.on_alt_letter('G', false);
+        app.marks = ["a.txt", "c.md"].iter().map(OsString::from).collect();
+        app.on_alt_letter('G', false);
+        let log: Vec<_> = app.ext_log.drain(..).map(|l| l.1).collect();
+        assert_eq!(log, ["a.txt", "b.txt", "a.txt c.md"]);
+        app.marks.clear();
+        // Shift の面は別。$R が無ければ追加のオプションを尋ねる
+        app.cfg.ext.insert((2, 'G'), ("two".into(), "x:\\two.exe $F $K".into()));
+        app.shift_down = true;
+        app.on_alt();
+        let s = screen(&mut app);
+        assert!(s.contains("g:") && s.contains("two") && !s.contains("GV"), "{}", s);
+        key(&mut app, 'G');
+        app.shift_down = false;
+        assert!(app.ext_log.is_empty());
+        typed(&mut app, "-a $X\r");
+        assert_eq!(std::mem::take(&mut app.ext_log), [("X:\\two.exe".into(), format!("{}\\b.txt -a b", dir), true)]);
+        app.on_alt_letter('G', true);
+        key(&mut app, '\x1b');
+        assert!(app.ext_log.is_empty() && app.modal.is_none(), "Esc でやめる");
+        // "." では $T に渡すものが無い
+        goto(&mut app, ".");
+        app.on_alt_letter('G', false);
+        assert!(app.ext_log.is_empty() && app.status.as_ref().unwrap().1);
+        // Alt+← などはメニューを閉じて今までどおり
+        app.on_alt();
+        app.on_vk(VK_RETURN, false, false, false);
+        app.modal = None;
+        app.ext_log.clear();
+        app.on_alt();
+        app.on_vk(VK_LEFT, false, false, true);
+        assert!(app.modal.is_none());
+        // 入力中・ビューアでは開かない
+        typed(&mut app, "k");
+        assert!(!app.on_alt());
+        app.on_alt_letter('G', false);
+        assert!(app.ext_log.is_empty() && matches!(app.modal, Some(Modal::Input { .. })));
+        key(&mut app, '\x1b');
+        // Del は確かめてから
+        app.on_alt_letter('A', false);
+        app.on_alt();
+        app.ext_sel = 6;
+        app.on_alt();
+        press(&mut app, VK_DELETE, false, false, None);
+        key(&mut app, 'y');
+        assert!(!app.cfg.ext.contains_key(&(1, 'G')) && app.cfg.ext.contains_key(&(2, 'G')));
+        assert!(!std::fs::read_to_string(&app.cfg_path).unwrap().contains("command1g"));
+    }
+
+    #[test]
+    fn external_command_many_runs_are_confirmed() {
+        let (t, mut app) = setup("extmany");
+        for i in 0..12 {
+            std::fs::write(t.0.join(format!("m{:02}.dat", i)), "").unwrap();
+        }
+        app.reload();
+        app.marks = app.entries.iter().filter(|e| e.disp.ends_with(".dat")).map(|e| e.name.clone()).collect();
+        app.cfg.ext.insert((1, 'M'), ("each".into(), "x:\\e.exe $M $R".into()));
+        app.cfg.ext.insert((1, 'T'), ("ten".into(), "x:\\e.exe $T $R".into()));
+        app.on_alt_letter('M', false);
+        assert!(screen(&mut app).contains("12 回起動します") && app.ext_log.is_empty());
+        key(&mut app, '\r');
+        assert!(app.ext_log.is_empty(), "初めは いいえ");
+        app.on_alt_letter('M', false);
+        key(&mut app, 'y');
+        assert_eq!(app.ext_log.drain(..).count(), 12);
+        app.on_alt_letter('T', false);
+        assert_eq!(app.ext_log.len(), 1);
+        assert!(app.status.as_ref().unwrap().0.contains("残りの 2 個"));
     }
 
     #[test]

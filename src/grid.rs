@@ -122,6 +122,8 @@ pub struct Grid {
     pub caret: Option<(usize, usize)>,
     /// 文字の上に描く画像（画像ビューア）
     pub picture: Option<PicArea>,
+    /// 2 文字分の場所に描くアイコン（左端の col, row, HICON）
+    pub icons: Vec<(usize, usize, isize)>,
 }
 
 /// 画像を描く領域（セル単位）と表示方法
@@ -141,7 +143,7 @@ pub struct PicArea {
 
 impl Grid {
     pub fn new(cols: usize, rows: usize) -> Self {
-        Grid { cols, rows, cells: vec![Cell::default(); cols * rows], caret: None, picture: None }
+        Grid { cols, rows, cells: vec![Cell::default(); cols * rows], caret: None, picture: None, icons: Vec::new() }
     }
 
     pub fn resize(&mut self, cols: usize, rows: usize) {
@@ -156,6 +158,7 @@ impl Grid {
         }
         self.caret = None;
         self.picture = None;
+        self.icons.clear();
     }
 
     pub fn fill(&mut self, x: usize, y: usize, w: usize, ch: char, a: Attr) {
