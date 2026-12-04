@@ -1,6 +1,6 @@
 //! テキストビューア（文字コード自動判定 / 16 進ダンプ）
 
-use crate::grid::{attr, char_width, display_chars, Grid};
+use crate::grid::{attr, char_width, display_chars, width_generation, Grid};
 use crate::lineedit::{EditResult, LineEdit};
 use std::path::{Path, PathBuf};
 
@@ -37,6 +37,9 @@ impl Enc {
     }
 }
 
+/// 折り返しの控えが使える条件（行, 幅, 文字幅の番号）
+type RowsKey = (usize, usize, u64);
+
 /// 覚えておく検索の履歴の数
 pub const SEARCH_HIST_MAX: usize = 50;
 
@@ -60,8 +63,10 @@ pub struct Viewer {
     width: usize,
     /// 長い行を画面の幅で折り返す
     pub wrap: bool,
-    /// 最後に折り返した行の各段の先頭（行, 幅, 段の先頭）。長い行で何度も数え直さない
-    rows_cache: std::cell::RefCell<Option<(usize, usize, Vec<usize>)>>,
+    /// 最後に折り返した行の各段の先頭（(行, 幅, 文字幅の番号), 段の先頭）。長い行で何度も数え直さない
+    rows_cache: std::cell::RefCell<Option<(RowsKey, Vec<usize>)>>,
+    /// 表示位置を決めたときの文字幅の番号（フォントが変わったら合わせ直す）
+    width_gen: u64,
     /// 最後に検索で見つけた位置（行, 行の中のバイト位置）。続けて探すときはここから先（前）を探す
     found: Option<(usize, usize)>,
     search: String,
@@ -180,6 +185,7 @@ impl Viewer {
             width: 80,
             wrap: true,
             rows_cache: Default::default(),
+            width_gen: width_generation(),
             found: None,
             search: String::new(),
             message: String::new(),
@@ -472,11 +478,23 @@ impl Viewer {
 
     /// 行 l を今の幅で折り返したときの各段の先頭（最後に使った行は覚えておく）
     fn with_rows<R>(&self, l: usize, f: impl FnOnce(&[usize]) -> R) -> R {
+        let key = (l, self.width, width_generation());
         let mut c = self.rows_cache.borrow_mut();
-        if !matches!(&*c, Some((cl, cw, _)) if *cl == l && *cw == self.width) {
-            *c = Some((l, self.width, row_starts(&self.line(l), self.width, usize::MAX)));
+        if !matches!(&*c, Some((k, _)) if *k == key) {
+            *c = Some((key, row_starts(&self.line(l), self.width, usize::MAX)));
         }
-        f(&c.as_ref().unwrap().2)
+        f(&c.as_ref().unwrap().1)
+    }
+
+    /// フォントが変わって文字幅が変わったら、先頭に表示していた文字を含む段から表示し直す。
+    /// 段が減って最後のページより先になったら最後のページへ
+    fn follow_width_change(&mut self) {
+        let gen = width_generation();
+        if std::mem::replace(&mut self.width_gen, gen) == gen || !self.wrap || (self.top, self.top_off) == (0, 0) {
+            return;
+        }
+        let pos = (self.top, self.row_of(self.top, self.top_off));
+        (self.top, self.top_off) = pos.min(self.end_pos());
     }
 
     /// 行 l の中のバイト位置 b を含む段の先頭（折り返さないときは 0）
@@ -719,10 +737,12 @@ impl Viewer {
         }
     }
 
-    pub fn draw(&mut self, g: &mut Grid) {        let rows = g.rows;
+    pub fn draw(&mut self, g: &mut Grid) {
+        let rows = g.rows;
         let cols = g.cols;
         self.height = rows.saturating_sub(2).max(1);
         self.width = cols.max(1);
+        self.follow_width_change();
         g.clear(attr::NORMAL);
         // 本文（見出しの % のため、表示した最後の行と、最後まで見えたかを先に求める）
         let mut body: Vec<String> = Vec::with_capacity(self.height);
@@ -1024,6 +1044,43 @@ mod tests {
                 assert_eq!(visible_text(s, left, cols), want, "left={} cols={}", left, cols);
             }
         }
+    }
+
+    /// フォントを変えて文字の桁数が変わったら、折り返しを数え直し、表示位置も新しい段に合わせる
+    #[test]
+    fn wrap_follows_font_change() {
+        let set = |omega: usize| crate::grid::set_measurer(Box::new(move |c| if c == 'Ω' { omega } else { 1 }));
+        let text = format!("{}\n", "Ω".repeat(80)); // Ω は 2 バイト
+        let open = || Viewer::from_bytes("omega.txt".into(), text.as_bytes().to_vec(), text.len() as u64);
+        let mut g = Grid::new(10, 6); // 本文は 4 段
+        let end = |v: &mut Viewer, g: &mut Grid| {
+            v.draw(g);
+            v.go_end();
+            (v.top, v.top_off)
+        };
+        set(2);
+        let mut v = open();
+        let wide = end(&mut v, &mut g);
+        // 全角 → 半角：描くだけで、開き直して最後へ行ったのと同じ位置になる
+        set(1);
+        v.draw(&mut g);
+        let narrow = end(&mut open(), &mut g);
+        assert_ne!(wide, narrow);
+        assert_eq!((v.top, v.top_off), narrow);
+        assert_eq!(end(&mut v, &mut g), narrow);
+        // 途中の段：先頭に見えていた文字を含む段から（全角 5 文字の 4 段目 = 15 文字目 → 半角 10 文字の 2 段目）
+        set(2);
+        let mut v = open();
+        v.draw(&mut g);
+        v.scroll(3);
+        assert_eq!((v.top, v.top_off), (0, 30));
+        set(1);
+        v.draw(&mut g);
+        assert_eq!((v.top, v.top_off), (0, 20));
+        // フォントが同じなら動かさない
+        v.draw(&mut g);
+        assert_eq!((v.top, v.top_off), (0, 20));
+        set(1);
     }
 
     /// 改行の無い長い行（8MB のタブだけ）でも描画はすぐ終わる

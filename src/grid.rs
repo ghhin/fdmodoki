@@ -231,12 +231,19 @@ type Measurer = Box<dyn Fn(char) -> usize>;
 thread_local! {
     static MEASURER: RefCell<Option<Measurer>> = RefCell::new(None);
     static WIDTH_CACHE: RefCell<HashMap<char, u8>> = RefCell::new(HashMap::new());
+    static WIDTH_GEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// 実フォントで文字の幅を測る関数を設定する（フォント変更時に呼ぶ）
 pub fn set_measurer(f: Box<dyn Fn(char) -> usize>) {
     MEASURER.with(|m| *m.borrow_mut() = Some(f));
     WIDTH_CACHE.with(|c| c.borrow_mut().clear());
+    WIDTH_GEN.with(|g| g.set(g.get() + 1));
+}
+
+/// 文字幅の測り方（フォント）が変わるたびに増える番号。文字幅から計算したものを覚えておくときは、これが同じ間だけ使う
+pub fn width_generation() -> u64 {
+    WIDTH_GEN.with(|g| g.get())
 }
 
 pub fn is_box_char(ch: char) -> bool {
