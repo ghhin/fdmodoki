@@ -35,6 +35,8 @@ use grid::{Grid, PALETTE};
 const TIMER_JOB: usize = 1;
 /// 右上の時計（毎秒確かめ、表示が変わったときだけ描き直す）
 const TIMER_CLOCK: usize = 2;
+/// $K で起動したプログラムが前に出てきたら、fdmodoki を前に戻す
+const TIMER_FRONT: usize = 3;
 
 struct Renderer {
     font: HFONT,
@@ -83,6 +85,15 @@ thread_local! {
     static EAT_SYSCHAR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Alt を外部コマンドのメニューに使った（離したときにウィンドウのメニューへ移らないようにする）
     static ALT_USED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FRONT: RefCell<Option<Front>> = const { RefCell::new(None) };
+}
+
+/// $K で起動したプログラム。ウィンドウは起動してしばらく後に出るので、その間だけ見張る
+struct Front {
+    prog: String,
+    /// 起動した時刻（FILETIME）。これより後に始まったプロセスは、起動したプログラムかその子とみなす
+    since: u64,
+    until: std::time::Instant,
 }
 
 fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
@@ -151,11 +162,87 @@ fn shell_execute_show(hwnd: isize, verb: Option<&str>, file: &str, params: Optio
 
 /// 外部コマンドを起動する。keep なら起動後も fdmodoki を前に出しておく
 pub fn run_external(hwnd: isize, prog: &str, args: &str, dir: &Path, keep: bool) -> Result<(), String> {
+    let mut now: FILETIME = unsafe { std::mem::zeroed() };
+    unsafe { windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime(&mut now) };
+    let before = FRONT.with(|f| f.borrow_mut().take());
     shell_execute_show(hwnd, None, prog, Some(args).filter(|a| !a.is_empty()), dir, if keep { SW_SHOWNOACTIVATE } else { SW_SHOWNORMAL })?;
     if keep {
-        unsafe { SetForegroundWindow(hwnd as HWND) };
+        switch_keys(); // 起動する前に押されたものは数えない
+        // $TA・$M で続けて起動するときは、最初に起動したものから見張る
+        let since = before.map_or(filetime(&now), |b| b.since);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        FRONT.with(|f| *f.borrow_mut() = Some(Front { prog: prog.to_string(), since, until }));
+        unsafe {
+            SetForegroundWindow(hwnd as HWND);
+            SetTimer(hwnd as HWND, TIMER_FRONT, 30, None);
+        }
     }
     Ok(())
+}
+
+fn filetime(t: &FILETIME) -> u64 {
+    (t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64
+}
+
+/// $K で起動したプログラムが前に出ていたら、fdmodoki を前に戻す。見張り終えたら false
+fn keep_front(hwnd: HWND) -> bool {
+    use std::time::{Duration, Instant};
+    // マウスか Alt+Tab・Win で切り替えたのなら戻さない（前に調べたときから後に押されたものも分かる）
+    let switched = switch_keys();
+    FRONT.with(|f| {
+        let mut f = f.borrow_mut();
+        let Some(w) = f.as_mut().filter(|w| Instant::now() < w.until) else { return false };
+        let fg = unsafe { GetForegroundWindow() };
+        let mut pid = 0;
+        let tid = unsafe { GetWindowThreadProcessId(fg, &mut pid) };
+        if fg.is_null() || pid == std::process::id() {
+            return true;
+        }
+        if switched || !started_by(pid, w) {
+            return false;
+        }
+        // 続けて何度か前に出るプログラムもあるので、もう少しだけ見張る
+        w.until = w.until.min(Instant::now() + Duration::from_secs(2));
+        drop(f);
+        unsafe {
+            SetForegroundWindow(hwnd);
+            if GetForegroundWindow() == fg && IsHungAppWindow(fg) == 0 {
+                // Windows に断られたときは、前にあるウィンドウと入力をつないでから
+                use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+                let me = GetCurrentThreadId();
+                if AttachThreadInput(me, tid, 1) != 0 {
+                    SetForegroundWindow(hwnd);
+                    AttachThreadInput(me, tid, 0);
+                }
+            }
+        }
+        true
+    })
+}
+
+/// ウィンドウを切り替えるのに使うものが、押されているか前に調べてから後に押されたか
+fn switch_keys() -> bool {
+    [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_TAB, VK_LWIN, VK_RWIN].iter().fold(false, |p, &k| p | (unsafe { GetAsyncKeyState(k as i32) } != 0))
+}
+
+/// 起動したプログラムのプロセスか（すでに動いていた同じプログラムが代わりに前に出るものもある）
+fn started_by(pid: u32, w: &Front) -> bool {
+    use windows_sys::Win32::System::Threading::*;
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return false;
+        }
+        let mut t: [FILETIME; 4] = std::mem::zeroed();
+        let [start, exit, kernel, user] = &mut t;
+        let newer = GetProcessTimes(h, start, exit, kernel, user) != 0 && filetime(start) >= w.since;
+        let mut buf = [0u16; 1024];
+        let mut n = buf.len() as u32;
+        let same = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut n) != 0
+            && String::from_utf16_lossy(&buf[..n as usize]).to_lowercase() == w.prog.to_lowercase();
+        CloseHandle(h);
+        newer || same
+    }
 }
 
 /// ファイルに入っている小さいアイコン（無ければ 0）
@@ -816,6 +903,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 if redraw {
                     invalidate(hwnd);
+                }
+            } else if wp == TIMER_FRONT {
+                if !keep_front(hwnd) {
+                    KillTimer(hwnd, TIMER_FRONT);
+                    FRONT.with(|f| *f.borrow_mut() = None);
                 }
             } else if wp == TIMER_CLOCK && with_state(|st| st.app.clock_tick()).unwrap_or(false) {
                 invalidate(hwnd);
