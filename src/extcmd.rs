@@ -228,8 +228,9 @@ impl Ctx {
         })
     }
 
-    /// 語を 1 つ展開する。空白などを含む名前は " で囲む（すでに "…" の中なら重ねない）
-    fn word(&self, w: &str, file: Option<&Item>) -> Result<String, String> {
+    /// 語を 1 つ展開する。空白などを含む名前は " で囲む（すでに "…" の中なら重ねない）。
+    /// shell なら、名前の中の %…% を cmd が環境変数として展開しないようにする（" で囲んでも展開される）
+    fn word(&self, w: &str, file: Option<&Item>, shell: bool) -> Result<String, String> {
         let has_q = w.contains('"');
         let (mut out, mut in_q, mut wrap) = (String::new(), false, false);
         for p in parts(w) {
@@ -239,11 +240,16 @@ impl Ctx {
                     out.push_str(t);
                 }
                 Part::Opt(o, short) => {
-                    let v = self.value(o, short, file)?;
-                    if needs_quote(&v) && has_q && !in_q {
+                    let mut v = self.value(o, short, file)?;
+                    let quote = needs_quote(&v);
+                    if shell {
+                        // %cd:~,% は空になるので、前の % だけが残る
+                        v = v.replace('%', "%%cd:~,%");
+                    }
+                    if quote && has_q && !in_q {
                         out.push_str(&quoted(&v));
                     } else {
-                        wrap |= !has_q && needs_quote(&v);
+                        wrap |= !has_q && quote;
                         out.push_str(&v);
                     }
                 }
@@ -276,30 +282,90 @@ fn split_program<'a>(t: &'a str, cwd: &Path) -> (&'a str, &'a str) {
     (&t[..first], &t[first..])
 }
 
-/// あるものを返す（拡張子を省いた .exe なども）
-fn find_exe(p: &Path) -> Option<PathBuf> {
-    if p.exists() {
-        return Some(p.to_path_buf());
+/// ファイルか（ストアのアプリの別名はたどれないが、実行はできる）
+fn is_program(p: &Path) -> bool {
+    match std::fs::metadata(p) {
+        Ok(m) => m.is_file(),
+        Err(_) => std::fs::symlink_metadata(p).is_ok(),
     }
-    ["com", "exe", "bat", "cmd"].iter().map(|e| PathBuf::from(format!("{}.{}", p.display(), e))).find(|p| p.is_file())
 }
 
-/// 実行するものの場所。名前だけなら PATH から探す（今のディレクトリにある同名のものは動かさない）
-fn locate(prog: &str, cwd: &Path) -> String {
+/// 実行できるファイル。拡張子を省いた .exe なども（拡張子が無ければそちらを先に見る。npm と npm.cmd が並んでいるなど）
+fn find_program(p: &Path) -> Option<PathBuf> {
+    let with_ext = || ["com", "exe", "bat", "cmd"].iter().map(|e| PathBuf::from(format!("{}.{}", p.display(), e))).find(|p| is_program(p));
+    let itself = || is_program(p).then(|| p.to_path_buf());
+    if p.extension().is_some() { itself().or_else(with_ext) } else { with_ext().or_else(itself) }
+}
+
+/// find_program と同じだが、ディレクトリ（エクスプローラで開く）でもよい
+fn find_exe(p: &Path) -> Option<PathBuf> {
+    find_program(p).or_else(|| p.is_dir().then(|| p.to_path_buf()))
+}
+
+/// レジストリの App Paths に登録されたプログラム（chrome など）
+fn app_path(prog: &str) -> Option<PathBuf> {
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
+    let exe = if Path::new(prog).extension().is_some() { prog.to_string() } else { format!("{}.exe", prog) };
+    let key = fsutil::wz(&format!(r"Software\Microsoft\Windows\CurrentVersion\App Paths\{}", exe));
+    [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE].into_iter().find_map(|root| {
+        let mut buf = [0u16; 1024];
+        let mut size = std::mem::size_of_val(&buf) as u32;
+        let r = unsafe { RegGetValueW(root, key.as_ptr(), std::ptr::null(), RRF_RT_REG_SZ, std::ptr::null_mut(), buf.as_mut_ptr() as *mut _, &mut size) };
+        if r != 0 {
+            return None;
+        }
+        let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let p = PathBuf::from(String::from_utf16_lossy(&buf[..n]).trim().trim_matches('"'));
+        (p.is_absolute() && is_program(&p)).then_some(p)
+    })
+}
+
+/// 実行するものの場所。名前だけなら PATH と App Paths から探す。無ければ None
+/// （名前だけを ShellExecute に渡すと、今のディレクトリにある同名のものが動いてしまう）
+fn locate(prog: &str, cwd: &Path) -> Option<String> {
     if prog.contains("://") {
-        return prog.to_string();
+        return Some(prog.to_string());
     }
     if prog.contains(['\\', '/', ':']) {
         let p = fsutil::resolve(cwd, prog);
-        return disp_path(&find_exe(&p).unwrap_or(p));
+        return Some(disp_path(&find_exe(&p).unwrap_or(p)));
     }
     std::env::var_os("PATH")
         .iter()
         .flat_map(std::env::split_paths)
         .filter(|d| d.is_absolute())
-        .find_map(|d| find_exe(&d.join(prog)).filter(|p| p.is_file()))
+        .find_map(|d| find_program(&d.join(prog)))
+        .or_else(|| app_path(prog))
         .map(|p| disp_path(&p))
-        .unwrap_or_else(|| prog.to_string())
+}
+
+/// cmd.exe が引数を読むときの読み方
+#[derive(Clone, Copy, PartialEq)]
+enum Shell {
+    /// cmd.exe を通らない
+    None,
+    /// バッチファイル
+    Batch,
+    /// cmd.exe そのもの
+    Cmd,
+}
+
+fn shell_of(prog: &str) -> Shell {
+    let p = prog.trim_end_matches(['.', ' ']).to_ascii_lowercase();
+    if p.ends_with(".bat") || p.ends_with(".cmd") {
+        Shell::Batch
+    } else if p.ends_with(r"\cmd.exe") {
+        Shell::Cmd
+    } else {
+        Shell::None
+    }
+}
+
+/// cmd /c の後ろが " で始まるか。cmd はこのとき外側の " を外すので、名前を囲んだ " が効かなくなる
+fn cmd_strips_quotes(args: &str) -> bool {
+    let a = args.to_ascii_lowercase();
+    let at = ["/c", "/k", "/r"].iter().filter_map(|s| a.find(s)).min();
+    at.is_some_and(|i| a[i + 2..].trim_start().starts_with('"'))
 }
 
 /// メニューのアイコンを取り出すファイル（分からない・ネットワーク上なら None）
@@ -313,7 +379,7 @@ pub fn icon_file(template: &str, cwd: &Path) -> Option<PathBuf> {
     if prog.contains('$') {
         return None;
     }
-    Some(PathBuf::from(locate(prog, cwd))).filter(|p| p.is_absolute() && p.is_file())
+    locate(prog, cwd).map(PathBuf::from).filter(|p| p.is_absolute() && p.is_file())
 }
 
 /// 登録したコマンドを、実際に実行するもの（$TA・$M なら何回か）にする
@@ -351,20 +417,38 @@ pub fn plan(template: &str, ctx: &Ctx) -> Result<Plan, String> {
         let prog = if opts(prog_t).next().is_some() {
             disp_path(&fsutil::normalize(&ctx.cwd.join(&prog)))
         } else {
-            locate(&prog, &ctx.cwd)
+            locate(&prog, &ctx.cwd).ok_or_else(|| format!("{} が見つかりません（PATH に無いものはフルパスで登録して下さい）", prog))?
         };
+        let shell = shell_of(&prog);
+        if shell == Shell::Batch && prog.matches('%').count() > 1 {
+            return Err(format!("パスに % を含むバッチファイルは安全に実行できません: {}", prog));
+        }
         let mut args = String::new();
         for (gap, w) in words(args_t) {
             let out = if opts(w).any(|o| matches!(o, Opt::Marks(..))) {
                 // $XT.doc のような語は、語ごとファイルの数だけ並べる
-                files.iter().map(|f| ctx.word(w, Some(f))).collect::<Result<Vec<_>, _>>()?.join(" ")
+                files.iter().map(|f| ctx.word(w, Some(f), shell != Shell::None)).collect::<Result<Vec<_>, _>>()?.join(" ")
             } else {
-                ctx.word(w, None)?
+                ctx.word(w, None, shell != Shell::None)?
             };
             // $R・$K だけの語は無くなる
             if !out.is_empty() {
                 args.push_str(gap);
                 args.push_str(&out);
+            }
+        }
+        // 外側の " を外されると、名前の & から後ろが別のコマンドとして動く
+        if shell == Shell::Cmd && cmd_strips_quotes(&args) {
+            for p in parts(args_t) {
+                if let Part::Opt(o, short) = p {
+                    let files: Vec<Option<&Item>> = if matches!(o, Opt::Marks(..)) { files.iter().map(Some).collect() } else { vec![None] };
+                    for f in files {
+                        let v = ctx.value(o, short, f)?;
+                        if v.contains(['&', '^']) {
+                            return Err(format!("& や ^ を含む名前は cmd /c \"…\" に安全に渡せません（バッチファイルにして下さい）: {}", v));
+                        }
+                    }
+                }
             }
         }
         runs.push(Run { prog, args: args.trim().to_string() });
@@ -418,26 +502,26 @@ mod tests {
         assert_eq!(args("$T", &ctx(&["a&calc.txt", "b,c.txt"])), [r#""a&calc.txt" "b,c.txt""#]);
         // "." ".." はマークの代わりにしない
         let dot = Ctx { cwd: PathBuf::from(r"C:\w"), cur: Some(Item { name: "..".into(), is_dir: true }), targets: vec![] };
-        assert!(plan("x $T", &dot).is_err() && plan("x $M", &dot).is_err());
+        assert!(plan(r"C:\x $T", &dot).is_err() && plan(r"C:\x $M", &dot).is_err());
         assert_eq!(args("$F", &dot), [r"C:\"]);
-        assert!(plan("x $T $M", &c).is_err() && plan("x $XTA $T", &c).is_err(), "混ぜられない");
+        assert!(plan(r"C:\x $T $M", &c).is_err() && plan(r"C:\x $XTA $T", &c).is_err(), "混ぜられない");
         assert!(plan("  ", &c).is_err());
         assert!(asks("x $T") && !asks("x $T $R") && !asks("x $r") && asks("x $$R"));
         assert!(uses_files("x $XM") && !uses_files("x $P $D $R"));
-        assert!(plan("x $K", &c).unwrap().keep && !plan("x", &c).unwrap().keep);
+        assert!(plan(r"C:\x $K", &c).unwrap().keep && !plan(r"C:\x", &c).unwrap().keep);
     }
 
     #[test]
     fn ten_at_a_time() {
         let names: Vec<String> = (0..23).map(|i| format!("f{}", i)).collect();
         let c = ctx(&names.iter().map(String::as_str).collect::<Vec<_>>());
-        let p = plan("x $T", &c).unwrap();
+        let p = plan(r"C:\x $T", &c).unwrap();
         assert_eq!((p.runs.len(), p.dropped), (1, 13));
         assert_eq!(p.runs[0].args, names[..10].join(" "));
-        let p = plan("x $TA", &c).unwrap();
+        let p = plan(r"C:\x $TA", &c).unwrap();
         assert_eq!((p.runs.len(), p.dropped), (3, 0));
         assert_eq!(p.runs[2].args, names[20..].join(" "));
-        assert_eq!(plan("x $M", &c).unwrap().runs.len(), 23);
+        assert_eq!(plan(r"C:\x $M", &c).unwrap().runs.len(), 23);
     }
 
     #[test]
@@ -468,6 +552,68 @@ mod tests {
         assert_eq!(r.args, "/c dir");
         // 選んだファイルそのものを動かす
         assert_eq!(plan("$C /s", &here).unwrap().runs[0], Run { prog: disp_path(&d.join("run.bat")), args: "/s".into() });
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// PATH に無い名前は、今のディレクトリに同名のものがあっても動かさずエラーにする
+    #[test]
+    fn unknown_name_is_an_error() {
+        let d = std::env::temp_dir().join(format!("fdmodoki_unk{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("fdmodoki-no-such.bat"), "").unwrap();
+        std::fs::write(d.join("tool"), "").unwrap();
+        std::fs::write(d.join("tool.cmd"), "").unwrap();
+        let c = Ctx { cwd: d.clone(), cur: Some(item("a.txt")), targets: vec![] };
+        for t in ["fdmodoki-no-such $C", "fdmodoki-no-such.bat $C", "\"fdmodoki-no-such\""] {
+            assert!(plan(t, &c).unwrap_err().contains("見つかりません"), "{}", t);
+            assert_eq!(icon_file(t, &c.cwd), None);
+        }
+        // 場所を書けば、今のディレクトリのものも動かせる。拡張子を省いたら .cmd などを先に
+        assert_eq!(plan(r".\fdmodoki-no-such $C", &c).unwrap().runs[0].prog, disp_path(&d.join("fdmodoki-no-such.bat")));
+        assert_eq!(plan(r".\tool", &c).unwrap().runs[0].prog, disp_path(&d.join("tool.cmd")));
+        // アドレスはそのまま
+        assert_eq!(plan("https://example.com/ $R", &c).unwrap().runs[0].prog, "https://example.com/");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 本当にバッチファイルを動かして、名前がそのまま届くことを確かめる
+    #[test]
+    fn batch_gets_names_as_they_are() {
+        let d = std::env::temp_dir().join(format!("fdmodoki bat{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let names = ["%CD%.txt", "100%.txt", "%%OS%%.txt", "a ^b %OS%.txt", "plain.txt", "a&md hacked&.txt"];
+        let (bat, log) = (d.join("r&un.bat"), d.join("log.txt"));
+        std::fs::write(&bat, "@echo off\r\n:n\r\nif %1.==. goto e\r\n>>\"%~dp0tmp.txt\" echo %1\r\nshift\r\ngoto n\r\n:e\r\nren \"%~dp0tmp.txt\" log.txt\r\n").unwrap();
+        let c = Ctx { cwd: d.clone(), cur: Some(item("%CD%.txt")), targets: names.iter().map(|n| item(n)).collect() };
+        let run = |t: &str, c: &Ctx| {
+            let _ = std::fs::remove_file(&log);
+            let r = plan(t, c).unwrap().runs.remove(0);
+            crate::shell_execute_show(0, None, &r.prog, Some(&r.args), &d, 0 /* SW_HIDE */).unwrap();
+            for _ in 0..200 {
+                if let Ok(s) = std::fs::read_to_string(&log) {
+                    return s.lines().map(|l| l.trim().trim_matches('"').to_string()).collect::<Vec<_>>();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            panic!("終わらない: {:?}", r);
+        };
+        let cmd = |t: &str| run(t, &c);
+        let b = format!("\"{}\"", disp_path(&bat));
+        assert_eq!(cmd(&format!("{} $T", b)), names);
+        assert_eq!(cmd(&format!("{} \"$T\"", b)), names);
+        assert_eq!(cmd(&format!("{} $C \"$C\" x$C", b)), ["%CD%.txt", "%CD%.txt", "x%CD%.txt"]);
+        // cmd /c でも同じ
+        let one = Ctx { cwd: d.clone(), cur: None, targets: vec![item("a&md hacked& %OS%.txt")] };
+        assert_eq!(run("cmd /d /c echo $T >tmp.txt & ren tmp.txt log.txt", &one), ["a&md hacked& %OS%.txt"]);
+        assert!(!d.join("hacked").exists() && !d.join("hacked&").exists());
+        // 外側の " が外される書き方では、& を含む名前を渡さない
+        for t in ["cmd /c \"type $T & pause\"", "cmd /c $T", "cmd /c \"type \"$T\" & pause\""] {
+            assert!(plan(t, &one).unwrap_err().contains("安全に渡せません"), "{}", t);
+        }
+        assert!(plan("cmd /c \"type $T & pause\"", &ctx(&["a.txt"])).is_ok());
+        // exe には % をそのまま渡す
+        assert_eq!(args("$T", &ctx(&["%CD%.txt"])), ["%CD%.txt"]);
+        std::thread::sleep(std::time::Duration::from_millis(200));
         let _ = std::fs::remove_dir_all(&d);
     }
 
