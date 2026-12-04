@@ -225,7 +225,8 @@ impl Renderer {
                 let mut buf = [0u16; 64];
                 let n = GetTextFaceW(self.mdc, 64, buf.as_mut_ptr());
                 SelectObject(self.mdc, old);
-                let got = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
+                // 戻り値の長さは終端の NUL を含む（付いたままだと設定のフォント名と一致しない）
+                let got = String::from_utf16_lossy(&buf[..(n - 1).max(0) as usize]);
                 let alias = |a: &str, b: &str| {
                     let (a, b) = (norm(a), norm(b));
                     a == b
