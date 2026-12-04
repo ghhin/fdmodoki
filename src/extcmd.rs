@@ -294,34 +294,101 @@ impl Ctx {
     }
 
     /// cmd /c の後ろのコマンドを、外側の " を付ける前の形にする。
-    /// コマンドを囲む " は外し（"type $F" >out.txt のように後ろに続きがあっても）、実行ファイルの名前を囲む " は残す。
+    /// コマンドを囲む " は外し（"type $F" >out.txt のように後ろに続きがあっても）、実行ファイルの名前は " で囲む。
     /// 実行ファイルが見つからなければエラーにする（cmd に任せると、途中の空白で切った名前や、今のディレクトリの同名のものが動く）
     fn cmd_command(&self, body: &str, file: Option<&Item>) -> Result<String, String> {
         let b = body.trim();
-        if let Some(quoted) = b.strip_prefix('"') {
-            let seg_t = quoted.split('"').next().unwrap_or("");
+        let Some(quoted) = b.strip_prefix('"') else { return self.cmd_first(b, file) };
+        let seg_t = quoted.split('"').next().unwrap_or("");
+        let seg = self.raw(seg_t, file)?;
+        let path = starts_with_path(&seg);
+        if !seg.is_empty() && (path || opts(seg_t).next().is_some()) && find_program(&self.cwd.join(&seg)).is_some() {
+            return Ok(b.to_string());
+        }
+        let s = strip_command_quotes(b);
+        if path {
+            // "C:\my tool\x.exe $F" のように引数まで囲んだもの。実行ファイルの名前だけを囲み直す
+            let (p, rest) = split_program(&s, &self.cwd, true).map_err(|_| not_found(&seg))?;
+            return Ok(format!("\"{}\"{}", p, rest));
+        }
+        self.cmd_first(&s, file)
+    }
+
+    /// 最初に動くコマンドを確かめ、実行ファイルなら " で囲んだパスにする
+    fn cmd_first(&self, body: &str, file: Option<&Item>) -> Result<String, String> {
+        let b = body.trim();
+        // ( や @、前に書いたリダイレクト（>out.txt x.exe）の後ろがコマンド
+        let lead = leading(b);
+        if lead > 0 {
+            return Ok(format!("{} {}", &b[..lead], self.cmd_first(&b[lead..], file)?));
+        }
+        let first = b.split([' ', '\t']).next().unwrap_or("");
+        if first.eq_ignore_ascii_case("call") {
+            return Ok(format!("{} {}", first, self.cmd_first(&b[first.len()..], file)?));
+        }
+        if first.eq_ignore_ascii_case("start") {
+            return self.cmd_start(b, first.len(), file);
+        }
+        if let Some(q) = b.strip_prefix('"') {
+            let seg_t = q.split('"').next().unwrap_or("");
             let seg = self.raw(seg_t, file)?;
-            let path = starts_with_path(&seg);
-            if !seg.is_empty() && (path || opts(seg_t).next().is_some()) && find_program(&self.cwd.join(&seg)).is_some() {
-                return Ok(b.to_string());
+            if starts_with_path(&seg) || opts(seg_t).next().is_some() {
+                return if find_exe(&self.cwd.join(&seg)).is_some() { Ok(b.to_string()) } else { Err(not_found(&seg)) };
             }
-            let s = strip_command_quotes(b);
-            if path {
-                // "C:\my tool\x.exe $F" のように引数まで囲んだもの。実行ファイルの名前だけを囲み直す
-                let (p, rest) = split_program(&s, &self.cwd, true).map_err(|_| not_found(&seg))?;
-                return Ok(format!("\"{}\"{}", p, rest));
-            }
-            return self.cmd_command(&s, file);
+            let exists = |p: &String| !seg.is_empty() && (p.contains("://") || find_exe(Path::new(p)).is_some());
+            let p = locate(&seg, &self.cwd).filter(exists).ok_or_else(|| not_found(&seg))?;
+            return Ok(format!("\"{}\"{}", p.replace('$', "$$"), q.get(seg_t.len() + 1..).unwrap_or("")));
+        }
+        if starts_with_path(b) && !(first.len() == 2 && first.ends_with(':')) {
+            let (head, tail) = b.split_at(command_end(b));
+            let (p, rest) = split_program(head, &self.cwd, false)?;
+            let raw = self.raw(p, file)?;
+            find_exe(&self.cwd.join(&raw)).ok_or_else(|| not_found(&raw))?;
+            let gap = if head.ends_with([' ', '\t']) { " " } else { "" };
+            return Ok(format!("\"{}\"{}{}{}", p, rest, gap, tail));
         }
         let end = b.find(|c: char| c.is_whitespace() || "<>&|()\"$/,;=".contains(c)).unwrap_or(b.len());
-        let name = b[..end].trim_start_matches('@');
+        let name = &b[..end];
         let low = name.to_ascii_lowercase();
         if name.is_empty() || name.contains(['\\', ':']) || BUILTIN.contains(&low.trim_end_matches('.')) || low.starts_with("echo.") {
             return Ok(b.to_string());
         }
         // 名前だけのものは PATH から（cmd は今のディレクトリを先に探してしまう）
-        let p = on_path(name).ok_or_else(|| not_found(name))?;
-        Ok(format!("\"{}\"{}", disp_path(&p).replace('$', "$$"), &b[end..]))
+        let p = locate(name, &self.cwd).ok_or_else(|| not_found(name))?;
+        Ok(format!("\"{}\"{}", p.replace('$', "$$"), &b[end..]))
+    }
+
+    /// start ["題名"] [/オプション] コマンド
+    fn cmd_start(&self, b: &str, mut at: usize, file: Option<&Item>) -> Result<String, String> {
+        let (mut titled, mut dir, mut moved) = (false, false, false);
+        for (gap, w) in words(&b[at..]) {
+            let title = !titled && !dir && w.starts_with('"');
+            if !(title || dir || w.starts_with('/')) {
+                break;
+            }
+            titled |= title;
+            dir = !dir && w.eq_ignore_ascii_case("/d");
+            moved |= w.to_ascii_lowercase().starts_with("/d");
+            at += gap.len() + w.len();
+        }
+        let (head, rest) = b.split_at(at);
+        // アドレスは関連付けで開く
+        if rest.trim().is_empty() || rest.split_whitespace().next().is_some_and(|w| w.contains("://")) {
+            return Ok(b.to_string());
+        }
+        let mut cmd = self.cmd_first(rest, file)?;
+        // 題名が無いと、" で囲んだ実行ファイルの名前が題名として読まれる
+        let title = if titled { "" } else { " \"\"" };
+        // start はバッチファイルを cmd /k "x.bat" "a b.txt" の形で動かし、そこで外側の " が外れて途中の空白で切れる。
+        // call を付けると " で始まらないので外れない
+        let (gap, word) = words(&cmd).first().map_or((0, ""), |w| (w.0.len(), w.1));
+        let prog = find_program(&self.cwd.join(self.raw(&word.replace('"', ""), file)?));
+        // /d で移った先の同名のものではなく、確かめたものを動かす
+        if let (true, Some(p)) = (moved, &prog) {
+            cmd = format!("\"{}\"{}", disp_path(p).replace('$', "$$"), &cmd[gap + word.len()..]);
+        }
+        let call = if prog.is_some_and(|p| shell_of(&disp_path(&p)) == Shell::Batch) { "call " } else { "" };
+        Ok(format!("{}{}{} {}{}", &head[..5], title, &head[5..], call, cmd))
     }
     /// " を付けずに展開する
     fn raw(&self, t: &str, file: Option<&Item>) -> Result<String, String> {
@@ -410,8 +477,9 @@ fn split_program<'a>(t: &'a str, cwd: &Path, strict: bool) -> Result<(&'a str, &
         if let Some(&e) = found {
             return Ok((t[..e].trim_end(), &t[e..]));
         }
-        if first < limit && continues_path(&t[first..limit]) {
-            return Err(not_found(&t[..limit]));
+        let until = t[first..].find(['$', '"']).map_or(t.len(), |i| first + i);
+        if continues_path(&t[first..until]) && !(limit < first && has_exe_ext(&t[..first])) {
+            return Err(not_found(&t[..until]));
         }
     }
     if strict {
@@ -545,6 +613,45 @@ fn strip_command_quotes(b: &str) -> String {
         return b[1..].to_string();
     }
     format!("{}{}", &b[1..last], &b[last + 1..])
+}
+
+/// コマンドの前に書ける ( と @ とリダイレクト（>out.txt、2>&1 など）の長さ。無ければ 0
+fn leading(b: &str) -> usize {
+    if b.starts_with(['(', '@']) {
+        return 1;
+    }
+    let r = b.trim_start_matches(|c: char| c.is_ascii_digit());
+    if !r.starts_with(['<', '>']) || b.len() - r.len() > 1 {
+        return 0;
+    }
+    let r = r.trim_start_matches(['<', '>']).trim_start();
+    if let Some(n) = r.strip_prefix('&') {
+        return b.len() - n.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+    }
+    b.len() - r.len() + command_word_end(r, true)
+}
+
+/// 1 つ目のコマンドの終わり（" の外の & | < > と、対応する ( の無い )）
+fn command_end(b: &str) -> usize {
+    command_word_end(b, false)
+}
+
+fn command_word_end(b: &str, word: bool) -> usize {
+    let (mut q, mut depth) = (false, 0);
+    b.find(|c: char| {
+        q ^= c == '"';
+        if q {
+            return false;
+        }
+        match c {
+            '(' => depth += 1,
+            ')' if depth == 0 => return true,
+            ')' => depth -= 1,
+            _ => {}
+        }
+        matches!(c, '&' | '|' | '<' | '>') || (word && matches!(c, ' ' | '\t'))
+    })
+    .unwrap_or(b.len())
 }
 
 /// コマンドの中でもう一度 cmd に読ませるもの（名前の特別な文字が、そこでまた解釈される）
@@ -753,6 +860,21 @@ mod tests {
                     format!("cmd /d /c \"{}\" >out.txt $R", p),
                     format!("cmd /d /c \"{} $C\" $R", p),
                     format!("cmd /d /c \"\"{}\" \"$C\"\" $R", p),
+                    format!("cmd /d /c {} $C $R", p),
+                    format!("cmd /d /c {} $R", p),
+                    format!("cmd /d /c {}>out.txt $R", p),
+                    format!("cmd /d /c {} & echo $C $R", p),
+                    format!("cmd /d /c @{} $C $R", p),
+                    format!("cmd /d /c ({} $C) $R", p),
+                    format!("cmd /d /c ({}) $R", p),
+                    format!("cmd /d /c >\"o 1.txt\" 2>&1 {} $C $R", p),
+                    format!("cmd /d /c \"<$F {} $C\" $R", p),
+                    format!("cmd /d /c call {} $C $R", p),
+                    format!("cmd /d /c \"call {} $C\" $R", p),
+                    format!("cmd /d /c call \"{}\" $C $R", p),
+                    format!("cmd /d /c start {} $C $R", p),
+                    format!("cmd /d /c start \"t\" /d C:\\ /wait {} $C $R", p),
+                    format!("cmd /d /c start \"\" \"{}\" $C $R", p),
                     format!("{} $C $R", p),
                 ] {
                     assert!(plan(&t, &c).is_err_and(|e| e.contains("見つかりません")), "{}: {:?}", t, plan(&t, &c));
@@ -761,7 +883,8 @@ mod tests {
                 assert!(plan(&format!("\"{}\" $C", p), &c).unwrap().runs[0].prog.contains("my tool"));
             }
         }
-        for t in [r#"cmd /c ".\my tool\missing" $C"#, r#"cmd /c "my tool.cmd" $C"#, "cmd /c fdmodoki-no-such $C", "cmd /c \"fdmodoki-no-such $C\" $R", "cmd /c my tool $R"] {
+        for t in [r#"cmd /c ".\my tool\missing" $C"#, r#"cmd /c "my tool.cmd" $C"#, "cmd /c fdmodoki-no-such $C", "cmd /c \"fdmodoki-no-such $C\" $R", "cmd /c my tool $R",
+            "cmd /c call my tool $C", "cmd /c start my $C", "cmd /c >out.txt fdmodoki-no-such $C", r"cmd /c $P\my tool\missing.cmd $C", r"$P\my tool\missing.cmd $C", r"cmd /c .\none.cmd $C"] {
             assert!(plan(t, &c).is_err_and(|e| e.contains("見つかりません")), "{}: {:?}", t, plan(t, &c));
         }
         // あるものは動く
@@ -772,6 +895,16 @@ mod tests {
         assert_eq!(a(r#"cmd /c "cd\ & dir/b $C""#), r#"/s /c "cd\ & dir/b a.txt""#);
         let f = a("cmd /c findstr/i x $C").to_lowercase();
         assert!(f.contains(r#"\system32\findstr.exe"/i x a.txt"#), "今のディレクトリの findstr.cmd ではない: {}", f);
+        assert_eq!(a(r"cmd /c .\my tool\run.cmd $C >o.txt"), r#"/s /c "".\my tool\run.cmd" a.txt >o.txt""#);
+        assert_eq!(a(r"cmd /c .\my release $C"), r#"/s /c "".\my" release a.txt""#);
+        assert_eq!(a(r"cmd /c (.\my $C) & d:"), r#"/s /c "( ".\my" a.txt) & d:""#);
+        assert_eq!(a(r"cmd /c $P\my.cmd sub\x"), format!(r#"/s /c ""{}\my.cmd" sub\x""#, abs));
+        assert_eq!(a(r"cmd /c >o.txt 2>&1 call .\my $C"), r#"/s /c ">o.txt 2>&1 call ".\my" a.txt""#);
+        assert_eq!(a(r"cmd /c start /wait .\my tool\run.cmd $C"), r#"/s /c "start "" /wait call ".\my tool\run.cmd" a.txt""#);
+        assert_eq!(a(r"cmd /c start /d C:\ .\my tool\run.cmd $C").replace(r"\.\", r"\"), format!(r#"/s /c "start "" /d C:\ call "{}\my tool\run.cmd" a.txt""#, abs));
+        assert_eq!(a(r#"cmd /c start "" $F"#), format!(r#"/s /c "start "" {}\a.txt""#, abs));
+        assert_eq!(a("cmd /c start https://example.com/ $R"), r#"/s /c "start https://example.com/""#);
+        assert_eq!(a("cmd /c d: & dir $R"), r#"/s /c "d: & dir""#);
         let r = plan(r".\my release $C", &c).unwrap().runs.remove(0);
         assert_eq!((r.prog, r.args), (disp_path(&d.join("my.cmd")), "release a.txt".into()));
         let _ = std::fs::remove_dir_all(&d);
@@ -839,6 +972,22 @@ mod tests {
             assert!(plan(t, &here).unwrap_err().contains("安全に渡せません"), "{}", t);
         }
         assert_eq!(run(&format!("cmd /d /c {}>nul $T", b), &here), [name]);
+        // 組み立て直したものが本当に動く
+        // start は cmd /k で動かすので、exit で終わらせないと見えない cmd が残る
+        std::fs::write(d.join("my run.bat"), std::fs::read_to_string(&bat).unwrap() + "exit\r\n").unwrap();
+        let plain = Ctx { cwd: d.clone(), cur: Some(item("a b.txt")), targets: vec![] };
+        for t in [
+            r".\my run.bat $C",
+            r"cmd /d /c .\my run.bat $C",
+            r"cmd /d /c (.\my run.bat $C)",
+            r"cmd /d /c >nul 2>&1 call .\my run.bat $C",
+            r#"cmd /d /c "call ".\my run.bat" $C""#,
+            r#"cmd /d /c ".\my run.bat $C" >nul"#,
+            r"cmd /d /c start /b /wait .\my run.bat $C",
+            r#"cmd /d /c start "t" /b /wait "$P\my run.bat" $C"#,
+        ] {
+            assert_eq!(run(&format!("{} $R", t), &plain), ["a b.txt"], "{}", t);
+        }
         let b_run = Ctx { cwd: d.clone(), cur: Some(item("r&un.bat")), targets: vec![] };
         for (t, want) in [("cmd /c $F", true), ("cmd /c \"$F\"", true), ("cmd /c \"$P\\$C\"", true)] {
             let a = plan(t, &b_run).unwrap().runs.remove(0).args;
@@ -846,7 +995,7 @@ mod tests {
         }
         assert!(!d.join("hacked").exists() && !d.join("hacked&").exists());
         // 遅延展開・もう一度読まれる書き方では、特別な文字を含む名前を渡さない
-        for t in ["cmd /v:on /c echo $C", "cmd /V /c \"echo $C\"", "cmd /v:off /v:on /c echo $T", "cmd /c call x.bat $C", "cmd /c \"cmd /c echo $C\""] {
+        for t in ["cmd /v:on /c echo $C", "cmd /V /c \"echo $C\"", "cmd /v:off /v:on /c echo $T", "cmd /c call echo $C", "cmd /c \"cmd /c echo $C\""] {
             assert!(plan(t, &here).unwrap_err().contains("安全に渡せません"), "{}", t);
             assert!(plan(t, &ctx(&["Mark 01.dat"])).is_ok(), "{}", t);
         }
