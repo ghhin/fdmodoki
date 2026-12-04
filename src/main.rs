@@ -91,11 +91,17 @@ thread_local! {
 /// $K で起動したプログラム。ウィンドウは起動してしばらく後に出るので、その間だけ見張る
 struct Front {
     prog: String,
-    /// 起動した時刻（FILETIME）。これより後に始まったプロセスは、起動したプログラムかその子とみなす
-    since: u64,
+    /// 起動したプロセス（$TA・$M なら全部）
+    roots: Vec<Root>,
     until: std::time::Instant,
 }
 
+/// 起動したプロセス。ハンドルを持っている間は、終わっても同じ PID が使い回されない
+struct Root {
+    pid: u32,
+    start: u64,
+    _handle: std::os::windows::io::OwnedHandle,
+}
 fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
     STATE.with(|s| s.try_borrow_mut().ok().and_then(|mut s| s.as_mut().map(f)))
 }
@@ -148,6 +154,11 @@ fn shell_execute_show(hwnd: isize, verb: Option<&str>, file: &str, params: Optio
             show,
         )
     } as isize;
+    shell_result(r)
+}
+
+/// ShellExecute の結果（32 より大きければ成功）
+fn shell_result(r: isize) -> Result<(), String> {
     if r > 32 {
         Ok(())
     } else {
@@ -159,31 +170,60 @@ fn shell_execute_show(hwnd: isize, verb: Option<&str>, file: &str, params: Optio
         })
     }
 }
-
 /// 外部コマンドを起動する。keep なら起動後も fdmodoki を前に出しておく
 pub fn run_external(hwnd: isize, prog: &str, args: &str, dir: &Path, keep: bool) -> Result<(), String> {
-    let mut now: FILETIME = unsafe { std::mem::zeroed() };
-    unsafe { windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime(&mut now) };
     let before = FRONT.with(|f| f.borrow_mut().take());
-    shell_execute_show(hwnd, None, prog, Some(args).filter(|a| !a.is_empty()), dir, if keep { SW_SHOWNOACTIVATE } else { SW_SHOWNORMAL })?;
-    if keep {
-        switch_keys(); // 起動する前に押されたものは数えない
-        // $TA・$M で続けて起動するときは、最初に起動したものから見張る
-        let since = before.map_or(filetime(&now), |b| b.since);
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        FRONT.with(|f| *f.borrow_mut() = Some(Front { prog: prog.to_string(), since, until }));
-        unsafe {
-            SetForegroundWindow(hwnd as HWND);
-            SetTimer(hwnd as HWND, TIMER_FRONT, 30, None);
-        }
+    if !keep {
+        return shell_execute_show(hwnd, None, prog, Some(args).filter(|a| !a.is_empty()), dir, SW_SHOWNORMAL);
+    }
+    let root = shell_execute_process(hwnd, prog, args, dir, SW_SHOWNOACTIVATE)?;
+    switch_keys(); // 起動する前に押されたものは数えない
+    // $TA・$M で続けて起動するときは、前に起動したものも見張る
+    let mut roots = before.map_or(Vec::new(), |b| b.roots);
+    roots.extend(root);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    FRONT.with(|f| *f.borrow_mut() = Some(Front { prog: prog.to_string(), roots, until }));
+    unsafe {
+        SetForegroundWindow(hwnd as HWND);
+        SetTimer(hwnd as HWND, TIMER_FRONT, 30, None);
     }
     Ok(())
 }
 
-fn filetime(t: &FILETIME) -> u64 {
-    (t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64
+/// 起動して、そのプロセスを返す（すでに動いているものに渡されて、新しいプロセスができなければ None）
+fn shell_execute_process(hwnd: isize, prog: &str, args: &str, dir: &Path, show: SHOW_WINDOW_CMD) -> Result<Option<Root>, String> {
+    use std::os::windows::io::FromRawHandle;
+    use windows_sys::Win32::System::Threading::GetProcessId;
+    use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
+    let (f, p, d) = (wz(prog), wz(args), wz(&fsutil::disp_path(dir)));
+    unsafe {
+        let mut info: SHELLEXECUTEINFOW = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+        info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
+        info.hwnd = hwnd as HWND;
+        info.lpFile = f.as_ptr();
+        info.lpParameters = p.as_ptr();
+        info.lpDirectory = d.as_ptr();
+        info.nShow = show;
+        if ShellExecuteExW(&mut info) == 0 {
+            shell_result((info.hInstApp as isize).min(32))?;
+        }
+        if info.hProcess.is_null() {
+            return Ok(None);
+        }
+        let handle = std::os::windows::io::OwnedHandle::from_raw_handle(info.hProcess as _);
+        Ok(start_time(info.hProcess).map(|start| Root { pid: GetProcessId(info.hProcess), start, _handle: handle }))
+    }
 }
-
+/// プロセスが始まった時刻
+fn start_time(h: HANDLE) -> Option<u64> {
+    unsafe {
+        let mut t: [FILETIME; 4] = std::mem::zeroed();
+        let [start, exit, kernel, user] = &mut t;
+        let ok = windows_sys::Win32::System::Threading::GetProcessTimes(h, start, exit, kernel, user) != 0;
+        ok.then_some((start.dwHighDateTime as u64) << 32 | start.dwLowDateTime as u64)
+    }
+}
 /// $K で起動したプログラムが前に出ていたら、fdmodoki を前に戻す。見張り終えたら false
 fn keep_front(hwnd: HWND) -> bool {
     use std::time::{Duration, Instant};
@@ -225,26 +265,70 @@ fn switch_keys() -> bool {
     [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_TAB, VK_LWIN, VK_RWIN].iter().fold(false, |p, &k| p | (unsafe { GetAsyncKeyState(k as i32) } != 0))
 }
 
-/// 起動したプログラムのプロセスか（すでに動いていた同じプログラムが代わりに前に出るものもある）
+/// 起動したプロセスかその子か、同じプログラムか（すでに動いていたものが代わりに前に出ることもある）
 fn started_by(pid: u32, w: &Front) -> bool {
+    if w.roots.iter().any(|r| r.pid == pid) {
+        return true;
+    }
+    let Some((start, image)) = process_info(pid) else { return false };
+    // cmd は別のことに使われているものもあるので、同じプログラムというだけでは対象にしない
+    let image = image.to_lowercase();
+    if image == w.prog.to_lowercase() && !image.ends_with("\\cmd.exe") {
+        return true;
+    }
+    let parents = parent_pids();
+    let (mut p, mut born) = (pid, start);
+    for _ in 0..32 {
+        let Some(&parent) = parents.get(&p) else { return false };
+        if let Some(r) = w.roots.iter().find(|r| r.pid == parent) {
+            return born >= r.start;
+        }
+        // 親が終わった後に同じ PID が使い回されていれば、そのプロセスのほうが新しい
+        match process_info(parent) {
+            Some((t, _)) if t <= born => (p, born) = (parent, t),
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// プロセスが始まった時刻と、実行ファイルのパス
+fn process_info(pid: u32) -> Option<(u64, String)> {
     use windows_sys::Win32::System::Threading::*;
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if h.is_null() {
-            return false;
+            return None;
         }
-        let mut t: [FILETIME; 4] = std::mem::zeroed();
-        let [start, exit, kernel, user] = &mut t;
-        let newer = GetProcessTimes(h, start, exit, kernel, user) != 0 && filetime(start) >= w.since;
+        let start = start_time(h);
         let mut buf = [0u16; 1024];
         let mut n = buf.len() as u32;
-        let same = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut n) != 0
-            && String::from_utf16_lossy(&buf[..n as usize]).to_lowercase() == w.prog.to_lowercase();
+        let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut n) != 0;
         CloseHandle(h);
-        newer || same
+        Some((start?, if ok { String::from_utf16_lossy(&buf[..n as usize]) } else { String::new() }))
     }
 }
 
+/// 動いているプロセスの PID → 親の PID
+fn parent_pids() -> std::collections::HashMap<u32, u32> {
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
+    let mut map = std::collections::HashMap::new();
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE {
+            return map;
+        }
+        let mut e: PROCESSENTRY32W = std::mem::zeroed();
+        e.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut more = Process32FirstW(snap, &mut e);
+        while more != 0 {
+            map.insert(e.th32ProcessID, e.th32ParentProcessID);
+            more = Process32NextW(snap, &mut e);
+        }
+        CloseHandle(snap);
+    }
+    map
+}
 /// ファイルに入っている小さいアイコン（無ければ 0）
 pub fn file_icon(p: &Path) -> isize {
     let w = wz(&fsutil::disp_path(p));
@@ -1127,6 +1211,48 @@ mod tests {
 
     fn rc(l: i32, t: i32, r: i32, b: i32) -> RECT {
         RECT { left: l, top: t, right: r, bottom: b }
+    }
+
+    /// $K で見張るのは起動したプロセスとその子だけ（ウィンドウは出さない）
+    #[test]
+    fn keep_front_watches_only_what_was_started() {
+        use std::os::windows::process::CommandExt;
+        let sys = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+        let (cmd, ping) = (fsutil::disp_path(&sys.join("cmd.exe")), fsutil::disp_path(&sys.join("PING.EXE")));
+        let front = |prog: &str, root: Option<Root>| Front { prog: prog.into(), roots: root.into_iter().collect(), until: std::time::Instant::now() };
+        let start = |args: &str| shell_execute_process(0, &cmd, args, &sys, SW_HIDE).unwrap().unwrap();
+        let child = |pid: u32| {
+            for _ in 0..200 {
+                let found = parent_pids().into_iter().find(|&(p, parent)| parent == pid && process_info(p).is_some_and(|i| i.1.eq_ignore_ascii_case(&ping)));
+                if let Some((p, _)) = found {
+                    return p;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            panic!("子が見つからない");
+        };
+        let w = front(&cmd, Some(start("/d /c ping -n 6 127.0.0.1")));
+        let root = w.roots[0].pid;
+        let kid = child(root);
+        assert!(started_by(root, &w) && started_by(kid, &w));
+        // 後から始まっても、関係のないものは対象にしない（同じ cmd でも）
+        let mut other = std::process::Command::new(&cmd).args(["/d", "/c", "ping -n 6 127.0.0.1 >nul"]).creation_flags(0x0800_0000).spawn().unwrap();
+        let other_kid = child(other.id());
+        assert!(!started_by(other.id(), &w) && !started_by(other_kid, &w) && !started_by(std::process::id(), &w));
+        // 起動した cmd が先に終わっても、その子と分かる
+        let w = front(&cmd, Some(start("/d /c start \"\" /b ping -n 6 127.0.0.1")));
+        let kid2 = child(w.roots[0].pid);
+        for _ in 0..100 {
+            if !parent_pids().contains_key(&w.roots[0].pid) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(started_by(kid2, &w) && !started_by(kid, &w) && !started_by(other_kid, &w));
+        // すでに動いていた同じプログラム
+        assert!(started_by(kid, &front(&ping.to_uppercase(), None)) && !started_by(root, &front(&cmd, None)));
+        assert!(shell_execute_process(0, "x:\\no such.exe", "", &sys, SW_HIDE).is_err());
+        let _ = other.wait();
     }
 
     #[test]
