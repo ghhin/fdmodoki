@@ -1,7 +1,8 @@
 [package]
 name = "fdmodoki"
-version = "0.1.12"
+version = "0.1.13"
 edition = "2021"
+license = "MIT"
 rust-version = "1.95"
 description = "WinFD-like keyboard-driven file manager for modern Windows"
 
