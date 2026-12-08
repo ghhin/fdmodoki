@@ -1281,6 +1281,8 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
+        // 子ができてから間の cmd が終わるまでに見回らなかったこともあるので、もう一度見回る（本体ではタイマーで続けて見回る）
+        w.find_children();
         assert!(started_by(orphan.expect("間の cmd が終わり、その子が残る"), &w));
         assert!(!started_by(other_kid, &w) && !started_by(std::process::id(), &w));
         // すでに動いていた同じプログラム
