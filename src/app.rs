@@ -179,6 +179,8 @@ pub struct App {
     nav_hist: bool,
     /// 行ったことのあるディレクトリ（古い順・重複なし）。L の ↑↓ で使い、終了時に保存する
     visited: Vec<String>,
+    /// この起動中に行ったディレクトリと、コピー・移動・解凍で入力した行き先（使った順）
+    dest_recent: Vec<String>,
     /// ビューアで検索した文字列（古い順。search_history.txt に保存）
     search_hist: Vec<String>,
     /// まだファイルに保存できていない検索語（古い順）
@@ -260,6 +262,7 @@ impl App {
             fwd: Vec::new(),
             nav_hist: false,
             visited: Vec::new(),
+            dest_recent: Vec::new(),
             search_hist: Vec::new(),
             new_searches: Vec::new(),
             new_visits: Vec::new(),
@@ -429,12 +432,22 @@ impl App {
     /// 移動履歴に入れる（同じ場所は古い方を消して一番新しく）
     fn remember_dir(&mut self, dir: &Path) {
         let d = disp_path(dir);
+        self.remember_dest(&d);
         for list in [&mut self.visited, &mut self.new_visits] {
             list.retain(|v| !v.eq_ignore_ascii_case(&d));
             list.push(d.clone());
             if list.len() > 1000 {
                 list.remove(0);
             }
+        }
+    }
+
+    fn remember_dest(&mut self, d: &str) {
+        let same = |v: &String| v.trim_end_matches('\\').eq_ignore_ascii_case(d.trim_end_matches('\\'));
+        self.dest_recent.retain(|v| !same(v));
+        self.dest_recent.push(d.to_string());
+        if self.dest_recent.len() > 1000 {
+            self.dest_recent.remove(0);
         }
     }
 
@@ -887,26 +900,31 @@ impl App {
             let here = disp_path(&self.cwd);
             return self.visited.iter().filter(|v| !v.eq_ignore_ascii_case(&here)).cloned().collect();
         }
-        let mut list = self.history.get(&h).cloned().unwrap_or_default();
-        // コピー・移動・解凍先の ↑↓ は、入力した行き先（新しい方）の前に行ったことのあるディレクトリも出す
+        // コピー・移動・解凍先の ↑↓ は、この起動中に行ったディレクトリと入力した行き先を使った順に。
+        // その前に、前回までに行ったディレクトリ
         if h == Hist::Dest {
             let here = disp_path(&self.cwd);
-            let mut dirs: Vec<String> = self
+            let same = |a: &String, b: &String| a.trim_end_matches('\\').eq_ignore_ascii_case(b.trim_end_matches('\\'));
+            let recent = &self.dest_recent;
+            return self
                 .visited
                 .iter()
-                .filter(|v| !v.eq_ignore_ascii_case(&here) && !list.iter().any(|d| d.trim_end_matches('\\').eq_ignore_ascii_case(v.trim_end_matches('\\'))))
+                .filter(|v| !recent.iter().any(|r| same(r, v)))
+                .chain(recent)
+                .filter(|v| !same(v, &here))
                 .cloned()
                 .collect();
-            dirs.append(&mut list);
-            list = dirs;
         }
-        list
+        self.history.get(&h).cloned().unwrap_or_default()
     }
 
     fn push_hist(&mut self, h: Hist, s: &str) {
         // ディレクトリは移動したときに覚える（打った文字は .. のような相対のこともある）
         if s.trim().is_empty() || h == Hist::Dir {
             return;
+        }
+        if h == Hist::Dest {
+            return self.remember_dest(s);
         }
         let v = self.history.entry(h).or_default();
         v.retain(|x| x != s);
@@ -5263,6 +5281,18 @@ mod tests {
         press(&mut app, VK_UP, false, false, None);
         let Some(Modal::Input { edit, .. }) = &app.modal else { panic!() };
         assert_eq!(edit.text(), disp_path(&sub));
+        typed(&mut app, "\x1b");
+        // 行き先を入力した後に移ったディレクトリは、その行き先より新しい（クイックアクセスで飛んだ後の M ↑ で前の場所）
+        app.push_hist(Hist::Dest, r"X:\dest");
+        app.go(sub.clone(), None);
+        app.go(root.clone(), None);
+        goto(&mut app, "a.txt");
+        key(&mut app, 'm');
+        for want in [disp_path(&sub), r"X:\dest".to_string()] {
+            press(&mut app, VK_UP, false, false, None);
+            let Some(Modal::Input { edit, .. }) = &app.modal else { panic!() };
+            assert_eq!(edit.text(), want);
+        }
     }
 
     #[test]
