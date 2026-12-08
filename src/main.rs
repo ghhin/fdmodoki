@@ -1,5 +1,6 @@
 //! fdmodoki — WinFD 風キーボード操作ファイラ
-#![windows_subsystem = "windows"]
+// テストの exe は端末に経過を出せるようコンソールのままにする
+#![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod app;
 mod background;
