@@ -185,7 +185,7 @@ pub struct App {
     search_hist: Vec<String>,
     /// まだファイルに保存できていない検索語（古い順）
     new_searches: Vec<String>,
-    /// X で実行したものと、外部コマンドで実行したコマンドライン（古い順。execution_history.txt に保存）
+    /// H・X で実行したものと、外部コマンドで実行したコマンドライン（古い順。execution_history.txt に保存）
     exec_hist: Vec<String>,
     /// まだファイルに保存できていない実行の履歴（古い順）
     new_execs: Vec<String>,
@@ -891,7 +891,8 @@ impl App {
             let same = |a: &String, b: &String| a.trim_end_matches('\\').eq_ignore_ascii_case(b.trim_end_matches('\\'));
             return self.visited.iter().filter(|v| !same(v, &here)).cloned().collect();
         }
-        if h == Hist::Exec {
+        // H と X は同じ実行の履歴（WinFD と同じ）
+        if matches!(h, Hist::Exec | Hist::Command) {
             return self.exec_hist.clone();
         }
         self.history.get(&h).cloned().unwrap_or_default()
@@ -905,7 +906,7 @@ impl App {
         if h == Hist::Dest {
             return self.remember_dir(&fsutil::normalize(Path::new(s)));
         }
-        if h == Hist::Exec {
+        if matches!(h, Hist::Exec | Hist::Command) {
             return self.remember_exec(s);
         }
         let v = self.history.entry(h).or_default();
@@ -4293,8 +4294,15 @@ mod tests {
         assert_eq!(crate::config::load_history(&p).unwrap(), ["X:\\gv.exe a.txt", "X:\\gv.exe b.txt", "X:\\gv.exe a.txt c.md", want.as_str()]);
         app.push_hist(Hist::Exec, "notepad \"a b.txt\"");
         assert_eq!(crate::config::load_history(&p).unwrap().last().map(String::as_str), Some("notepad \"a b.txt\""));
+        app.push_hist(Hist::Command, "dir /w");
+        key(&mut app, 'h');
+        press(&mut app, VK_UP, false, false, None);
+        let Some(Modal::Input { edit, .. }) = &app.modal else { panic!() };
+        assert_eq!(edit.text(), "dir /w", "H と X は同じ履歴");
+        key(&mut app, '\x1b');
+        assert_eq!(crate::config::load_history(&p).unwrap().last().map(String::as_str), Some("dir /w"));
         key(&mut app, 'x');
-        for w in ["notepad \"a b.txt\"", want.as_str()] {
+        for w in ["dir /w", "notepad \"a b.txt\"", want.as_str()] {
             press(&mut app, VK_UP, false, false, None);
             let Some(Modal::Input { edit, .. }) = &app.modal else { panic!() };
             assert_eq!(edit.text(), w);
