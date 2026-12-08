@@ -2823,6 +2823,8 @@ impl App {
                 let p = fsutil::resolve(&self.cwd, name);
                 match std::fs::create_dir_all(&p) {
                     Ok(()) => {
+                        // 作ったディレクトリへコピー・移動することが多いので、行き先の ↑ に出す
+                        self.remember_dest(&disp_path(&fsutil::normalize(&p)));
                         // 作成したものがカレント直下ならカーソルを合わせる
                         let sel = if fsutil::parent_of(&p).as_deref() == Some(self.cwd.as_path()) {
                             p.file_name().map(|n| n.to_os_string())
@@ -5289,6 +5291,17 @@ mod tests {
         goto(&mut app, "a.txt");
         key(&mut app, 'm');
         for want in [disp_path(&sub), r"X:\dest".to_string()] {
+            press(&mut app, VK_UP, false, false, None);
+            let Some(Modal::Input { edit, .. }) = &app.modal else { panic!() };
+            assert_eq!(edit.text(), want);
+        }
+        typed(&mut app, "\x1b");
+        // K で作ったディレクトリも、使ったものとして先に出る
+        key(&mut app, 'k');
+        typed(&mut app, "made\r");
+        goto(&mut app, "a.txt");
+        key(&mut app, 'm');
+        for want in [disp_path(&root.join("made")), disp_path(&sub)] {
             press(&mut app, VK_UP, false, false, None);
             let Some(Modal::Input { edit, .. }) = &app.modal else { panic!() };
             assert_eq!(edit.text(), want);
