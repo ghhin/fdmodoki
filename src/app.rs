@@ -2599,7 +2599,8 @@ impl App {
                 },
                 EditResult::Enter => {
                     let text = edit.text();
-                    if !matches!(purpose, InputPurpose::AttrDate { .. } | InputPurpose::QuickAdd(_) | InputPurpose::ExtName { .. } | InputPurpose::ExtCommand { .. }) {
+                    // コピー先は入力のままでは相対パスが解決されていないので、start_job で解決済みの行き先を入れる
+                    if hist != Hist::Dest && !matches!(purpose, InputPurpose::AttrDate { .. } | InputPurpose::QuickAdd(_) | InputPurpose::ExtName { .. } | InputPurpose::ExtCommand { .. }) {
                         self.push_hist(hist, &text);
                     }
                     self.input_done(purpose, text);
@@ -5358,6 +5359,17 @@ mod tests {
         press(&mut app, VK_UP, false, false, None);
         let Some(Modal::Input { edit, .. }) = &app.modal else { panic!() };
         assert_eq!(edit.text(), disp_path(&root.join("made")));
+        typed(&mut app, "\x1b");
+        // 相対パスで入力した行き先は、今いる場所から解決した場所だけが入る（"\sub" は入らない）
+        goto(&mut app, "a.txt");
+        key(&mut app, 'c');
+        typed(&mut app, "sub\r");
+        wait_job(&mut app);
+        let h = app.hist(Hist::Dest);
+        assert!(!h.iter().any(|d| d.eq_ignore_ascii_case(r"\sub")), "{h:?}");
+        let saved = { app.save_history(); crate::config::load_history(&crate::config::history_path(&app.cfg_path)).unwrap() };
+        assert_eq!(saved.last().map(String::as_str), Some(disp_path(&sub).as_str()));
+        assert!(!saved.iter().any(|d| d.eq_ignore_ascii_case(r"\sub")));
     }
 
     #[test]
