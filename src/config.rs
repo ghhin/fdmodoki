@@ -294,6 +294,11 @@ pub fn search_history_path(cfg_path: &Path) -> PathBuf {
     cfg_path.with_file_name("search_history.txt")
 }
 
+/// X の実行と外部コマンドの履歴（1 行に 1 つ、古い順）
+pub fn exec_history_path(cfg_path: &Path) -> PathBuf {
+    cfg_path.with_file_name("execution_history.txt")
+}
+
 /// 無ければ空。読めないとき（他のアプリが押さえているなど）は Err
 /// （空として扱って保存すると、それまでの履歴を消してしまう）
 pub fn load_history(p: &Path) -> std::io::Result<Vec<String>> {

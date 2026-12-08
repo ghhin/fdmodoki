@@ -26,6 +26,8 @@ enum Hist {
     Exec,
     Name,
     ExtArg,
+    /// 外部コマンドの登録（履歴に入れない）
+    ExtCommand,
 }
 
 enum InputPurpose {
@@ -179,12 +181,14 @@ pub struct App {
     nav_hist: bool,
     /// 行ったことのあるディレクトリ（古い順・重複なし）。L の ↑↓ で使い、終了時に保存する
     visited: Vec<String>,
-    /// この起動中に行ったディレクトリと、コピー・移動・解凍で入力した行き先（使った順）
-    dest_recent: Vec<String>,
     /// ビューアで検索した文字列（古い順。search_history.txt に保存）
     search_hist: Vec<String>,
     /// まだファイルに保存できていない検索語（古い順）
     new_searches: Vec<String>,
+    /// X で実行したものと、外部コマンドで実行したコマンドライン（古い順。execution_history.txt に保存）
+    exec_hist: Vec<String>,
+    /// まだファイルに保存できていない実行の履歴（古い順）
+    new_execs: Vec<String>,
     /// この起動中に行った場所（古い順）。履歴の保存時にファイルの中身と合わせる
     new_visits: Vec<String>,
     /// 最後に描いた時計（変わったときだけ描き直す）
@@ -262,9 +266,10 @@ impl App {
             fwd: Vec::new(),
             nav_hist: false,
             visited: Vec::new(),
-            dest_recent: Vec::new(),
             search_hist: Vec::new(),
             new_searches: Vec::new(),
+            exec_hist: Vec::new(),
+            new_execs: Vec::new(),
             new_visits: Vec::new(),
             clock_shown: String::new(),
             rename_queue: Vec::new(),
@@ -285,6 +290,7 @@ impl App {
         // 前回までの移動履歴（Ctrl+BS で前回の場所へも戻れる）
         app.visited = crate::config::load_history(&crate::config::history_path(&app.cfg_path)).unwrap_or_default();
         app.search_hist = crate::config::load_search_history(&crate::config::search_history_path(&app.cfg_path)).unwrap_or_default();
+        app.exec_hist = crate::config::load_history(&crate::config::exec_history_path(&app.cfg_path)).unwrap_or_default();
         app.back = app.visited.iter().map(PathBuf::from).filter(|p| *p != cwd).collect();
         app.remember_dir(&cwd);
         if let Err(e) = app.chdir(&cwd, None) {
@@ -409,45 +415,24 @@ impl App {
     /// 書いたもの）に、まだ保存できていない検索語を新しい方として足す。
     /// 読めない・書けないときはファイルを書き換えず、検索語は次に保存できるまで覚えておく
     fn remember_search(&mut self, s: String) {
-        let max = crate::viewer::SEARCH_HIST_MAX;
-        let keep_last = |list: &mut Vec<String>| {
-            let over = list.len().saturating_sub(max);
-            list.drain(..over);
-        };
-        for list in [&mut self.search_hist, &mut self.new_searches] {
-            list.retain(|h| *h != s);
-            list.push(s.clone());
-            keep_last(list);
-        }
         let p = crate::config::search_history_path(&self.cfg_path);
-        let Ok(mut list) = crate::config::load_search_history(&p) else { return };
-        list.retain(|h| !self.new_searches.contains(h));
-        list.extend(self.new_searches.iter().cloned());
-        keep_last(&mut list);
-        if crate::config::save_history(&p, &list) {
-            self.new_searches.clear();
-            self.search_hist = list;
-        }
+        remember_line(&p, s, &mut self.search_hist, &mut self.new_searches, crate::viewer::SEARCH_HIST_MAX, crate::config::load_search_history);
+    }
+
+    /// X で実行したもの・外部コマンドで実行したものを履歴に入れて、すぐ保存する（検索の履歴と同じやり方）
+    fn remember_exec(&mut self, s: &str) {
+        let p = crate::config::exec_history_path(&self.cfg_path);
+        remember_line(&p, s.trim().to_string(), &mut self.exec_hist, &mut self.new_execs, EXEC_HIST_MAX, crate::config::load_history);
     }
     /// 移動履歴に入れる（同じ場所は古い方を消して一番新しく）
     fn remember_dir(&mut self, dir: &Path) {
         let d = disp_path(dir);
-        self.remember_dest(&d);
         for list in [&mut self.visited, &mut self.new_visits] {
             list.retain(|v| !v.eq_ignore_ascii_case(&d));
             list.push(d.clone());
             if list.len() > 1000 {
                 list.remove(0);
             }
-        }
-    }
-
-    fn remember_dest(&mut self, d: &str) {
-        let same = |v: &String| v.trim_end_matches('\\').eq_ignore_ascii_case(d.trim_end_matches('\\'));
-        self.dest_recent.retain(|v| !same(v));
-        self.dest_recent.push(d.to_string());
-        if self.dest_recent.len() > 1000 {
-            self.dest_recent.remove(0);
         }
     }
 
@@ -900,31 +885,28 @@ impl App {
             let here = disp_path(&self.cwd);
             return self.visited.iter().filter(|v| !v.eq_ignore_ascii_case(&here)).cloned().collect();
         }
-        // コピー・移動・解凍先の ↑↓ は、この起動中に行ったディレクトリと入力した行き先を使った順に。
-        // その前に、前回までに行ったディレクトリ
+        // コピー・移動・解凍先の ↑↓ も、移動履歴（入力した行き先と K で作ったディレクトリも入れてある）
         if h == Hist::Dest {
             let here = disp_path(&self.cwd);
             let same = |a: &String, b: &String| a.trim_end_matches('\\').eq_ignore_ascii_case(b.trim_end_matches('\\'));
-            let recent = &self.dest_recent;
-            return self
-                .visited
-                .iter()
-                .filter(|v| !recent.iter().any(|r| same(r, v)))
-                .chain(recent)
-                .filter(|v| !same(v, &here))
-                .cloned()
-                .collect();
+            return self.visited.iter().filter(|v| !same(v, &here)).cloned().collect();
+        }
+        if h == Hist::Exec {
+            return self.exec_hist.clone();
         }
         self.history.get(&h).cloned().unwrap_or_default()
     }
 
     fn push_hist(&mut self, h: Hist, s: &str) {
         // ディレクトリは移動したときに覚える（打った文字は .. のような相対のこともある）
-        if s.trim().is_empty() || h == Hist::Dir {
+        if s.trim().is_empty() || h == Hist::Dir || h == Hist::ExtCommand {
             return;
         }
         if h == Hist::Dest {
-            return self.remember_dest(s);
+            return self.remember_dir(&fsutil::normalize(Path::new(s)));
+        }
+        if h == Hist::Exec {
+            return self.remember_exec(s);
         }
         let v = self.history.entry(h).or_default();
         v.retain(|x| x != s);
@@ -1723,7 +1705,7 @@ impl App {
             hint: "コマンド（例 C:\\tool\\x.exe $T $R。$ の意味は ? のヘルプに）:".into(),
             edit: LineEdit::new(init, vec![]),
             purpose: InputPurpose::ExtCommand { key, name },
-            hist: Hist::Exec,
+            hist: Hist::ExtCommand,
         });
     }
 
@@ -1785,6 +1767,9 @@ impl App {
                 let at = if n > 1 { format!("（{} 回のうち {} 回目）", n, i + 1) } else { String::new() };
                 return self.set_error(format!("{}{}: {}: {}", name, at, r.prog, e));
             }
+            // X の ↑ で呼び出して、もう一度実行できる形で
+            let prog = if r.prog.contains([' ', '\t']) { format!("\"{}\"", r.prog) } else { r.prog.clone() };
+            self.remember_exec(&format!("{} {}", prog, r.args));
         }
         let times = if n > 1 { format!("（{} 回）", n) } else { String::new() };
         let dropped = if plan.dropped > 0 {
@@ -2824,7 +2809,7 @@ impl App {
                 match std::fs::create_dir_all(&p) {
                     Ok(()) => {
                         // 作ったディレクトリへコピー・移動することが多いので、行き先の ↑ に出す
-                        self.remember_dest(&disp_path(&fsutil::normalize(&p)));
+                        self.remember_dir(&fsutil::normalize(&p));
                         // 作成したものがカレント直下ならカーソルを合わせる
                         let sel = if fsutil::parent_of(&p).as_deref() == Some(self.cwd.as_path()) {
                             p.file_name().map(|n| n.to_os_string())
@@ -3948,6 +3933,32 @@ fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
     if ok == 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
 }
 
+/// 実行の履歴の数
+const EXEC_HIST_MAX: usize = 100;
+
+/// 履歴に入れて保存する。ファイルの今の中身（同時に開いている別の fdmodoki が書いたもの）に、
+/// まだ保存できていないものを新しい方として足す。読めない・書けないときはファイルを書き換えず、
+/// 次に保存できるまで覚えておく
+fn remember_line(p: &Path, s: String, mem: &mut Vec<String>, pending: &mut Vec<String>, max: usize, load: fn(&Path) -> std::io::Result<Vec<String>>) {
+    let keep_last = |list: &mut Vec<String>| {
+        let over = list.len().saturating_sub(max);
+        list.drain(..over);
+    };
+    for list in [&mut *mem, &mut *pending] {
+        list.retain(|h| *h != s);
+        list.push(s.clone());
+        keep_last(list);
+    }
+    let Ok(mut list) = load(p) else { return };
+    list.retain(|h| !pending.contains(h));
+    list.extend(pending.iter().cloned());
+    keep_last(&mut list);
+    if crate::config::save_history(p, &list) {
+        pending.clear();
+        *mem = list;
+    }
+}
+
 /// `"a b.exe" arg1 arg2` → ("a b.exe", "arg1 arg2")
 fn split_command(s: &str) -> (String, String) {
     let s = s.trim();
@@ -4169,6 +4180,8 @@ mod tests {
         app.back.clear();
         app.search_hist.clear();
         app.new_searches.clear();
+        app.exec_hist.clear();
+        app.new_execs.clear();
         let mut g = Grid::new(100, 30);
         app.draw(&mut g);
         (Tmp(d), app)
@@ -4274,6 +4287,19 @@ mod tests {
         assert!(app.ext_log.is_empty());
         typed(&mut app, "-a $X\r");
         assert_eq!(std::mem::take(&mut app.ext_log), [("X:\\two.exe".into(), format!("{}\\b.txt -a b", dir), true)]);
+        // 実行したものは実行の履歴に入れてすぐ保存し、X の ↑ で出る（登録したコマンドの形は入れない）
+        let p = crate::config::exec_history_path(&app.cfg_path);
+        let want = format!("X:\\two.exe {}\\b.txt -a b", dir);
+        assert_eq!(crate::config::load_history(&p).unwrap(), ["X:\\gv.exe a.txt", "X:\\gv.exe b.txt", "X:\\gv.exe a.txt c.md", want.as_str()]);
+        app.push_hist(Hist::Exec, "notepad \"a b.txt\"");
+        assert_eq!(crate::config::load_history(&p).unwrap().last().map(String::as_str), Some("notepad \"a b.txt\""));
+        key(&mut app, 'x');
+        for w in ["notepad \"a b.txt\"", want.as_str()] {
+            press(&mut app, VK_UP, false, false, None);
+            let Some(Modal::Input { edit, .. }) = &app.modal else { panic!() };
+            assert_eq!(edit.text(), w);
+        }
+        key(&mut app, '\x1b');
         app.on_alt_letter('G', true);
         key(&mut app, '\x1b');
         assert!(app.ext_log.is_empty() && app.modal.is_none(), "Esc でやめる");
@@ -4611,6 +4637,7 @@ mod tests {
         press(&mut app, VK_UP, false, false, None);
         assert_eq!(app.viewer.as_ref().unwrap().searching.as_ref().unwrap().text(), "hello");
         assert!(t.0.join("search_history.txt").exists());
+        assert!(!t.0.join("execution_history.txt").exists(), "検索では実行の履歴を作らない");
         key(&mut app, '\x1b'); // 検索欄を閉じる
         assert!(app.viewer.as_ref().unwrap().searching.is_none());
         // 前後の空白も検索語のうち
@@ -5284,6 +5311,13 @@ mod tests {
         let Some(Modal::Input { edit, .. }) = &app.modal else { panic!() };
         assert_eq!(edit.text(), disp_path(&sub));
         typed(&mut app, "\x1b");
+        // 入力した行き先は移動履歴に入り、L の ↑ でも出る
+        key(&mut app, 'l');
+        press(&mut app, VK_UP, false, false, None);
+        press(&mut app, VK_UP, false, false, None);
+        let Some(Modal::Input { edit, .. }) = &app.modal else { panic!() };
+        assert_eq!(edit.text(), r"X:\dest");
+        typed(&mut app, "\x1b");
         // 行き先を入力した後に移ったディレクトリは、その行き先より新しい（クイックアクセスで飛んだ後の M ↑ で前の場所）
         app.push_hist(Hist::Dest, r"X:\dest");
         app.go(sub.clone(), None);
@@ -5306,6 +5340,16 @@ mod tests {
             let Some(Modal::Input { edit, .. }) = &app.modal else { panic!() };
             assert_eq!(edit.text(), want);
         }
+        typed(&mut app, "\x1b");
+        // 終了時に保存し、次に起動したときも L とコピー先の ↑ で一番新しい
+        app.save_history();
+        let saved = crate::config::load_history(&crate::config::history_path(&app.cfg_path)).unwrap();
+        assert_eq!(saved.last().map(String::as_str), Some(disp_path(&root.join("made")).as_str()));
+        assert!(saved.iter().any(|d| d == r"X:\dest"));
+        key(&mut app, 'l');
+        press(&mut app, VK_UP, false, false, None);
+        let Some(Modal::Input { edit, .. }) = &app.modal else { panic!() };
+        assert_eq!(edit.text(), disp_path(&root.join("made")));
     }
 
     #[test]
