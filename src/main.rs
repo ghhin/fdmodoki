@@ -3,12 +3,15 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 /// テストから端末へ出す説明。テストは並んで動き、出す順が入り混じるので、どのテストのものか名前を付ける
-/// （テストを動かすスレッドの名前がテストの名前）
+/// （テストを動かすスレッドの名前がテストの名前）。
+/// eprintln! は部分ごとに書き出し、その間に他のテストの出力が割り込むので、1 行を作ってから一度に書き出す
 #[cfg(test)]
 macro_rules! test_note {
-    ($($arg:tt)*) => {
-        eprintln!("[{}] {}", std::thread::current().name().unwrap_or("?"), format_args!($($arg)*))
-    };
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let line = format!("[{}] {}\n", std::thread::current().name().unwrap_or("?"), format_args!($($arg)*));
+        let _ = std::io::stderr().lock().write_all(line.as_bytes());
+    }};
 }
 
 mod app;
