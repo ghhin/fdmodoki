@@ -707,7 +707,6 @@ impl Viewer {
     /// 選んだ範囲を反転して描く（本文を描いた後で）
     fn draw_selection(&self, g: &mut Grid) {
         let Some(((l1, b1), (l2, b2))) = self.sel_range() else { return };
-        let cols = g.cols;
         for (row, &(l, off, e)) in self.shown.iter().enumerate() {
             if l < l1 || l > l2 {
                 continue;
@@ -716,24 +715,56 @@ impl Viewer {
             let e = e.min(line.len());
             let a = if l == l1 { b1.max(off) } else { off };
             let b = if l == l2 { b2.min(e) } else { e };
-            let base = if self.wrap { off } else { 0 };
-            let shift = if self.wrap { 0 } else { self.left };
-            // 見える範囲（右端 + 改行の 1 桁）より先は数えない（改行の無い長い行でも行全体を走査しない）
-            let cap = shift + cols + 1;
-            let x0 = col_capped(&line[base..], a.min(e).max(base) - base, cap);
-            let mut x1 = col_capped(&line[base..], b.max(a).min(e).max(base) - base, cap);
             // 選択が次の行へ続くなら、行の終わりの改行の分も 1 桁塗る
-            if l < l2 && e == line.len() && a <= e && x1 < cap {
-                x1 += 1;
+            self.reverse_part(g, row, &line, (off, e), (a, b), l < l2);
+        }
+    }
+
+    /// 検索で見つけた文字列を反転して描く（本文を描いた後で）。画面に見えている一致はすべて
+    fn draw_matches(&self, g: &mut Grid) {
+        if self.found.is_none() || self.search.is_empty() {
+            return;
+        }
+        let needle = self.search.to_lowercase();
+        // 小文字にすると長さが変わる文字もあるので、見える部分の前後を検索語の長さより多めに含めて探す
+        let extra = needle.len() * 4;
+        for (row, &(l, off, e)) in self.shown.iter().enumerate() {
+            let line = self.line(l);
+            let e = e.min(line.len());
+            // 見える部分（改行の無い長い行でも行全体は探さない）
+            let (from, to) = if self.wrap { (off, e) } else { (byte_at_col(&line, self.left), byte_at_col(&line, self.left + g.cols + 1)) };
+            let ws = floor_char(&line, from.saturating_sub(extra));
+            let we = ceil_char(&line, to.saturating_add(extra).min(line.len()));
+            for s in find_all(&line[ws..we], &needle) {
+                let a = ws + s;
+                let b = a + match_len(&line[a..], needle.len());
+                if b <= from || a >= to {
+                    continue;
+                }
+                self.reverse_part(g, row, &line, (off, e), (a.max(off), b.min(e)), false);
             }
-            let (x0, x1) = (x0.saturating_sub(shift).min(cols), x1.saturating_sub(shift).min(cols));
-            let y = 1 + row;
-            if y >= g.rows {
-                break;
-            }
-            for x in x0..x1 {
-                g.cells[y * cols + x].attr = attr::VIEW | attr::REVERSE;
-            }
+        }
+    }
+
+    /// 表示した段 row（行 line の off..e）のうち、バイト位置 a..b を反転する。newline なら行の終わりの改行の分も 1 桁
+    fn reverse_part(&self, g: &mut Grid, row: usize, line: &str, (off, e): (usize, usize), (a, b): (usize, usize), newline: bool) {
+        let cols = g.cols;
+        let y = 1 + row;
+        if y >= g.rows {
+            return;
+        }
+        let base = if self.wrap { off } else { 0 };
+        let shift = if self.wrap { 0 } else { self.left };
+        // 見える範囲（右端 + 改行の 1 桁）より先は数えない（改行の無い長い行でも行全体を走査しない）
+        let cap = shift + cols + 1;
+        let x0 = col_capped(&line[base..], a.min(e).max(base) - base, cap);
+        let mut x1 = col_capped(&line[base..], b.max(a).min(e).max(base) - base, cap);
+        if newline && e == line.len() && a <= e && x1 < cap {
+            x1 += 1;
+        }
+        let (x0, x1) = (x0.saturating_sub(shift).min(cols), x1.saturating_sub(shift).min(cols));
+        for x in x0..x1 {
+            g.cells[y * cols + x].attr = attr::VIEW | attr::REVERSE;
         }
     }
 
@@ -812,6 +843,7 @@ impl Viewer {
         if let Some((c, r)) = self.drag_at {
             self.extend_to(c, r);
         }
+        self.draw_matches(g);
         self.draw_selection(g);
         // フッタ
         let y = rows - 1;
@@ -877,6 +909,46 @@ fn find_all(line: &str, needle: &str) -> Vec<usize> {
         }
     }
     low.match_indices(needle).map(|(i, _)| from[i]).collect()
+}
+
+/// find_all で見つけた位置から、小文字にして needle_len バイトになるまでの元の文字列の長さ
+fn match_len(s: &str, needle_len: usize) -> usize {
+    let mut low = 0;
+    for (i, ch) in s.char_indices() {
+        if low >= needle_len {
+            return i;
+        }
+        low += ch.to_lowercase().map(char::len_utf8).sum::<usize>();
+    }
+    s.len()
+}
+
+/// 表示が col 桁目以降になる最初の文字のバイト位置（タブは 8 桁ごと。col までしか数えない）
+fn byte_at_col(line: &str, col: usize) -> usize {
+    let mut x = 0;
+    for (i, ch) in line.char_indices() {
+        if x >= col {
+            return i;
+        }
+        x += if ch == '\t' { 8 - x % 8 } else { char_width(ch) };
+    }
+    line.len()
+}
+
+/// i 以前で一番近い文字の境目
+fn floor_char(s: &str, mut i: usize) -> usize {
+    while !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+/// i 以後で一番近い文字の境目
+fn ceil_char(s: &str, mut i: usize) -> usize {
+    while !s.is_char_boundary(i) {
+        i += 1;
+    }
+    i
 }
 
 /// 行の中のバイト位置 b が表示される桁（タブは 8 桁ごと）
@@ -1090,6 +1162,9 @@ mod tests {
         let mut v = Viewer::from_bytes("tabs.txt".into(), vec![b'\t'; n], n as u64);
         assert_eq!(v.line_count(), 1);
         let mut g = Grid::new(100, 30);
+        // 検索で見つけた文字列の反転も、見えている部分だけを探す
+        v.search = "\t".into();
+        v.found = Some((0, 0));
         let t = std::time::Instant::now();
         for _ in 0..20 {
             v.draw(&mut g);
@@ -1097,11 +1172,61 @@ mod tests {
         v.left = 1000;
         v.draw(&mut g);
         assert!(t.elapsed() < std::time::Duration::from_millis(500), "{:?}", t.elapsed());
+        assert!(reversed(&g, 1).len() > 90, "見えているタブは反転する");
     }
 
     /// 反転している桁（行ごと）
     fn reversed(g: &Grid, y: usize) -> Vec<usize> {
         (0..g.cols).filter(|&x| g.cells[y * g.cols + x].attr & attr::REVERSE != 0).collect()
+    }
+
+    /// 検索で見つけた文字列は反転して見せる（画面に見えている一致はすべて。大文字小文字は区別しない）
+    #[test]
+    fn search_hits_are_reversed() {
+        let text = "abc Needle x NEEDLE\r\n日本語ｎｅｅｄｌｅ\r\nnone\r\n";
+        let mut v = Viewer::from_bytes("a.txt".into(), text.as_bytes().to_vec(), text.len() as u64);
+        let mut g = Grid::new(40, 10);
+        v.draw(&mut g);
+        assert!(reversed(&g, 1).is_empty(), "探す前は反転しない");
+        v.search = "needle".into();
+        v.find_next(false);
+        v.draw(&mut g);
+        assert_eq!(reversed(&g, 1), [(4..10).collect::<Vec<_>>(), (13..19).collect()].concat());
+        assert!(reversed(&g, 2).is_empty(), "全角は別の文字");
+        assert!(reversed(&g, 3).is_empty());
+        v.search = "ＮＥＥＤＬＥ".into();
+        v.find_next(false);
+        v.draw(&mut g);
+        assert_eq!(reversed(&g, 1), (6..18).collect::<Vec<_>>(), "日本語（6 桁）の後ろの全角 6 文字");
+        // 文字コードを変えると消える
+        v.key_char('L');
+        v.draw(&mut g);
+        assert!((1..9).all(|y| reversed(&g, y).is_empty()));
+        // 折り返し：段をまたぐ一致は両方の段で
+        let text = "abcdefNEEDLExyz\n";
+        let mut v = Viewer::from_bytes("w.txt".into(), text.as_bytes().to_vec(), text.len() as u64);
+        let mut g = Grid::new(10, 6);
+        v.draw(&mut g);
+        v.search = "needle".into();
+        v.find_next(false);
+        v.set_top(0);
+        v.draw(&mut g);
+        assert_eq!(reversed(&g, 1), (6..10).collect::<Vec<_>>());
+        assert_eq!(reversed(&g, 2), vec![0, 1]);
+        // 折り返さないで横に動かしたとき、長い行でも見えている位置に
+        let s = format!("{}\tneedle{}needle", "a".repeat(200), "b".repeat(5000));
+        let mut v = Viewer::from_bytes("l.txt".into(), s.clone().into_bytes(), s.len() as u64).wrapped(false);
+        let mut g = Grid::new(40, 6);
+        v.draw(&mut g);
+        v.search = "needle".into();
+        v.find_next(false);
+        v.draw(&mut g);
+        // タブで 208 桁目から。見えるのは 184 桁目から
+        assert_eq!(v.left, 184);
+        assert_eq!(reversed(&g, 1), (24..30).collect::<Vec<_>>());
+        v.find_next(false);
+        v.draw(&mut g);
+        assert_eq!(reversed(&g, 1).len(), 6);
     }
 
     #[test]
