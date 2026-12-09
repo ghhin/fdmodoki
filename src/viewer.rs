@@ -207,8 +207,9 @@ impl Viewer {
         v
     }
 
-    /// 検索の履歴（古い順）を渡す
+    /// 検索の履歴（古い順）を渡す。less と同じく、開いてすぐ n N で最後に検索した文字列を探せる
     pub fn with_search_history(mut self, hist: Vec<String>) -> Self {
+        self.search = hist.last().cloned().unwrap_or_default();
         self.search_hist = hist;
         self
     }
@@ -1371,6 +1372,30 @@ mod tests {
         assert_eq!(v.searching.as_ref().unwrap().text(), "");
         v.key_char('\x1b');
         assert!(v.searching.is_none());
+    }
+
+    /// less と同じく、開いてすぐ n N で最後に検索した文字列を探す
+    #[test]
+    fn n_right_after_open_uses_last_search() {
+        let text = "one\nthree\ntwo\nthree\nfour\n";
+        let open = |hist: Vec<String>| Viewer::from_bytes("a.txt".into(), text.as_bytes().to_vec(), text.len() as u64).with_search_history(hist);
+        let mut v = open(vec!["old".into(), "three".into()]);
+        let mut g = Grid::new(60, 4);
+        v.draw(&mut g);
+        v.key_char('n');
+        assert_eq!(v.top, 1);
+        assert_eq!(v.hilite, Some((1, 0, 5)));
+        v.key_char('n');
+        assert_eq!(v.top, 3);
+        v.key_char('N');
+        assert_eq!(v.top, 1);
+        assert_eq!(v.take_new_search(), None, "n だけでは履歴を足さない");
+        // 履歴が無ければ何もしない
+        let mut v = open(Vec::new());
+        v.draw(&mut g);
+        v.key_char('n');
+        assert_eq!(v.top, 0);
+        assert_eq!(v.hilite, None);
     }
 
     fn body_line(g: &Grid, y: usize) -> String {
