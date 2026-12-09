@@ -4,6 +4,24 @@ DOS の FD / Windows の WinFD に似せた、キーボード中心のファイ�
 WinFD が長く更新されていないため、現在の Windows で安定して使えることを目標に Rust で作り直しています。
 キー割り当ては WinFD に合わせています。
 
+## 画面
+
+ファイル一覧（2 つマークしたところ）
+
+![ファイル一覧](docs/screenshots/main.png)
+
+テキストビューア（検索して見つけた文字列を反転して表示）
+
+![テキストビューア](docs/screenshots/viewer.png)
+
+zip の中の一覧
+
+![書庫の中の一覧](docs/screenshots/archive.png)
+
+コピー先の入力
+
+![コピー先の入力](docs/screenshots/copy.png)
+
 ## 特徴
 
 - 独自ウィンドウに文字グリッドを描画（FD 風の画面、罫線は線で描画）
