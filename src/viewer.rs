@@ -720,29 +720,26 @@ impl Viewer {
         }
     }
 
-    /// 検索で見つけた文字列を反転して描く（本文を描いた後で）。画面に見えている一致はすべて
-    fn draw_matches(&self, g: &mut Grid) {
-        if self.found.is_none() || self.search.is_empty() {
+    /// 最後に検索で見つけた 1 か所を反転して描く（本文を描いた後で）
+    fn draw_found(&self, g: &mut Grid) {
+        let Some((fl, fb)) = self.found else { return };
+        if self.search.is_empty() {
             return;
         }
         let needle = self.search.to_lowercase();
-        // 小文字にすると長さが変わる文字もあるので、見える部分の前後を検索語の長さより多めに含めて探す
-        let extra = needle.len() * 4;
+        let line = self.line(fl);
+        let Some(rest) = line.get(fb..) else { return };
+        let fe = fb + match_len(rest, needle.len());
+        // 見つからなかった別の語を入れた後などで、その位置がもう今の検索語でなければ塗らない
+        if line[fb..fe].to_lowercase() != needle {
+            return;
+        }
         for (row, &(l, off, e)) in self.shown.iter().enumerate() {
-            let line = self.line(l);
             let e = e.min(line.len());
-            // 見える部分（改行の無い長い行でも行全体は探さない）
-            let (from, to) = if self.wrap { (off, e) } else { (byte_at_col(&line, self.left), byte_at_col(&line, self.left + g.cols + 1)) };
-            let ws = floor_char(&line, from.saturating_sub(extra));
-            let we = ceil_char(&line, to.saturating_add(extra).min(line.len()));
-            for s in find_all(&line[ws..we], &needle) {
-                let a = ws + s;
-                let b = a + match_len(&line[a..], needle.len());
-                if b <= from || a >= to {
-                    continue;
-                }
-                self.reverse_part(g, row, &line, (off, e), (a.max(off), b.min(e)), false);
+            if l != fl || fe <= off || fb >= e {
+                continue;
             }
+            self.reverse_part(g, row, &line, (off, e), (fb.max(off), fe.min(e)), false);
         }
     }
 
@@ -843,7 +840,7 @@ impl Viewer {
         if let Some((c, r)) = self.drag_at {
             self.extend_to(c, r);
         }
-        self.draw_matches(g);
+        self.draw_found(g);
         self.draw_selection(g);
         // フッタ
         let y = rows - 1;
@@ -921,34 +918,6 @@ fn match_len(s: &str, needle_len: usize) -> usize {
         low += ch.to_lowercase().map(char::len_utf8).sum::<usize>();
     }
     s.len()
-}
-
-/// 表示が col 桁目以降になる最初の文字のバイト位置（タブは 8 桁ごと。col までしか数えない）
-fn byte_at_col(line: &str, col: usize) -> usize {
-    let mut x = 0;
-    for (i, ch) in line.char_indices() {
-        if x >= col {
-            return i;
-        }
-        x += if ch == '\t' { 8 - x % 8 } else { char_width(ch) };
-    }
-    line.len()
-}
-
-/// i 以前で一番近い文字の境目
-fn floor_char(s: &str, mut i: usize) -> usize {
-    while !s.is_char_boundary(i) {
-        i -= 1;
-    }
-    i
-}
-
-/// i 以後で一番近い文字の境目
-fn ceil_char(s: &str, mut i: usize) -> usize {
-    while !s.is_char_boundary(i) {
-        i += 1;
-    }
-    i
 }
 
 /// 行の中のバイト位置 b が表示される桁（タブは 8 桁ごと）
@@ -1162,7 +1131,7 @@ mod tests {
         let mut v = Viewer::from_bytes("tabs.txt".into(), vec![b'\t'; n], n as u64);
         assert_eq!(v.line_count(), 1);
         let mut g = Grid::new(100, 30);
-        // 検索で見つけた文字列の反転も、見えている部分だけを探す
+        // 検索で見つけた所を反転していても、行全体は見ない
         v.search = "\t".into();
         v.found = Some((0, 0));
         let t = std::time::Instant::now();
@@ -1172,7 +1141,7 @@ mod tests {
         v.left = 1000;
         v.draw(&mut g);
         assert!(t.elapsed() < std::time::Duration::from_millis(500), "{:?}", t.elapsed());
-        assert!(reversed(&g, 1).len() > 90, "見えているタブは反転する");
+        assert_eq!(reversed(&g, 1), (0..8).collect::<Vec<_>>(), "見つけたタブ 1 つ（8 桁）だけ");
     }
 
     /// 反転している桁（行ごと）
@@ -1180,7 +1149,7 @@ mod tests {
         (0..g.cols).filter(|&x| g.cells[y * g.cols + x].attr & attr::REVERSE != 0).collect()
     }
 
-    /// 検索で見つけた文字列は反転して見せる（画面に見えている一致はすべて。大文字小文字は区別しない）
+    /// 検索で見つけた文字列は反転して見せる（今見つけた 1 か所だけ。大文字小文字は区別しない）
     #[test]
     fn search_hits_are_reversed() {
         let text = "abc Needle x NEEDLE\r\n日本語ｎｅｅｄｌｅ\r\nnone\r\n";
@@ -1191,9 +1160,22 @@ mod tests {
         v.search = "needle".into();
         v.find_next(false);
         v.draw(&mut g);
-        assert_eq!(reversed(&g, 1), [(4..10).collect::<Vec<_>>(), (13..19).collect()].concat());
+        assert_eq!(reversed(&g, 1), (4..10).collect::<Vec<_>>(), "同じ行の 2 つ目は塗らない");
         assert!(reversed(&g, 2).is_empty(), "全角は別の文字");
         assert!(reversed(&g, 3).is_empty());
+        v.find_next(false);
+        v.draw(&mut g);
+        assert_eq!(reversed(&g, 1), (13..19).collect::<Vec<_>>(), "次を探すと、次の 1 か所に移る");
+        // スクロールしても見つけた所は反転したまま
+        v.scroll(1);
+        v.scroll(-1);
+        v.draw(&mut g);
+        assert_eq!(reversed(&g, 1), (13..19).collect::<Vec<_>>());
+        // 見つからない語を探した後は、前の位置を塗らない
+        v.search = "nothing".into();
+        v.find_next(false);
+        v.draw(&mut g);
+        assert!(reversed(&g, 1).is_empty());
         v.search = "ＮＥＥＤＬＥ".into();
         v.find_next(false);
         v.draw(&mut g);
@@ -1226,7 +1208,7 @@ mod tests {
         assert_eq!(reversed(&g, 1), (24..30).collect::<Vec<_>>());
         v.find_next(false);
         v.draw(&mut g);
-        assert_eq!(reversed(&g, 1).len(), 6);
+        assert_eq!(reversed(&g, 1).len(), 6, "5000 桁先の 2 つ目へ動いて、そこだけ");
     }
 
     #[test]
