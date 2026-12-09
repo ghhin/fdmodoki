@@ -3278,14 +3278,15 @@ mod tests {
         let dst = d.path("dst");
         std::fs::create_dir_all(dst.join("tree")).unwrap();
         let dirs = [dst.join("tree")];
-        let swapped = Mutex::new(Vec::new());
+        let linked = Mutex::new(false);
         let p = run_job(JobKind::Copy, vec![d.path("tree")], Some(dst.clone()), |q| {
-            if q.dir {
-                swapped.lock().unwrap().extend(try_swap(&dirs, &outside));
+            if q.dir && !try_swap(&dirs, &outside).is_empty() {
+                // 名前を変えられても、リンクを作れたとは限らない（作成権限が無ければ元の場所に何も無いだけ）
+                *linked.lock().unwrap() = std::fs::symlink_metadata(&dirs[0]).is_ok_and(|m| m.file_type().is_symlink());
             }
             overwrite(q)
         });
-        if swapped.lock().unwrap().is_empty() {
+        if !*linked.lock().unwrap() {
             eprintln!("省略: リンクを作れない（作成権限が無い）");
             return;
         }
