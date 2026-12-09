@@ -500,7 +500,7 @@ pub mod tests {
         for f in &files {
             let data = std::fs::read(f).unwrap();
             match Picture::decode(&f.to_string_lossy(), &data) {
-                Ok(p) => eprintln!("{}: {} x {} {}", f.display(), p.w, p.h, p.format),
+                Ok(p) => test_note!("{}: {} x {} {}", f.display(), p.w, p.h, p.format),
                 Err(e) => bad.push(format!("{}: {}", f.display(), e)),
             }
         }

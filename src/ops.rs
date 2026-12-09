@@ -1926,7 +1926,7 @@ mod tests {
     #[test]
     fn recycle_deletes_on_network_drive() {
         let Ok(drv) = std::env::var("FDMODOKI_TEST_NETDRIVE") else {
-            eprintln!("省略: FDMODOKI_TEST_NETDRIVE が未設定");
+            test_note!("省略: FDMODOKI_TEST_NETDRIVE が未設定");
             return;
         };
         let d = TempDir::new_in(&PathBuf::from(format!("{}\\", drv.trim_end_matches('\\'))), "rcynet");
@@ -1949,7 +1949,7 @@ mod tests {
         let d = TempDir::new("rcybin");
         assert!(crate::fsutil::RecycleBins::default().has(&d.0));
         let Ok(drv) = std::env::var("FDMODOKI_TEST_NOBIN_DRIVE") else {
-            eprintln!("省略: FDMODOKI_TEST_NOBIN_DRIVE が未設定");
+            test_note!("省略: FDMODOKI_TEST_NOBIN_DRIVE が未設定");
             return;
         };
         let d = TempDir::new_in(&PathBuf::from(format!("{}\\", drv.trim_end_matches('\\'))), "rcynobin");
@@ -2299,7 +2299,7 @@ mod tests {
             .output()
             .unwrap();
         if !st.status.success() {
-            eprintln!("ジャンクションを作成できないため省略: {}", String::from_utf8_lossy(&st.stderr));
+            test_note!("ジャンクションを作成できないため省略: {}", String::from_utf8_lossy(&st.stderr));
             return;
         }
         let p = run_job(JobKind::Copy, vec![d.path("src")], Some(d.path("J")), overwrite);
@@ -2315,7 +2315,7 @@ mod tests {
         let Some(rest) = local.strip_prefix("C:\\").or_else(|| local.strip_prefix("c:\\")) else { return };
         let unc = PathBuf::from(format!("\\\\localhost\\C$\\{}", rest));
         if std::fs::metadata(&unc).is_err() {
-            eprintln!("\\\\localhost\\C$ が使えないため省略");
+            test_note!("\\\\localhost\\C$ が使えないため省略");
             return;
         }
         std::fs::create_dir(d.path("dst")).unwrap();
@@ -2382,7 +2382,7 @@ mod tests {
         let v = std::env::var(var).ok()?;
         let root = PathBuf::from(format!("{}\\", v.trim_end_matches('\\')));
         if std::fs::metadata(&root).is_err() {
-            eprintln!("{} ({}) が見つからないため省略", var, v);
+            test_note!("{} ({}) が見つからないため省略", var, v);
             return None;
         }
         Some(root)
@@ -2483,7 +2483,7 @@ mod tests {
         let _ = std::fs::remove_file(d.path("__probe.lnk"));
         let _ = std::fs::remove_file(&t);
         if !ok {
-            eprintln!("シンボリックリンクを作成できないため省略");
+            test_note!("シンボリックリンクを作成できないため省略");
         }
         ok
     }
@@ -2883,7 +2883,7 @@ mod tests {
     #[test]
     fn unpack_tar_formats_with_conflict() {
         if !tar_exe().exists() {
-            eprintln!("省略: tar.exe がありません");
+            test_note!("省略: tar.exe がありません");
             return;
         }
         let d = TempDir::new("tar");
@@ -3287,7 +3287,7 @@ mod tests {
             overwrite(q)
         });
         if !*linked.lock().unwrap() {
-            eprintln!("省略: リンクを作れない（作成権限が無い）");
+            test_note!("省略: リンクを作れない（作成権限が無い）");
             return;
         }
         assert_eq!((p.ok_files, p.failed), (0, 1), "{:?}", p.errors);
@@ -3553,7 +3553,7 @@ mod tests {
             assert_eq!(read(&d.path("7z").join("ソフト").join("readme.txt")), "README ".repeat(1000));
             assert_eq!(read(&d.path("7z").join("表示.txt")), "表示の中身");
         } else {
-            eprintln!("省略: 7z がありません");
+            test_note!("省略: 7z がありません");
         }
         assert!(d.leftovers().is_empty(), "{:?}", d.leftovers());
     }
@@ -3644,7 +3644,7 @@ mod tests {
         // 別の実装（7-Zip）でも CRC まで確かめる
         match std::process::Command::new("7z").arg("t").arg(&zp).stdout(std::process::Stdio::null()).status() {
             Ok(st) => assert!(st.success(), "7z t で失敗"),
-            Err(_) => eprintln!("省略: 7z がありません"),
+            Err(_) => test_note!("省略: 7z がありません"),
         }
     }
 
@@ -3652,7 +3652,7 @@ mod tests {
     #[test]
     fn sample_archives_unpack() {
         let Some(dir) = std::env::var_os("FDMODOKI_SAMPLE_ARCHIVES") else {
-            eprintln!("省略: FDMODOKI_SAMPLE_ARCHIVES が未設定");
+            test_note!("省略: FDMODOKI_SAMPLE_ARCHIVES が未設定");
             return;
         };
         for e in std::fs::read_dir(dir).unwrap().flatten() {
@@ -3662,9 +3662,9 @@ mod tests {
             }
             let d = TempDir::new("sample");
             let r = run_job(JobKind::Unpack, vec![p.clone()], Some(d.path("out")), overwrite);
-            eprintln!("{}: 成功 {} / 失敗 {} {:?}", disp_path(&p), r.ok_files, r.failed, r.errors);
+            test_note!("{}: 成功 {} / 失敗 {} {:?}", disp_path(&p), r.ok_files, r.failed, r.errors);
             for f in walk(&d.path("out")) {
-                eprintln!("  {} ({} バイト)", disp_path(&f), std::fs::metadata(&f).map(|m| m.len()).unwrap_or(0));
+                test_note!("  {} ({} バイト)", disp_path(&f), std::fs::metadata(&f).map(|m| m.len()).unwrap_or(0));
             }
             if let Some(keep) = std::env::var_os("FDMODOKI_SAMPLE_KEEP") {
                 for f in walk(&d.path("out")) {

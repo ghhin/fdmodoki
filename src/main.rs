@@ -2,6 +2,15 @@
 // テストの exe は端末に経過を出せるようコンソールのままにする
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
+/// テストから端末へ出す説明。テストは並んで動き、出す順が入り混じるので、どのテストのものか名前を付ける
+/// （テストを動かすスレッドの名前がテストの名前）
+#[cfg(test)]
+macro_rules! test_note {
+    ($($arg:tt)*) => {
+        eprintln!("[{}] {}", std::thread::current().name().unwrap_or("?"), format_args!($($arg)*))
+    };
+}
+
 mod app;
 mod background;
 mod config;

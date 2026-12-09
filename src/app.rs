@@ -5491,7 +5491,7 @@ mod tests {
     #[test]
     fn delete_on_network_drive_says_not_recycled() {
         let Ok(drv) = std::env::var("FDMODOKI_TEST_NETDRIVE") else {
-            eprintln!("省略: FDMODOKI_TEST_NETDRIVE が未設定");
+            test_note!("省略: FDMODOKI_TEST_NETDRIVE が未設定");
             return;
         };
         let (_t, mut app) = setup("netdel");
@@ -5507,7 +5507,7 @@ mod tests {
     #[test]
     fn delete_on_drive_without_recycle_bin_says_not_recycled() {
         let Ok(drv) = std::env::var("FDMODOKI_TEST_NOBIN_DRIVE") else {
-            eprintln!("省略: FDMODOKI_TEST_NOBIN_DRIVE が未設定");
+            test_note!("省略: FDMODOKI_TEST_NOBIN_DRIVE が未設定");
             return;
         };
         let drv = drv.trim_end_matches('\\').to_uppercase();
@@ -5527,7 +5527,7 @@ mod tests {
     #[test]
     fn clip_menu_offers_unc_on_network_drive() {
         let Ok(drv) = std::env::var("FDMODOKI_TEST_NETDRIVE") else {
-            eprintln!("省略: FDMODOKI_TEST_NETDRIVE が未設定");
+            test_note!("省略: FDMODOKI_TEST_NETDRIVE が未設定");
             return;
         };
         let (_t, mut app) = setup("unc");
@@ -5542,7 +5542,7 @@ mod tests {
         press(&mut app, 'C' as u16, true, true, Some('\x03'));
         let Some(Modal::Menu { items, .. }) = &app.modal else { panic!() };
         assert!(items.iter().any(|i| i.key == 'V' && i.label.contains(r"\\")));
-        eprintln!("UNC: {}", v);
+        test_note!("UNC: {}", v);
     }
 
     #[test]

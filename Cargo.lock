@@ -194,7 +194,7 @@ dependencies = [
 
 [[package]]
 name = "fdmodoki"
-version = "0.1.21"
+version = "0.1.22"
 dependencies = [
  "delharc",
  "encoding_rs",
