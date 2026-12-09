@@ -69,6 +69,8 @@ pub struct Viewer {
     width_gen: u64,
     /// 最後に検索で見つけた位置（行, 行の中のバイト位置）。続けて探すときはここから先（前）を探す
     found: Option<(usize, usize)>,
+    /// 反転して見せる、最後に検索で見つけた範囲（行, 始め, 終わり のバイト位置）。見つからなかったら消す
+    hilite: Option<(usize, usize, usize)>,
     search: String,
     pub message: String,
     /// 入力中の文字列（検索語・行番号）
@@ -187,6 +189,7 @@ impl Viewer {
             rows_cache: Default::default(),
             width_gen: width_generation(),
             found: None,
+            hilite: None,
             search: String::new(),
             message: String::new(),
             searching: None,
@@ -225,6 +228,7 @@ impl Viewer {
         self.rows_cache.borrow_mut().take();
         self.sel = None;
         self.found = None;
+        self.hilite = None;
         let text: String = match self.enc {
             Enc::Hex => {
                 self.text = String::new();
@@ -566,23 +570,25 @@ impl Viewer {
         let found = if back {
             here.iter()
                 .rev()
-                .find(|&&b| match last {
+                .find(|&&(b, _)| match last {
                     Some(x) => b < x,
                     None => self.row_of(self.top, b) < self.top_off,
                 })
-                .map(|&b| (self.top, b))
-                .or_else(|| (0..self.top).rev().find(|&i| hit(i)).and_then(|i| find_all(&self.line(i), &needle).last().map(|&b| (i, b))))
+                .map(|&(b, e)| (self.top, b, e))
+                .or_else(|| (0..self.top).rev().find(|&i| hit(i)).and_then(|i| find_all(&self.line(i), &needle).last().map(|&(b, e)| (i, b, e))))
         } else {
             here.iter()
-                .find(|&&b| match last {
+                .find(|&&(b, _)| match last {
                     Some(x) => b > x,
                     None => self.row_of(self.top, b) >= self.top_off,
                 })
-                .map(|&b| (self.top, b))
-                .or_else(|| (self.top + 1..n).find(|&i| hit(i)).and_then(|i| find_all(&self.line(i), &needle).first().map(|&b| (i, b))))
+                .map(|&(b, e)| (self.top, b, e))
+                .or_else(|| (self.top + 1..n).find(|&i| hit(i)).and_then(|i| find_all(&self.line(i), &needle).first().map(|&(b, e)| (i, b, e))))
         };
+        // 見つからなければ、前に見つけた所の反転は消す（続けて探す位置 found はそのまま）
+        self.hilite = found;
         match found {
-            Some((i, b)) => {
+            Some((i, b, _)) => {
                 self.set_top(i);
                 self.top_off = self.row_of(i, b);
                 self.found = Some((i, b));
@@ -722,18 +728,9 @@ impl Viewer {
 
     /// 最後に検索で見つけた 1 か所を反転して描く（本文を描いた後で）
     fn draw_found(&self, g: &mut Grid) {
-        let Some((fl, fb)) = self.found else { return };
-        if self.search.is_empty() {
-            return;
-        }
-        let needle = self.search.to_lowercase();
+        // 範囲は検索したときに決めたもの（小文字にすると 2 文字になる文字の一部に一致したときも、その文字ごと）
+        let Some((fl, fb, fe)) = self.hilite else { return };
         let line = self.line(fl);
-        let Some(rest) = line.get(fb..) else { return };
-        let fe = fb + match_len(rest, needle.len());
-        // 見つからなかった別の語を入れた後などで、その位置がもう今の検索語でなければ塗らない
-        if line[fb..fe].to_lowercase() != needle {
-            return;
-        }
         for (row, &(l, off, e)) in self.shown.iter().enumerate() {
             let e = e.min(line.len());
             if l != fl || fe <= off || fb >= e {
@@ -887,37 +884,26 @@ fn row_end(line: &str, off: usize, cols: usize) -> usize {
     line.len()
 }
 
-/// 大文字小文字を区別せずに探した、`needle`（小文字にしたもの）が現れる位置（行の中のバイト位置）
-fn find_all(line: &str, needle: &str) -> Vec<usize> {
+/// 大文字小文字を区別せずに探した、`needle`（小文字にしたもの）が現れる範囲（行の中のバイト位置の始めと終わり）。
+/// 小文字にすると 2 文字以上になる文字（İ など）の一部に一致したときは、その文字ごとを範囲にする
+fn find_all(line: &str, needle: &str) -> Vec<(usize, usize)> {
     if needle.is_empty() {
         return Vec::new();
     }
     if line.is_ascii() && needle.is_ascii() {
         let low = line.to_ascii_lowercase();
-        return low.match_indices(needle).map(|(i, _)| i).collect();
+        return low.match_indices(needle).map(|(i, _)| (i, i + needle.len())).collect();
     }
-    // 小文字にすると長さが変わる文字があるので、小文字の各バイトが元のどこから来たかを覚える
+    // 小文字にすると長さが変わる文字があるので、小文字の各バイトが元のどの文字から来たかを覚える
     let mut low = String::with_capacity(line.len());
     let mut from = Vec::with_capacity(line.len());
     for (i, ch) in line.char_indices() {
         for lc in ch.to_lowercase() {
             low.push(lc);
-            from.resize(low.len(), i);
+            from.resize(low.len(), (i, i + ch.len_utf8()));
         }
     }
-    low.match_indices(needle).map(|(i, _)| from[i]).collect()
-}
-
-/// find_all で見つけた位置から、小文字にして needle_len バイトになるまでの元の文字列の長さ
-fn match_len(s: &str, needle_len: usize) -> usize {
-    let mut low = 0;
-    for (i, ch) in s.char_indices() {
-        if low >= needle_len {
-            return i;
-        }
-        low += ch.to_lowercase().map(char::len_utf8).sum::<usize>();
-    }
-    s.len()
+    low.match_indices(needle).map(|(i, _)| (from[i].0, from[i + needle.len() - 1].1)).collect()
 }
 
 /// 行の中のバイト位置 b が表示される桁（タブは 8 桁ごと）
@@ -1133,7 +1119,7 @@ mod tests {
         let mut g = Grid::new(100, 30);
         // 検索で見つけた所を反転していても、行全体は見ない
         v.search = "\t".into();
-        v.found = Some((0, 0));
+        v.hilite = Some((0, 0, 1));
         let t = std::time::Instant::now();
         for _ in 0..20 {
             v.draw(&mut g);
@@ -1209,6 +1195,22 @@ mod tests {
         v.find_next(false);
         v.draw(&mut g);
         assert_eq!(reversed(&g, 1).len(), 6, "5000 桁先の 2 つ目へ動いて、そこだけ");
+        // 小文字にすると 2 文字になる İ（i と結合文字の点）は、i で探して見つけたらその文字を反転する
+        let text = "xİstanbul İ\n";
+        let mut v = Viewer::from_bytes("i.txt".into(), text.as_bytes().to_vec(), text.len() as u64);
+        let mut g = Grid::new(40, 6);
+        v.draw(&mut g);
+        v.search = "i".into();
+        v.find_next(false);
+        v.draw(&mut g);
+        assert_eq!(reversed(&g, 1), vec![1]);
+        // 点（İ の後ろ半分）から始まる一致も İ ごと
+        let mut v = Viewer::from_bytes("i.txt".into(), text.as_bytes().to_vec(), text.len() as u64);
+        v.draw(&mut g);
+        v.search = "\u{307}s".into();
+        v.find_next(false);
+        v.draw(&mut g);
+        assert_eq!(reversed(&g, 1), vec![1, 2]);
     }
 
     #[test]
@@ -1488,7 +1490,7 @@ mod tests {
         assert_eq!(v.top, 0);
         assert_eq!(v.left, 512);
         assert!(body(&mut v, 100, 6)[0].contains("ＮＥＥＤＬＥ needle"), "後ろ向きなので行の最後の一致");
-        assert_eq!(find_all("xÄÄx", "äx"), vec![3]);
+        assert_eq!(find_all("xÄÄx", "äx"), vec![(3, 6)]);
         // 折り返さないとき、1 行だけのファイルでも行の中の一致を順に探す
         let s = format!("{}NEEDLE{}needle", "a".repeat(200), "b".repeat(200));
         let mut v = Viewer::from_bytes("a.txt".into(), s.clone().into_bytes(), s.len() as u64).wrapped(false);
