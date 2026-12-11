@@ -687,18 +687,22 @@ impl Viewer {
 
     /// Ctrl+A：全部を選ぶ（Ctrl+C でコピー）。大きなファイルは読み込んだところまで
     fn select_all(&mut self) {
+        // 改行だけのファイルは表示では空でも選ぶ（コピーするのは改行）
+        let empty = if self.enc == Enc::Hex { self.data.is_empty() } else { self.text.is_empty() };
+        self.dragging = false;
+        self.drag_at = None;
+        if empty {
+            self.sel = None;
+            self.sel_all = false;
+            self.message = "選ぶ文字がありません".into();
+            return;
+        }
         let last = self.line_count().saturating_sub(1);
         let len = self.line(last).len();
         self.sel = Some((Hit { line: 0, before: 0, after: 0 }, Hit { line: last, before: len, after: len }));
         self.sel_moved = true;
         self.sel_all = true;
-        self.dragging = false;
-        self.drag_at = None;
-        self.message = match self.sel_range() {
-            None => "選ぶ文字がありません".into(),
-            Some(_) if self.truncated => "読み込んだところまでを全部選びました（Ctrl+C でコピー）".into(),
-            Some(_) => "全部を選びました（Ctrl+C でコピー）".into(),
-        };
+        self.message = if self.truncated { "読み込んだところまでを全部選びました（Ctrl+C でコピー）" } else { "全部を選びました（Ctrl+C でコピー）" }.into();
     }
 
     pub fn mouse_up(&mut self) {
@@ -713,7 +717,8 @@ impl Viewer {
             return None;
         }
         let r = if (c.line, c.before) >= (a.line, a.before) { ((a.line, a.before), (c.line, c.after)) } else { ((c.line, c.before), (a.line, a.after)) };
-        (r.0 < r.1).then_some(r)
+        // Ctrl+A の全選択は、表示では空の範囲（改行だけのファイル）でも選んでいる
+        (r.0 < r.1 || self.sel_all).then_some(r)
     }
 
     /// 選んだ文字列（行の区切りは CRLF）
@@ -1301,6 +1306,15 @@ mod tests {
         v.key_vk(0x41, true, false);
         assert_eq!(v.selected_text().as_deref(), Some("one\r\ntwo"));
         assert!(v.message.contains("読み込んだところまで"), "{}", v.message);
+        // 改行だけのファイルは改行をコピーする
+        for (data, want) in [(&b"\n"[..], "\r\n"), (b"\r\n", "\r\n"), (b"\n\n", "\r\n\r\n")] {
+            let mut v = Viewer::from_bytes("n.txt".into(), data.to_vec(), data.len() as u64);
+            v.draw(&mut g);
+            v.key_vk(0x41, true, false);
+            assert_eq!(v.selected_text().as_deref(), Some(want), "{:?}", data);
+            assert!(v.message.contains("全部を選びました"), "{}", v.message);
+            v.draw(&mut g);
+        }
         // 空のファイル
         let mut v = Viewer::from_bytes("c.txt".into(), Vec::new(), 0);
         v.draw(&mut g);
