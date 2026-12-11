@@ -3325,12 +3325,14 @@ impl App {
         if self.cursor >= n {
             self.cursor = n.saturating_sub(1);
         }
-        // スクロール（列単位）
+        // スクロールはページ単位。右下から ↓ で次のページの左上へ、左上から ↑ で前のページの右下へ
+        // （列ごとにずらすと、次の 1 件が右の列の上に出て、表示順に進んだように見えない）
         if self.cursor < self.top {
-            self.top = (self.cursor / self.list_h) * self.list_h;
+            let back = (self.top - self.cursor).div_ceil(page) * page;
+            self.top = self.top.saturating_sub(back);
         }
         if self.cursor >= self.top + page {
-            self.top = (self.cursor / self.list_h + 1) * self.list_h - page;
+            self.top += (self.cursor - self.top) / page * page;
         }
         if n <= page {
             self.top = 0;
@@ -5667,6 +5669,46 @@ mod tests {
             let line: String = g.cells[y * g.cols..(y + 1) * g.cols].iter().filter(|c| !c.cont).map(|c| c.ch).collect();
             assert!(!line.contains(&format!("{}-", year)), "4 桁の年になっている: {}", line);
         }
+    }
+
+    /// 何列かで表示しているとき、↑↓ は表示の順に進み、はみ出したらページごとにめくる
+    #[test]
+    fn multi_column_list_turns_whole_pages() {
+        let (t, mut app) = setup("pages");
+        for i in 0..30 {
+            std::fs::write(t.0.join(format!("p{:02}.txt", i)), "").unwrap();
+        }
+        app.cmd_refresh();
+        app.columns = 2;
+        let mut g = Grid::new(80, 8); // 1 列 4 行、1 ページ 8 件
+        app.draw(&mut g);
+        assert_eq!((app.list_h, app.columns), (4, 2));
+        let n = app.entries.len();
+        assert!(n > 20, "{}", n);
+        let mut go = |app: &mut App, vk: u16| {
+            press(app, vk, false, false, None);
+            app.draw(&mut g);
+            (app.cursor, app.top)
+        };
+        app.cursor = 6;
+        assert_eq!(go(&mut app, VK_DOWN), (7, 0), "右下");
+        assert_eq!(go(&mut app, VK_DOWN), (8, 8), "次のページの左上へ");
+        assert_eq!(go(&mut app, VK_UP), (7, 0), "前のページの右下へ");
+        // PgDn PgUp はページの中の同じ位置のまま
+        app.cursor = 5;
+        assert_eq!(go(&mut app, VK_NEXT), (13, 8));
+        assert_eq!(go(&mut app, VK_NEXT), (21, 16));
+        assert_eq!(go(&mut app, VK_PRIOR), (13, 8));
+        // → で右の列からはみ出しても次のページへ
+        app.cursor = 14;
+        assert_eq!(go(&mut app, VK_RIGHT), (18, 16));
+        assert_eq!(go(&mut app, VK_LEFT), (14, 8));
+        // 先頭から ↑ で最後へ回ると、最後の項目のあるページ
+        app.cursor = 0;
+        go(&mut app, VK_UP);
+        assert_eq!(app.cursor, n - 1);
+        assert_eq!(app.top, (n - 1) / 8 * 8);
+        assert_eq!(go(&mut app, VK_DOWN), (0, 0), "最後から ↓ で先頭のページへ");
     }
 
     #[test]

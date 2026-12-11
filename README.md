@@ -258,7 +258,7 @@ cargo test --release -- --nocapture
 
 | キー | 動作 |
 | --- | --- |
-| ↑↓←→ / Ctrl+E Ctrl+X | カーソル移動（↑↓ / Ctrl+E Ctrl+X は先頭・最後で反対側へ） |
+| ↑↓←→ / Ctrl+E Ctrl+X | カーソル移動（↑↓ / Ctrl+E Ctrl+X は先頭・最後で反対側へ。何列かで表示しているときも表示の順に進み、画面からはみ出したらページごとにめくる：右下から ↓ で次のページの左上、左上から ↑ で前のページの右下） |
 | Ctrl+S / Ctrl+D | 左 / 右の列へ（行けなければ先頭 / 最後へ） |
 | PgUp PgDn / Shift+↑↓ / Ctrl+R Ctrl+C | ページ移動 |
 | Shift+PgUp Shift+PgDn / F11 F12 / Ctrl+T Ctrl+B / `<` `>` | 先頭 / 最後 |
