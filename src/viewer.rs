@@ -88,6 +88,8 @@ pub struct Viewer {
     dragging: bool,
     /// 押した文字から動かしたか（動かさなければ選んでいない）
     sel_moved: bool,
+    /// Ctrl+A で全部を選んだ（最後の改行もコピーする）
+    sel_all: bool,
     /// ドラッグ中の最後のマウス位置（スクロールした後の描画で選択を伸ばし直す）
     drag_at: Option<(usize, usize)>,
     /// 最後に描いた本文の各段（行, 段の先頭, 段の終わり のバイト位置）
@@ -200,6 +202,7 @@ impl Viewer {
             sel: None,
             dragging: false,
             sel_moved: false,
+            sel_all: false,
             drag_at: None,
             shown: Vec::new(),
         };
@@ -408,6 +411,7 @@ impl Viewer {
                     },
                     None => self.scroll(page),
                 },
+                0x41 /* A */ => self.select_all(),
                 0x45 /* E */ => self.scroll(-1),
                 0x58 /* X */ => self.scroll(1),
                 0x4E /* N */ => self.start_prompt(Prompt::Line),
@@ -652,6 +656,7 @@ impl Viewer {
         let h = self.hit(col, row);
         self.sel = Some((h, h));
         self.sel_moved = false;
+        self.sel_all = false;
         self.dragging = true;
         self.drag_at = Some((col, row));
     }
@@ -678,6 +683,22 @@ impl Viewer {
             }
             *c = h;
         }
+    }
+
+    /// Ctrl+A：全部を選ぶ（Ctrl+C でコピー）。大きなファイルは読み込んだところまで
+    fn select_all(&mut self) {
+        let last = self.line_count().saturating_sub(1);
+        let len = self.line(last).len();
+        self.sel = Some((Hit { line: 0, before: 0, after: 0 }, Hit { line: last, before: len, after: len }));
+        self.sel_moved = true;
+        self.sel_all = true;
+        self.dragging = false;
+        self.drag_at = None;
+        self.message = match self.sel_range() {
+            None => "選ぶ文字がありません".into(),
+            Some(_) if self.truncated => "読み込んだところまでを全部選びました（Ctrl+C でコピー）".into(),
+            Some(_) => "全部を選びました（Ctrl+C でコピー）".into(),
+        };
     }
 
     pub fn mouse_up(&mut self) {
@@ -707,6 +728,10 @@ impl Viewer {
                 s.push_str("\r\n");
             }
             s.push_str(&line[from..to.max(from)]);
+        }
+        // 表示では数えない、ファイルの最後の改行
+        if self.sel_all && self.enc != Enc::Hex && self.text.ends_with('\n') {
+            s.push_str("\r\n");
         }
         Some(s)
     }
@@ -1251,6 +1276,37 @@ mod tests {
         // 文字コードを変えると選択は消える
         v.key_char('L');
         assert_eq!(v.selected_text(), None);
+    }
+
+    /// Ctrl+A で全部を選び、Ctrl+C でコピーする文字列。最後の改行も含める
+    #[test]
+    fn ctrl_a_selects_everything() {
+        let text = "abc\tdef\r\n日本語\r\nxyz\r\n";
+        let mut v = Viewer::from_bytes("a.txt".into(), text.as_bytes().to_vec(), text.len() as u64);
+        let mut g = Grid::new(40, 10);
+        v.draw(&mut g);
+        assert!(v.key_vk(0x41, true, false));
+        assert_eq!(v.selected_text().as_deref(), Some(text));
+        assert!(v.message.contains("全部を選びました"), "{}", v.message);
+        v.draw(&mut g);
+        assert_eq!(reversed(&g, 1), (0..12).collect::<Vec<_>>(), "続く行の改行の分まで反転");
+        assert_eq!(reversed(&g, 3), vec![0, 1, 2]);
+        // クリックすれば選び直し
+        v.mouse_down(0, 1);
+        v.mouse_drag(1, 1);
+        assert_eq!(v.selected_text().as_deref(), Some("ab"));
+        // 改行で終わらないファイル・読み込みきれていないファイル
+        let mut v = Viewer::from_bytes("b.txt".into(), b"one\ntwo".to_vec(), 100);
+        v.draw(&mut g);
+        v.key_vk(0x41, true, false);
+        assert_eq!(v.selected_text().as_deref(), Some("one\r\ntwo"));
+        assert!(v.message.contains("読み込んだところまで"), "{}", v.message);
+        // 空のファイル
+        let mut v = Viewer::from_bytes("c.txt".into(), Vec::new(), 0);
+        v.draw(&mut g);
+        v.key_vk(0x41, true, false);
+        assert_eq!(v.selected_text(), None);
+        assert_eq!(v.message, "選ぶ文字がありません");
     }
 
     #[test]
