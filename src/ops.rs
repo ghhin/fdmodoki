@@ -299,20 +299,25 @@ impl Job {
 
     /// `sel` があれば書庫（zip / lzh）の選んだ項目だけを解凍する
     pub fn start_with(kind: JobKind, sources: Vec<PathBuf>, dest: Option<PathBuf>, sel: Option<UnpackSel>) -> Job {
-        Job::spawn(kind, sources, dest, sel, Vec::new())
+        Job::spawn(kind, sources, dest, sel, Vec::new(), true)
+    }
+
+    /// `ask_same_dir` が false なら、選んだディレクトリと同名のディレクトリがコピー・移動先にあっても尋ねずに中へ（設定 ask_same_dir）
+    pub fn start_opts(kind: JobKind, sources: Vec<PathBuf>, dest: Option<PathBuf>, sel: Option<UnpackSel>, ask_same_dir: bool) -> Job {
+        Job::spawn(kind, sources, dest, sel, Vec::new(), ask_same_dir)
     }
 
     /// ごみ箱へ移す。`permanent` は確認画面で完全な削除に同意を得た項目（ネットワーク上・ごみ箱の無いドライブのもの）。
     /// ほかの項目は、ごみ箱へ入らなければ消さずに失敗にする（確認のあとで判定が変わっても完全には消さない）
     pub fn start_recycle(sources: Vec<PathBuf>, permanent: Vec<PathBuf>) -> Job {
-        Job::spawn(JobKind::Recycle, sources, None, None, permanent)
+        Job::spawn(JobKind::Recycle, sources, None, None, permanent, true)
     }
 
-    fn spawn(kind: JobKind, sources: Vec<PathBuf>, dest: Option<PathBuf>, sel: Option<UnpackSel>, permanent: Vec<PathBuf>) -> Job {
+    fn spawn(kind: JobKind, sources: Vec<PathBuf>, dest: Option<PathBuf>, sel: Option<UnpackSel>, permanent: Vec<PathBuf>, ask_same_dir: bool) -> Job {
         let progress = Arc::new(Mutex::new(Progress { phase: "集計中".into(), ..Default::default() }));
         let cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = channel();
-        let mut w = Worker { kind, progress: progress.clone(), cancel: cancel.clone(), answers: rx, policy: None, rename_rule: None, dir_policy: None, dir_rename_rule: None, sel, permanent };
+        let mut w = Worker { kind, progress: progress.clone(), cancel: cancel.clone(), answers: rx, policy: None, rename_rule: None, dir_policy: None, dir_rename_rule: None, ask_same_dir, sel, permanent };
         let d = dest.clone();
         std::thread::spawn(move || {
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| w.run(sources, d)));
@@ -765,6 +770,8 @@ struct Worker {
     /// 同名のディレクトリの「以降全て」（中へ＝Overwrite か Skip）と名前の決め方。ファイルとは別に持つ
     dir_policy: Option<Resolution>,
     dir_rename_rule: Option<RenameRule>,
+    /// 選んだディレクトリと同名のディレクトリがあれば尋ねる（false なら尋ねずに中へ。同じ場所へのコピーでは尋ねる）
+    ask_same_dir: bool,
     /// 解凍する項目の指定（なければすべて）
     sel: Option<UnpackSel>,
     /// ごみ箱へ移すとき、完全な削除に同意を得た項目
@@ -1051,6 +1058,10 @@ impl Worker {
                 (Some(a), Ok(b)) => id_eq(a, &b),
                 _ => path_eq(src, &dst),
             };
+            // WinFD と同じく尋ねずに中へ（中の同名のファイルで尋ねる）。自分自身へは重ねられないので尋ねる
+            if !self.ask_same_dir && !same {
+                return Ok(Some(dst));
+            }
             if !rule_tried {
                 rule_tried = true;
                 if let Some(rule) = &self.dir_rename_rule {
@@ -1846,6 +1857,7 @@ mod tests {
             rename_rule: None,
             dir_policy: None,
             dir_rename_rule: None,
+            ask_same_dir: true,
             sel: None,
             permanent: Vec::new(),
         };
@@ -3362,6 +3374,63 @@ mod tests {
         });
         assert_eq!(*asked.lock().unwrap(), vec![false, true], "{:?}", p.errors);
         assert_eq!((p.skipped, p.failed), (1, 0), "{:?}", p.errors);
+    }
+
+    /// 設定 ask_same_dir=false：WinFD のように同名のディレクトリでは尋ねず、中の同名のファイルで尋ねる
+    #[test]
+    fn same_dir_not_asked_when_setting_off() {
+        let d = TempDir::new("dirnoask");
+        std::fs::create_dir_all(d.path("tree").join("sub")).unwrap();
+        write(&d.path("tree").join("a.txt"), "A");
+        write(&d.path("tree").join("new.txt"), "N");
+        write(&d.path("tree").join("sub").join("b.txt"), "B");
+        let dst = d.path("dst");
+        std::fs::create_dir_all(dst.join("tree").join("sub")).unwrap();
+        write(&dst.join("tree").join("a.txt"), "OLD");
+        write(&dst.join("tree").join("only.txt"), "KEEP");
+        let run = |kind, src: PathBuf, to: &Path, answer: &dyn Fn(&Question) -> Answer| {
+            finish_job(Job::start_opts(kind, vec![src], Some(to.to_path_buf()), None, false), answer)
+        };
+        // コピー：尋ねるのは同名のファイル a.txt だけ
+        let asked = Mutex::new(Vec::new());
+        let p = run(JobKind::Copy, d.path("tree"), &dst, &|q| {
+            asked.lock().unwrap().push((q.dir, q.dst.file_name().unwrap().to_string_lossy().to_string()));
+            overwrite(q)
+        });
+        assert_eq!(*asked.lock().unwrap(), vec![(false, "a.txt".to_string())]);
+        assert_eq!((p.ok_files, p.failed), (3, 0), "{:?}", p.errors);
+        assert_eq!(read(&dst.join("tree").join("a.txt")), "A");
+        assert_eq!(read(&dst.join("tree").join("new.txt")), "N");
+        assert_eq!(read(&dst.join("tree").join("only.txt")), "KEEP", "コピー先にだけあるものは残す");
+        // 同名のファイルが無ければ何も尋ねない
+        std::fs::create_dir_all(d.path("other").join("tree")).unwrap();
+        write(&d.path("other").join("tree").join("c.txt"), "C");
+        let asked = Mutex::new(0);
+        let p = run(JobKind::Copy, d.path("other").join("tree"), &dst, &|q| {
+            *asked.lock().unwrap() += 1;
+            overwrite(q)
+        });
+        assert_eq!(*asked.lock().unwrap(), 0);
+        assert_eq!((p.ok_files, p.failed), (1, 0), "{:?}", p.errors);
+        assert_eq!(read(&dst.join("tree").join("c.txt")), "C");
+        // 同じ場所へのコピーは重ねられないので尋ねる
+        let asked = Mutex::new(Vec::new());
+        let p = run(JobKind::Copy, d.path("tree"), &d.0, &|q| {
+            asked.lock().unwrap().push((q.dir, q.same));
+            Answer::Resolve { res: Resolution::Skip, all: false }
+        });
+        assert_eq!(*asked.lock().unwrap(), vec![(true, true)]);
+        assert_eq!(p.skipped, 1, "{:?}", p.errors);
+        // 移動も尋ねずに中へ
+        let asked = Mutex::new(Vec::new());
+        let p = run(JobKind::Move, d.path("tree"), &dst, &|q| {
+            asked.lock().unwrap().push(q.dir);
+            overwrite(q)
+        });
+        assert!(!asked.lock().unwrap().contains(&true), "{:?}", asked.lock().unwrap());
+        assert_eq!(p.failed, 0, "{:?}", p.errors);
+        assert!(!d.path("tree").exists());
+        assert_eq!(read(&dst.join("tree").join("only.txt")), "KEEP");
     }
 
     /// 同じファイルへのコピーでも、しないの以降全ては 2 つ目に効く

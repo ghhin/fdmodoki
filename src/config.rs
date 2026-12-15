@@ -39,6 +39,8 @@ pub struct Config {
     pub q_key: String,
     /// 削除（D / F4・Shift+D）でごみ箱へ移す。false なら完全に消す
     pub delete_recycle: bool,
+    /// マークしたディレクトリのコピー・移動先に同名のディレクトリがあれば尋ねる（false なら WinFD のように尋ねず中へ）
+    pub ask_same_dir: bool,
     /// クイックアクセス：キー（英数字 1 文字、大文字）→ ディレクトリ
     pub quick: std::collections::BTreeMap<char, String>,
     /// キーなしのクイックアクセス（一覧でカーソルを合わせて Enter で開く）
@@ -100,6 +102,7 @@ impl Default for Config {
             view_large: "head".into(),
             q_key: "quit".into(),
             delete_recycle: true,
+            ask_same_dir: true,
             quick: Default::default(),
             quick_dirs: Vec::new(),
             ext: Default::default(),
@@ -196,6 +199,10 @@ const GROUPS: &[(&str, &[(&str, &str)])] = &[
             ("q_key", "; Q キーの動作：quit = 終了 / quick = クイックアクセス（終了は Ctrl+Q）"),
             ("confirm_quit", "; 終了するときに確認する (true / false)"),
             ("delete_recycle", "; 削除でごみ箱へ移す (true / false。false なら完全に消して元に戻せない)"),
+            (
+                "ask_same_dir",
+                "; コピー・移動先に同名のディレクトリがあれば、中へ・しない・名前を変えるかを尋ねる (true / false)\r\n;   false なら WinFD のように尋ねずに中へコピー・移動し、同名のファイルで尋ねる（同じ場所へのコピーでは尋ねる）",
+            ),
         ],
     ),
     (
@@ -507,6 +514,7 @@ impl Config {
             "view_large" => self.view_large = one_of(v, &["head", "ask", "editor", "assoc"])?,
             "q_key" => self.q_key = one_of(v, &["quit", "quick"])?,
             "delete_recycle" => self.delete_recycle = parse_bool(v)?,
+            "ask_same_dir" => self.ask_same_dir = parse_bool(v)?,
             "home_dir" => self.home_dir = v.to_string(),
             "start_in_home" => self.start_in_home = parse_bool(v)?,
             "media_play" => self.media_play = parse_bool(v)?,
@@ -581,6 +589,7 @@ impl Config {
             "view_large" => self.view_large.clone(),
             "q_key" => self.q_key.clone(),
             "delete_recycle" => b(self.delete_recycle),
+            "ask_same_dir" => b(self.ask_same_dir),
             "home_dir" => self.home_dir.clone(),
             "start_in_home" => b(self.start_in_home),
             "media_play" => b(self.media_play),

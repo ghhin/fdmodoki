@@ -3133,7 +3133,7 @@ impl App {
             self.push_hist(Hist::Dest, &disp_path(d));
         }
         crate::ops::RECYCLE_OWNER.store(self.hwnd, std::sync::atomic::Ordering::Relaxed);
-        self.job = Some(Job::start_with(kind, sources, dest, sel));
+        self.job = Some(Job::start_opts(kind, sources, dest, sel, self.cfg.ask_same_dir));
         crate::start_timer(self.hwnd);
     }
 
