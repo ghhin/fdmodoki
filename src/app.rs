@@ -3648,13 +3648,22 @@ impl App {
                     Dst,
                     Blank,
                     Opt(usize),
+                    /// ディレクトリのとき、選んでいる仕方の説明（2 行）
+                    Explain(usize),
                     Prompt,
                     Buttons,
                     Help,
                 }
                 let mut items = vec![(50, L::Msg), (40, L::Header), (70, L::Src), (10, L::Arrow), (70, L::Dst), (0, L::Blank)];
                 for i in 0..CONFLICT_OPTS.len() {
+                    // ディレクトリでは選べない仕方（日付・サイズ）は出さない
+                    if q.dir && !conflict_ok(q, i) {
+                        continue;
+                    }
                     items.push((if i == *sel { 90 } else { 60 - i.abs_diff(*sel) as u16 }, L::Opt(i)));
+                }
+                if q.dir {
+                    items.extend([(0, L::Blank), (45, L::Explain(0)), (35, L::Explain(1))]);
                 }
                 items.extend([(20, L::Prompt), (100, L::Buttons), (30, L::Help)]);
                 let lines = fit_lines(items, rows.saturating_sub(2));
@@ -3698,11 +3707,15 @@ impl App {
                         L::Blank => {}
                         L::Opt(i) => {
                             let (k, label) = CONFLICT_OPTS[i];
-                            let into = format!("ディレクトリの中へ{}（中の同名のファイルは個別に確認）", job_label);
-                            let label = if q.dir && i == CONFLICT_OVERWRITE { into.as_str() } else { label };
+                            let dir_label = dir_conflict_label(i, job_label);
+                            let label = if q.dir { dir_label.as_str() } else { label };
                             let a = if !conflict_ok(q, i) { attr::DIM } else if i == *sel { attr::DIALOG_HI } else { attr::DIALOG };
                             let dot = if i == *sel { "●" } else { "○" };
                             g.put(x + 6, yy, &format!("{} {}({})", dot, label, k), a, iw - 4);
+                        }
+                        L::Explain(n) => {
+                            let text = dir_conflict_explain(*sel, job_label);
+                            g.put(x + 4, yy, text.get(n).map(String::as_str).unwrap_or(""), attr::DIALOG, iw - 2);
                         }
                         L::Prompt => {
                             g.put(x + 2, yy, &format!("{}の仕方を選んで下さい", job_label), attr::DIALOG, iw);
@@ -3805,6 +3818,28 @@ const CONFLICT_OPTS: [(char, &str); 6] = [
     ('O', "上書きコピー"),
     ('N', "同名はコピーしない"),
 ];
+/// 同名のディレクトリのときの仕方の名前（キーはファイルと同じ R O N）
+fn dir_conflict_label(i: usize, job: &str) -> String {
+    match i {
+        CONFLICT_RENAME => format!("別の名前で丸ごと{}", job),
+        CONFLICT_OVERWRITE => format!("今あるディレクトリへ重ねて{}", job),
+        CONFLICT_SKIP => format!("このディレクトリは{}しない", job),
+        _ => CONFLICT_OPTS[i].1.to_string(),
+    }
+}
+
+/// 同名のディレクトリのとき、選んでいる仕方で何が起きるか（2 行）
+fn dir_conflict_explain(i: usize, job: &str) -> [String; 2] {
+    match i {
+        CONFLICT_RENAME => [format!("新しい名前のディレクトリを作り、中身を全部{}します", job), "（名前は次の画面で入力します）".into()],
+        CONFLICT_OVERWRITE => [
+            format!("今あるディレクトリへ{}します。同名のファイルは", job),
+            format!("1 つずつ尋ね、{}先にしか無いファイルは残します", job),
+        ],
+        CONFLICT_SKIP => [format!("このディレクトリは何も{}しません", job), String::new()],
+        _ => [String::new(), String::new()],
+    }
+}
 const CONFLICT_RENAME: usize = 3;
 const CONFLICT_OVERWRITE: usize = 4;
 const CONFLICT_SKIP: usize = 5;
@@ -4890,12 +4925,17 @@ mod tests {
         app.modal = Some(Modal::Conflict { q: qd.clone(), sel: CONFLICT_SKIP, btn: 0 });
         assert!(attr_of(&mut app, "同名のディレクトリ").is_some());
         assert!(attr_of(&mut app, "'sub.v1' ディレクトリがあります").is_some());
-        assert_eq!(attr_of(&mut app, "○ 新しい日付をコピー(U)"), Some(attr::DIM));
-        assert!(attr_of(&mut app, "ディレクトリの中へ").is_some());
+        assert!(!screen(&mut app).contains("新しい日付をコピー"), "選べない仕方は出さない");
+        assert!(attr_of(&mut app, "○ 別の名前で丸ごとコピー(R)").is_some());
+        assert!(attr_of(&mut app, "○ 今あるディレクトリへ重ねてコピー(O)").is_some());
+        assert_eq!(attr_of(&mut app, "● このディレクトリはコピーしない(N)"), Some(attr::DIALOG_HI));
+        assert!(attr_of(&mut app, "このディレクトリは何もコピーしません").is_some());
         assert!(!screen(&mut app).contains("              1 バイト"));
         press(&mut app, VK_UP, false, false, None);
         assert!(matches!(app.modal, Some(Modal::Conflict { sel: CONFLICT_OVERWRITE, .. })));
+        assert!(attr_of(&mut app, "1 つずつ尋ね、コピー先にしか無いファイルは残します").is_some());
         press(&mut app, VK_UP, false, false, None);
+        assert!(attr_of(&mut app, "（名前は次の画面で入力します）").is_some());
         assert!(matches!(app.modal, Some(Modal::Conflict { sel: CONFLICT_RENAME, .. })));
         press(&mut app, VK_UP, false, false, None);
         assert!(matches!(app.modal, Some(Modal::Conflict { sel: CONFLICT_SKIP, .. })));
