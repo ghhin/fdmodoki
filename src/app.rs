@@ -3363,8 +3363,10 @@ impl App {
         let marked = self.marks.contains(&e.name);
         let is_cur = idx == self.cursor;
         // 属性の色は S、H、R の順に優先
-        // マークしたディレクトリは WinFD のように色を変えず、先頭の * で示す（ファイルはマークの色）
-        let mark_color = marked && !e.is_dir;
+        // マークしたディレクトリと属性 S・H・R の付いたものは WinFD のように色を変えず、先頭の * で示す
+        // （属性の付いていないファイルはマークの色）
+        let attr_color = e.attrs & (fsutil::ATTR_SYSTEM | fsutil::ATTR_HIDDEN | fsutil::ATTR_READONLY) != 0;
+        let mark_color = marked && !e.is_dir && !attr_color;
         let base = if mark_color {
             attr::MARKED
         } else if e.attrs & fsutil::ATTR_SYSTEM != 0 {
@@ -3382,7 +3384,7 @@ impl App {
         } else {
             attr::FILE
         };
-        // カーソルはその行の色（ファイル・ディレクトリ・属性などの設定色）の反転。マークしたファイルはマークの色のまま
+        // カーソルはその行の色（ファイル・ディレクトリ・属性などの設定色）の反転。マークの色にしたファイルはマークのカーソル色
         let a = if is_cur { if mark_color { attr::CURSOR_MARKED } else { base | attr::REVERSE } } else { base };
         let inner = w.saturating_sub(if x + w < g.cols { 1 } else { 0 });
         g.fill(x, y, inner, ' ', a);
@@ -5465,9 +5467,20 @@ mod tests {
         let i = app.entries.iter().position(|e| e.disp == "a.txt").unwrap();
         app.entries[i].attrs = fsutil::ATTR_HIDDEN;
         assert_eq!(cur(&mut app, "a.txt").1, (0x000000, 0x778899));
-        // マークしたファイルはマークのカーソル色のまま
+        // 属性の色が付いたファイルはマークしても色を変えず、カーソルはその色の反転
         app.marks.insert(app.entries[i].name.clone());
+        assert_eq!(cur(&mut app, "a.txt"), (attr::ATTR_H | attr::REVERSE, (0x000000, 0x778899)));
+        for a in [fsutil::ATTR_SYSTEM, fsutil::ATTR_READONLY] {
+            app.entries[i].attrs = a;
+            assert_ne!(cur(&mut app, "a.txt").0, attr::CURSOR_MARKED);
+        }
+        // 属性の付いていないファイルはマークの色、カーソルもマークのカーソル色
+        app.entries[i].attrs = fsutil::ATTR_ARCHIVE;
         assert_eq!(cur(&mut app, "a.txt").0, attr::CURSOR_MARKED);
+        app.cursor = 0;
+        let mut g = Grid::new(60, 1);
+        app.draw_entry(&mut g, i, 0, 0, 60);
+        assert_eq!((g.cells[0].ch, g.cells[2].attr), ('*', attr::MARKED));
         // マークしたディレクトリは色を変えず * だけ付ける（カーソルもディレクトリの色の反転）
         let d = app.entries.iter().position(|e| e.disp == "sub").unwrap();
         app.marks.insert(app.entries[d].name.clone());
