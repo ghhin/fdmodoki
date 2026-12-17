@@ -3363,13 +3363,7 @@ impl App {
         let marked = self.marks.contains(&e.name);
         let is_cur = idx == self.cursor;
         // 属性の色は S、H、R の順に優先
-        // マークしたディレクトリと属性 S・H・R の付いたものは WinFD のように色を変えず、先頭の * で示す
-        // （属性の付いていないファイルはマークの色）
-        let attr_color = e.attrs & (fsutil::ATTR_SYSTEM | fsutil::ATTR_HIDDEN | fsutil::ATTR_READONLY) != 0;
-        let mark_color = marked && !e.is_dir && !attr_color;
-        let base = if mark_color {
-            attr::MARKED
-        } else if e.attrs & fsutil::ATTR_SYSTEM != 0 {
+        let own = if e.attrs & fsutil::ATTR_SYSTEM != 0 {
             attr::ATTR_S
         } else if e.attrs & fsutil::ATTR_HIDDEN != 0 {
             attr::ATTR_H
@@ -3384,6 +3378,10 @@ impl App {
         } else {
             attr::FILE
         };
+        // マークしたものは WinFD のように色を変えず、先頭の * で示す。
+        // ただし普通のファイルの色（灰）のままでは分かりにくいので、普通のファイルだけマークの色にする
+        let mark_color = marked && own == attr::FILE;
+        let base = if mark_color { attr::MARKED } else { own };
         // カーソルはその行の色（ファイル・ディレクトリ・属性などの設定色）の反転。マークの色にしたファイルはマークのカーソル色
         let a = if is_cur { if mark_color { attr::CURSOR_MARKED } else { base | attr::REVERSE } } else { base };
         let inner = w.saturating_sub(if x + w < g.cols { 1 } else { 0 });
@@ -5474,7 +5472,16 @@ mod tests {
             app.entries[i].attrs = a;
             assert_ne!(cur(&mut app, "a.txt").0, attr::CURSOR_MARKED);
         }
-        // 属性の付いていないファイルはマークの色、カーソルもマークのカーソル色
+        // 実行ファイルも色を変えない
+        app.entries[i].attrs = fsutil::ATTR_ARCHIVE;
+        let x = app.entries.iter().position(|e| e.disp == "b.txt").unwrap();
+        app.entries[x].disp = "b.exe".into();
+        app.marks.insert(app.entries[x].name.clone());
+        assert!(app.entries[x].is_exec());
+        let mut g = Grid::new(60, 1);
+        app.draw_entry(&mut g, x, 0, 0, 60);
+        assert_eq!(g.cells[2].attr, attr::EXEC);
+        // 属性の付いていない普通のファイルはマークの色、カーソルもマークのカーソル色
         app.entries[i].attrs = fsutil::ATTR_ARCHIVE;
         assert_eq!(cur(&mut app, "a.txt").0, attr::CURSOR_MARKED);
         app.cursor = 0;
