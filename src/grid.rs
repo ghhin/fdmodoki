@@ -14,9 +14,9 @@ pub mod attr {
     pub const NORMAL: Attr = 0;
     pub const DIR: Attr = 1;
     pub const HIDDEN: Attr = 2;
-    pub const MARKED: Attr = 3;
+    // 3 は以前のマークの色（今はマークしても色を変えない）
     pub const CURSOR: Attr = 4;
-    pub const CURSOR_MARKED: Attr = 5;
+    // 5 は以前のマークしたものの上のカーソル
     pub const HEADER: Attr = 6;
     pub const HELP: Attr = 7;
     pub const DIALOG: Attr = 8;
@@ -52,9 +52,9 @@ pub const PALETTE: [(u32, u32); 25] = [
     (0xC0C0C0, 0x000000), // NORMAL
     (0x40E0FF, 0x000000), // DIR
     (0x707070, 0x000000), // HIDDEN
-    (0xFFFF40, 0x000000), // MARKED
+    (0xFFFF40, 0x000000), // 3（使わない）
     (0x000000, 0x40B0C0), // CURSOR
-    (0x000000, 0xE0E040), // CURSOR_MARKED
+    (0x000000, 0xE0E040), // 5（使わない）
     (0xFFFFFF, 0x000080), // HEADER
     (0x000000, 0xA0A0A0), // HELP
     (0xFFFFFF, 0x0030A0), // DIALOG
@@ -72,7 +72,7 @@ pub const PALETTE: [(u32, u32); 25] = [
     (0xFF00FF, 0x000000), // ATTR_S
     (0x0000FF, 0x000000), // ATTR_H
     (0x00FF00, 0x000000), // ATTR_R
-    (0xC0C0C0, 0x000000), // FILE
+    (0xE0E0E0, 0x000000), // FILE
     (0xC0C0C0, 0x000000), // VIEW
 ];
 

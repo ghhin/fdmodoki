@@ -109,7 +109,7 @@ impl Default for Config {
             clock: "hh:mm".into(),
             dir_history: 50,
             color_dir: 0x40E0FF,
-            color_file: 0xC0C0C0,
+            color_file: 0xE0E0E0,
             color_exec: 0x70FF70,
             color_system: 0xFF00FF,
             color_hidden: 0x0000FF,

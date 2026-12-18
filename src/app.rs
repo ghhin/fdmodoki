@@ -3378,12 +3378,10 @@ impl App {
         } else {
             attr::FILE
         };
-        // マークしたものは WinFD のように色を変えず、先頭の * で示す。
-        // ただし普通のファイルの色（灰）のままでは分かりにくいので、普通のファイルだけマークの色にする
-        let mark_color = marked && own == attr::FILE;
-        let base = if mark_color { attr::MARKED } else { own };
-        // カーソルはその行の色（ファイル・ディレクトリ・属性などの設定色）の反転。マークの色にしたファイルはマークのカーソル色
-        let a = if is_cur { if mark_color { attr::CURSOR_MARKED } else { base | attr::REVERSE } } else { base };
+        // マークしたものは WinFD のように色を変えず、先頭の * で示す
+        let base = own;
+        // カーソルはその行の色（ファイル・ディレクトリ・属性などの設定色）の反転。マークしていても同じ
+        let a = if is_cur { base | attr::REVERSE } else { base };
         let inner = w.saturating_sub(if x + w < g.cols { 1 } else { 0 });
         g.fill(x, y, inner, ' ', a);
         let mark = if marked { "*" } else { " " };
@@ -5470,7 +5468,7 @@ mod tests {
         assert_eq!(cur(&mut app, "a.txt"), (attr::ATTR_H | attr::REVERSE, (0x000000, 0x778899)));
         for a in [fsutil::ATTR_SYSTEM, fsutil::ATTR_READONLY] {
             app.entries[i].attrs = a;
-            assert_ne!(cur(&mut app, "a.txt").0, attr::CURSOR_MARKED);
+            assert_eq!(cur(&mut app, "a.txt").0, if a == fsutil::ATTR_SYSTEM { attr::ATTR_S } else { attr::ATTR_R } | attr::REVERSE);
         }
         // 実行ファイルも色を変えない
         app.entries[i].attrs = fsutil::ATTR_ARCHIVE;
@@ -5481,13 +5479,13 @@ mod tests {
         let mut g = Grid::new(60, 1);
         app.draw_entry(&mut g, x, 0, 0, 60);
         assert_eq!(g.cells[2].attr, attr::EXEC);
-        // 属性の付いていない普通のファイルはマークの色、カーソルもマークのカーソル色
+        // 普通のファイルもマークで色を変えず * だけ付け、カーソルはファイルの色の反転
         app.entries[i].attrs = fsutil::ATTR_ARCHIVE;
-        assert_eq!(cur(&mut app, "a.txt").0, attr::CURSOR_MARKED);
+        assert_eq!(cur(&mut app, "a.txt"), (attr::FILE | attr::REVERSE, (0x000000, 0x445566)));
         app.cursor = 0;
         let mut g = Grid::new(60, 1);
         app.draw_entry(&mut g, i, 0, 0, 60);
-        assert_eq!((g.cells[0].ch, g.cells[2].attr), ('*', attr::MARKED));
+        assert_eq!((g.cells[0].ch, g.cells[2].attr), ('*', attr::FILE));
         // マークしたディレクトリは色を変えず * だけ付ける（カーソルもディレクトリの色の反転）
         let d = app.entries.iter().position(|e| e.disp == "sub").unwrap();
         app.marks.insert(app.entries[d].name.clone());
